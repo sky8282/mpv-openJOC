@@ -1,7 +1,0 @@
-直接编译
-cargo build --release
- 
- 开启原生指令集重新编译与验证
-cd /Users/sky/Desktop/mpv-joc-build-魔改openjoc/crates/joc-native
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-bash /Users/sky/Desktop/mpv-joc-build-魔改openjoc/macos编译用/build_static_mpv.sh

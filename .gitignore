@@ -4,3 +4,6 @@
 crates/joc-native/target/
 
 .DS_Store
+
+crates/joc-native/target/
+dist/

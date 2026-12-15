@@ -358,7 +358,7 @@ DLL_LIST=$(objdump -p "$OUT_BIN" | grep "DLL Name:" | awk '{print $3}')
 echo "$DLL_LIST"
 
 echo "=== 外部非系统 DLL 检查 ==="
-SYS_REGEX='^(kernel32|user32|gdi32|advapi32|shell32|ole32|oleaut32|msvcrt|ws2_32|winmm|imm32|opengl32|d3d9|dwrite|bcrypt|userenv|ntdll|crypt32|secur32|shlwapi|shcore|usp10|dwmapi|avrt|version|comctl32|comdlg32|setupapi|cfgmgr32|rpcrt4|uxtheme|ucrtbase|powrprof|netapi32|iphlpapi|dxva2|d3d11|dxgi|ksuser|api-ms-win-.*)\.dll$'
+SYS_REGEX='^(kernel32|user32|gdi32|advapi32|shell32|ole32|oleaut32|msvcrt|ws2_32|winmm|imm32|opengl32|d3d9|dwrite|bcrypt|bcryptprimitives|userenv|ntdll|crypt32|secur32|shlwapi|shcore|usp10|dwmapi|avrt|version|comctl32|comdlg32|setupapi|cfgmgr32|rpcrt4|uxtheme|ucrtbase|powrprof|netapi32|iphlpapi|dxva2|d3d11|dxgi|ksuser|api-ms-win-.*)\.dll$'
 BAD_DEPS=$(echo "$DLL_LIST" | grep -viE "$SYS_REGEX" || true)
 if [ -z "$BAD_DEPS" ]; then
     echo "通过：零第三方 DLL 依赖，真正的单文件 mpv.exe！"

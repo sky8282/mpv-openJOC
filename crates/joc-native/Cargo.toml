@@ -1,6 +1,6 @@
 [package]
 name = "joc-native"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2021"
 
 [lib]
@@ -9,11 +9,14 @@ crate-type = ["staticlib"]
 
 [dependencies]
 joc-core = { path = "../joc-core" }
+openjoc-api = { git = "https://github.com/sky8282/OpenJOC.git", package = "openjoc-api" }
+openjoc-scene = { git = "https://github.com/sky8282/OpenJOC.git", package = "openjoc-scene" }
+serde_json = "1"
 
 [workspace]
 
 [profile.release]
 opt-level = 3
-lto = true
+lto = "fat"
 codegen-units = 1
 strip = "debuginfo"

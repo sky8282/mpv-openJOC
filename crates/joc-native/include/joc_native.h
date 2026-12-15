@@ -9,6 +9,15 @@ extern "C" {
 #endif
 
 #define JOC_SCENE_FLOATS 64
+#define JOC_MODE_SPEAKER   0u
+#define JOC_MODE_BINAURAL  1u
+#define JOC_MODE_OBJECTS16 2u
+#define JOC_ENGINE_AUTO    0u
+#define JOC_ENGINE_LEGACY  1u
+#define JOC_ENGINE_OPENJOC 2u
+#define JOC_HEAD_TRACK_OFF     0u
+#define JOC_HEAD_TRACK_FIXED   1u
+#define JOC_HEAD_TRACK_AIRPODS 2u
 
 typedef struct JocStream JocStream;
 
@@ -44,12 +53,46 @@ JocStream *joc_open(uint32_t mode,
                     const uint8_t *hrtf,
                     size_t hrtf_len);
 
+JocStream *joc_open_ex(uint32_t mode,
+                       double gain_db,
+                       uint32_t profile,
+                       uint32_t object_delay,
+                       double tail_seconds,
+                       const uint8_t *hrtf,
+                       size_t hrtf_len,
+                       const char *layout);
+
 JocStream *joc_open_file(uint32_t mode,
                          double gain_db,
                          uint32_t profile,
                          uint32_t object_delay,
                          double tail_seconds,
                          const char *hrtf_path);
+
+JocStream *joc_open_file_ex(uint32_t mode,
+                            double gain_db,
+                            uint32_t profile,
+                            uint32_t object_delay,
+                            double tail_seconds,
+                            const char *hrtf_path,
+                            const char *layout);
+
+JocStream *joc_open_file_v2(uint32_t engine,
+                            uint32_t mode,
+                            double gain_db,
+                            uint32_t profile,
+                            uint32_t object_delay,
+                            double tail_seconds,
+                            const char *hrtf_path,
+                            const char *layout,
+                            const char *layout_file,
+                            uint32_t head_track_mode,
+                            double recenter_sec);
+
+uint32_t joc_output_channels(const JocStream *stream);
+const char *joc_chmap_cstr(const JocStream *stream);
+uint32_t joc_needs_bed_pcm(const JocStream *stream);
+const char *joc_engine_name_cstr(const JocStream *stream);
 
 void joc_close(JocStream *stream);
 int32_t joc_reset(JocStream *stream);
@@ -67,6 +110,10 @@ int32_t joc_set_controls(JocStream *stream,
                          double focus,
                          double height,
                          const float *gains);
+int32_t joc_set_head_tracking(JocStream *stream,
+                              uint32_t mode,
+                              double recenter_sec,
+                              uint32_t recenter_now);
 int32_t joc_scene(JocStream *stream, float *out);
 int32_t joc_flush_pending(JocStream *stream);
 int32_t joc_buffered(JocStream *stream);

@@ -9,6 +9,16 @@ mod embedded_hrtf {
     include!(concat!(env!("OUT_DIR"), "/embedded_hrtf.rs"));
 }
 
+mod openjoc_backend;
+use openjoc_backend::{
+    should_use_openjoc, OpenJocEngine, ENGINE_LEGACY, HEAD_TRACK_FIXED,
+};
+
+pub enum JocStream {
+    Legacy(Box<Stream>),
+    OpenJoc(Box<OpenJocEngine>),
+}
+
 /// macOS 次级 pthread 默认栈仅 512KB；joc-core 内部 QMF/Binaural 结构体
 /// 含数 MB 定长数组，初始化与重置在 16MB 临时线程栈上完成可彻底杜绝栈溢出。
 const BIG_STACK_BYTES: usize = 16 * 1024 * 1024;
@@ -58,7 +68,7 @@ unsafe impl Send for SendStreamPtr {}
 
 #[no_mangle]
 pub extern "C" fn joc_version() -> u32 {
-    2
+    3
 }
 
 #[no_mangle]
@@ -91,7 +101,7 @@ fn open_with_bytes(
     tail_seconds: f64,
     hrtf: Option<Vec<u8>>,
     speaker_layout: String,
-) -> *mut Stream {
+) -> *mut JocStream {
     let profile = match profile {
         0 => BinauralProfile::Near,
         2 => BinauralProfile::Far,
@@ -113,7 +123,7 @@ fn open_with_bytes(
     };
 
     match run_on_big_stack(move || Stream::new(config).map(Box::new).map_err(|e| e.to_string())) {
-        Ok(Ok(stream)) => Box::into_raw(stream),
+        Ok(Ok(stream)) => Box::into_raw(Box::new(JocStream::Legacy(stream))),
         Ok(Err(error)) | Err(error) => {
             set_error(error);
             std::ptr::null_mut()
@@ -137,6 +147,22 @@ unsafe fn parse_layout_arg(layout: *const c_char) -> Result<String, ()> {
     }
 }
 
+unsafe fn parse_optional_cstr(ptr: *const c_char, field: &str) -> Result<Option<String>, ()> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let Ok(s) = CStr::from_ptr(ptr).to_str() else {
+        set_error(format!("invalid UTF-8 in {field}"));
+        return Err(());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn joc_open_ex(
     mode: u32,
@@ -147,7 +173,7 @@ pub unsafe extern "C" fn joc_open_ex(
     hrtf: *const u8,
     hrtf_len: usize,
     layout: *const c_char,
-) -> *mut Stream {
+) -> *mut JocStream {
     let Ok(speaker_layout) = parse_layout_arg(layout) else {
         return std::ptr::null_mut();
     };
@@ -176,7 +202,7 @@ pub unsafe extern "C" fn joc_open(
     tail_seconds: f64,
     hrtf: *const u8,
     hrtf_len: usize,
-) -> *mut Stream {
+) -> *mut JocStream {
     joc_open_ex(
         mode,
         gain_db,
@@ -190,7 +216,8 @@ pub unsafe extern "C" fn joc_open(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_open_file_ex(
+pub unsafe extern "C" fn joc_open_file_v2(
+    engine: u32,
     mode: u32,
     gain_db: f64,
     profile: u32,
@@ -198,21 +225,47 @@ pub unsafe extern "C" fn joc_open_file_ex(
     tail_seconds: f64,
     hrtf_path: *const c_char,
     layout: *const c_char,
-) -> *mut Stream {
+    layout_file: *const c_char,
+    head_track_mode: u32,
+    recenter_sec: f64,
+) -> *mut JocStream {
     let Ok(speaker_layout) = parse_layout_arg(layout) else {
         return std::ptr::null_mut();
     };
-    let hrtf_bytes = if mode == 1 {
-        let query = if hrtf_path.is_null() {
-            ""
-        } else {
-            let Ok(path_str) = CStr::from_ptr(hrtf_path).to_str() else {
-                set_error("invalid UTF-8 in hrtf_path");
-                return std::ptr::null_mut();
-            };
-            path_str.trim()
-        };
+    let Ok(hrtf_opt) = parse_optional_cstr(hrtf_path, "hrtf_path") else {
+        return std::ptr::null_mut();
+    };
+    let Ok(layout_file_opt) = parse_optional_cstr(layout_file, "layout_file") else {
+        return std::ptr::null_mut();
+    };
+    let query = hrtf_opt.as_deref().unwrap_or("");
 
+    if should_use_openjoc(
+        engine,
+        mode,
+        query,
+        &speaker_layout,
+        layout_file_opt.as_deref(),
+        head_track_mode,
+    ) {
+        return match OpenJocEngine::new(
+            mode,
+            gain_db,
+            query,
+            &speaker_layout,
+            layout_file_opt.as_deref(),
+            head_track_mode,
+            recenter_sec,
+        ) {
+            Ok(eng) => Box::into_raw(Box::new(JocStream::OpenJoc(Box::new(eng)))),
+            Err(err) => {
+                set_error(err);
+                std::ptr::null_mut()
+            }
+        };
+    }
+
+    let hrtf_bytes = if mode == 1 {
         if !query.is_empty() && std::path::Path::new(query).is_file() {
             match std::fs::read(query) {
                 Ok(bytes) => Some(bytes),
@@ -226,9 +279,13 @@ pub unsafe extern "C" fn joc_open_file_ex(
         } else {
             let available = embedded_hrtf::embedded_hrtf_names();
             if available.is_empty() {
-                set_error(format!("HRTF '{query}' not found and no embedded .jochrtf files were compiled in"));
+                set_error(format!(
+                    "HRTF '{query}' not found and no embedded .jochrtf files were compiled in"
+                ));
             } else {
-                set_error(format!("HRTF '{query}' not found; available embedded HRTFs: {available}"));
+                set_error(format!(
+                    "HRTF '{query}' not found; available embedded HRTFs: {available}"
+                ));
             }
             return std::ptr::null_mut();
         }
@@ -248,6 +305,31 @@ pub unsafe extern "C" fn joc_open_file_ex(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn joc_open_file_ex(
+    mode: u32,
+    gain_db: f64,
+    profile: u32,
+    object_delay: u32,
+    tail_seconds: f64,
+    hrtf_path: *const c_char,
+    layout: *const c_char,
+) -> *mut JocStream {
+    joc_open_file_v2(
+        ENGINE_LEGACY,
+        mode,
+        gain_db,
+        profile,
+        object_delay,
+        tail_seconds,
+        hrtf_path,
+        layout,
+        std::ptr::null(),
+        HEAD_TRACK_FIXED,
+        4.0,
+    )
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn joc_open_file(
     mode: u32,
     gain_db: f64,
@@ -255,7 +337,7 @@ pub unsafe extern "C" fn joc_open_file(
     object_delay: u32,
     tail_seconds: f64,
     hrtf_path: *const c_char,
-) -> *mut Stream {
+) -> *mut JocStream {
     joc_open_file_ex(
         mode,
         gain_db,
@@ -268,29 +350,58 @@ pub unsafe extern "C" fn joc_open_file(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_close(stream: *mut Stream) {
+pub unsafe extern "C" fn joc_needs_bed_pcm(stream: *const JocStream) -> u32 {
+    match stream.as_ref() {
+        Some(JocStream::Legacy(_)) => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn joc_engine_name_cstr(stream: *const JocStream) -> *const c_char {
+    match stream.as_ref() {
+        Some(JocStream::Legacy(_)) => b"legacy\0".as_ptr() as *const c_char,
+        Some(JocStream::OpenJoc(_)) => b"openjoc\0".as_ptr() as *const c_char,
+        None => b"none\0".as_ptr() as *const c_char,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn joc_close(stream: *mut JocStream) {
     if !stream.is_null() {
         drop(Box::from_raw(stream));
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_reset(stream: *mut Stream) -> i32 {
-    if stream.is_null() {
+pub unsafe extern "C" fn joc_reset(stream: *mut JocStream) -> i32 {
+    let Some(stream) = stream.as_mut() else {
         return report("null stream");
-    }
-    let ptr = SendStreamPtr(stream);
-    match run_on_big_stack(move || {
-        let ptr = ptr;
-        (*ptr.0).reset();
-    }) {
-        Ok(()) => 0,
-        Err(error) => report(error),
+    };
+    match stream {
+        JocStream::Legacy(legacy) => {
+            let ptr = SendStreamPtr(legacy.as_mut() as *mut Stream);
+            match run_on_big_stack(move || {
+                let ptr = ptr;
+                (*ptr.0).reset();
+            }) {
+                Ok(()) => 0,
+                Err(error) => report(error),
+            }
+        }
+        JocStream::OpenJoc(eng) => match eng.reset() {
+            Ok(()) => 0,
+            Err(error) => report(error),
+        },
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_push_eac3(stream: *mut Stream, data: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn joc_push_eac3(
+    stream: *mut JocStream,
+    data: *const u8,
+    len: usize,
+) -> i32 {
     let Some(stream) = stream.as_mut() else {
         return report("null stream");
     };
@@ -302,15 +413,21 @@ pub unsafe extern "C" fn joc_push_eac3(stream: *mut Stream, data: *const u8, len
     } else {
         std::slice::from_raw_parts(data, len)
     };
-    match stream.push_eac3(bytes) {
-        Ok(()) => 0,
-        Err(error) => report(error),
+    match stream {
+        JocStream::Legacy(legacy) => match legacy.push_eac3(bytes) {
+            Ok(()) => 0,
+            Err(error) => report(error),
+        },
+        JocStream::OpenJoc(eng) => match eng.push_eac3(bytes) {
+            Ok(()) => 0,
+            Err(error) => report(error),
+        },
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn joc_push_pcm(
-    stream: *mut Stream,
+    stream: *mut JocStream,
     pcm: *const f32,
     frames: usize,
     channels: usize,
@@ -327,66 +444,126 @@ pub unsafe extern "C" fn joc_push_pcm(
     } else {
         std::slice::from_raw_parts(pcm, total)
     };
-    match stream.push_pcm(samples, channels) {
-        Ok(()) => 0,
-        Err(error) => report(error),
+    match stream {
+        JocStream::Legacy(legacy) => match legacy.push_pcm(samples, channels) {
+            Ok(()) => 0,
+            Err(error) => report(error),
+        },
+        JocStream::OpenJoc(_) => 0,
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_output_channels(stream: *const Stream) -> u32 {
-    stream.as_ref().map_or(0, |s| s.info().output_channels)
+pub unsafe extern "C" fn joc_output_channels(stream: *const JocStream) -> u32 {
+    match stream.as_ref() {
+        Some(JocStream::Legacy(legacy)) => legacy.info().output_channels,
+        Some(JocStream::OpenJoc(eng)) => eng.output_channels(),
+        None => 0,
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_chmap_cstr(stream: *const Stream) -> *const c_char {
+pub unsafe extern "C" fn joc_chmap_cstr(stream: *const JocStream) -> *const c_char {
     let Some(stream) = stream.as_ref() else {
         return b"\0".as_ptr() as *const c_char;
     };
-    let bytes: &[u8] = match stream.chmap() {
-        "fl-fr" => b"fl-fr\0",
-        "fl-fr-lfe" => b"fl-fr-lfe\0",
-        "fl-fr-fc-lfe" => b"fl-fr-fc-lfe\0",
-        "5.1" => b"5.1\0",
-        "5.1(side)" => b"5.1(side)\0",
-        "7.1" => b"7.1\0",
-        "fl-fr-fc-lfe-bl-br-tfl-tfr" => b"fl-fr-fc-lfe-bl-br-tfl-tfr\0",
-        "fl-fr-fc-lfe-bl-br-tfl-tfr-tbl-tbr" => b"fl-fr-fc-lfe-bl-br-tfl-tfr-tbl-tbr\0",
-        "fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr" => b"fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr\0",
-        "fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr-tbl-tbr" => b"fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr-tbl-tbr\0",
-        "fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tbl-tbr" => b"fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tbl-tbr\0",
-        "fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tsl-tsr-tbl-tbr" => b"fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tsl-tsr-tbl-tbr\0",
-        _ => b"\0",
-    };
-    bytes.as_ptr() as *const c_char
+    match stream {
+        JocStream::Legacy(legacy) => {
+            let bytes: &[u8] = match legacy.chmap() {
+                "fl-fr" => b"fl-fr\0",
+                "fl-fr-lfe" => b"fl-fr-lfe\0",
+                "fl-fr-fc-lfe" => b"fl-fr-fc-lfe\0",
+                "5.1" => b"5.1\0",
+                "5.1(side)" => b"5.1(side)\0",
+                "7.1" => b"7.1\0",
+                "fl-fr-fc-lfe-bl-br-tfl-tfr" => b"fl-fr-fc-lfe-bl-br-tfl-tfr\0",
+                "fl-fr-fc-lfe-bl-br-tfl-tfr-tbl-tbr" => b"fl-fr-fc-lfe-bl-br-tfl-tfr-tbl-tbr\0",
+                "fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr" => b"fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr\0",
+                "fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr-tbl-tbr" => {
+                    b"fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr-tbl-tbr\0"
+                }
+                "fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tbl-tbr" => {
+                    b"fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tbl-tbr\0"
+                }
+                "fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tsl-tsr-tbl-tbr" => {
+                    b"fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tsl-tsr-tbl-tbr\0"
+                }
+                _ => b"\0",
+            };
+            bytes.as_ptr() as *const c_char
+        }
+        JocStream::OpenJoc(eng) => eng.chmap_cstr(),
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_pull(stream: *mut Stream, out: *mut f32, max_frames: usize) -> i32 {
+pub unsafe extern "C" fn joc_pull(
+    stream: *mut JocStream,
+    out: *mut f32,
+    max_frames: usize,
+) -> i32 {
     let Some(stream) = stream.as_mut() else {
         return report("null stream");
     };
     if out.is_null() && max_frames > 0 {
         return report("null output buffer");
     }
-    let chs = stream.info().output_channels as usize;
-    let total = max_frames.saturating_mul(chs);
-    let buffer = if total == 0 {
-        &mut []
-    } else {
-        std::slice::from_raw_parts_mut(out, total)
-    };
-    match stream.pull(buffer, max_frames) {
-        Ok(count) => count as i32,
-        Err(error) => report(error),
+    match stream {
+        JocStream::Legacy(legacy) => {
+            let chs = legacy.info().output_channels as usize;
+            let total = max_frames.saturating_mul(chs);
+            let buffer = if total == 0 {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(out, total)
+            };
+            match legacy.pull(buffer, max_frames) {
+                Ok(count) => count as i32,
+                Err(error) => report(error),
+            }
+        }
+        JocStream::OpenJoc(eng) => {
+            let chs = eng.output_channels() as usize;
+            let total = max_frames.saturating_mul(chs);
+            let buffer = if total == 0 {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(out, total)
+            };
+            match eng.pull(buffer, max_frames) {
+                Ok(count) => count as i32,
+                Err(error) => report(error),
+            }
+        }
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_set_gain(stream: *mut Stream, gain_db: f64) -> i32 {
+pub unsafe extern "C" fn joc_set_gain(stream: *mut JocStream, gain_db: f64) -> i32 {
     match stream.as_mut() {
-        Some(stream) => {
-            stream.set_gain_db(gain_db);
+        Some(JocStream::Legacy(legacy)) => {
+            legacy.set_gain_db(gain_db);
+            0
+        }
+        Some(JocStream::OpenJoc(eng)) => {
+            eng.set_gain_db(gain_db);
+            0
+        }
+        None => report("null stream"),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn joc_set_head_tracking(
+    stream: *mut JocStream,
+    mode: u32,
+    recenter_sec: f64,
+    recenter_now: u32,
+) -> i32 {
+    match stream.as_mut() {
+        Some(JocStream::Legacy(_)) => 0,
+        Some(JocStream::OpenJoc(eng)) => {
+            eng.set_head_tracking(mode, recenter_sec, recenter_now != 0);
             0
         }
         None => report("null stream"),
@@ -395,7 +572,7 @@ pub unsafe extern "C" fn joc_set_gain(stream: *mut Stream, gain_db: f64) -> i32 
 
 #[no_mangle]
 pub unsafe extern "C" fn joc_set_controls(
-    stream: *mut Stream,
+    stream: *mut JocStream,
     yaw: f64,
     pitch: f64,
     roll: f64,
@@ -409,39 +586,47 @@ pub unsafe extern "C" fn joc_set_controls(
     let Some(stream) = stream.as_mut() else {
         return report("null stream");
     };
-    if let Some(mut controls) = stream.controls() {
-        let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
-        controls.head = head_rotation(finite(yaw), finite(pitch), finite(roll));
-        controls.walk = [finite(x), finite(y), finite(z)];
-        controls.focus = focus;
-        controls.height = height;
-        if !gains.is_null() {
-            for (slot, value) in controls
-                .gains
-                .iter_mut()
-                .zip(std::slice::from_raw_parts(gains, 16))
-            {
-                *slot = f64::from(*value);
+    let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+    match stream {
+        JocStream::Legacy(legacy) => {
+            if let Some(mut controls) = legacy.controls() {
+                controls.head = head_rotation(finite(yaw), finite(pitch), finite(roll));
+                controls.walk = [finite(x), finite(y), finite(z)];
+                controls.focus = focus;
+                controls.height = height;
+                if !gains.is_null() {
+                    for (slot, value) in controls
+                        .gains
+                        .iter_mut()
+                        .zip(std::slice::from_raw_parts(gains, 16))
+                    {
+                        *slot = f64::from(*value);
+                    }
+                }
+                legacy.set_controls(&controls);
+                return 0;
             }
+            if !gains.is_null() {
+                let mut obj_gains = [1.0f64; 16];
+                for (slot, value) in obj_gains
+                    .iter_mut()
+                    .zip(std::slice::from_raw_parts(gains, 16))
+                {
+                    *slot = f64::from(*value);
+                }
+                legacy.set_object_gains(&obj_gains);
+            }
+            0
         }
-        stream.set_controls(&controls);
-        return 0;
-    }
-    if !gains.is_null() {
-        let mut obj_gains = [1.0f64; 16];
-        for (slot, value) in obj_gains
-            .iter_mut()
-            .zip(std::slice::from_raw_parts(gains, 16))
-        {
-            *slot = f64::from(*value);
+        JocStream::OpenJoc(eng) => {
+            eng.set_controls(finite(yaw), finite(pitch), finite(roll));
+            0
         }
-        stream.set_object_gains(&obj_gains);
     }
-    0
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_scene(stream: *mut Stream, out: *mut f32) -> i32 {
+pub unsafe extern "C" fn joc_scene(stream: *mut JocStream, out: *mut f32) -> i32 {
     let Some(stream) = stream.as_mut() else {
         return report("null stream");
     };
@@ -449,59 +634,71 @@ pub unsafe extern "C" fn joc_scene(stream: *mut Stream, out: *mut f32) -> i32 {
         return report("null scene buffer");
     }
     let out = std::slice::from_raw_parts_mut(out, SCENE_FLOATS);
-    if let (Some(scene), Some(controls)) = (stream.take_scene(), stream.controls()) {
-        for (index, position) in scene.positions.iter().enumerate() {
-            for axis in 0..3 {
-                out[index * 3 + axis] = position[axis] as f32;
+    match stream {
+        JocStream::Legacy(legacy) => {
+            if let (Some(scene), Some(controls)) = (legacy.take_scene(), legacy.controls()) {
+                for (index, position) in scene.positions.iter().enumerate() {
+                    for axis in 0..3 {
+                        out[index * 3 + axis] = position[axis] as f32;
+                    }
+                }
+                for (index, level) in scene.levels.iter().enumerate() {
+                    out[45 + index] = *level as f32;
+                }
+                for axis in 0..3 {
+                    out[61 + axis] = controls.walk[axis] as f32;
+                }
+                return 1;
             }
-        }
-        for (index, level) in scene.levels.iter().enumerate() {
-            out[45 + index] = *level as f32;
-        }
-        for axis in 0..3 {
-            out[61 + axis] = controls.walk[axis] as f32;
-        }
-        return 1;
-    }
-    if let Some((positions, levels)) = stream.take_speaker_scene() {
-        for (index, position) in positions.iter().enumerate() {
-            for axis in 0..3 {
-                out[index * 3 + axis] = position[axis] as f32;
+            if let Some((positions, levels)) = legacy.take_speaker_scene() {
+                for (index, position) in positions.iter().enumerate() {
+                    for axis in 0..3 {
+                        out[index * 3 + axis] = position[axis] as f32;
+                    }
+                }
+                for (index, level) in levels.iter().enumerate() {
+                    out[45 + index] = *level as f32;
+                }
+                out[61] = 0.0;
+                out[62] = 0.0;
+                out[63] = 0.0;
+                return 1;
             }
+            0
         }
-        for (index, level) in levels.iter().enumerate() {
-            out[45 + index] = *level as f32;
-        }
-        out[61] = 0.0;
-        out[62] = 0.0;
-        out[63] = 0.0;
-        return 1;
+        JocStream::OpenJoc(eng) => eng.take_scene(out),
     }
-    0
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_flush_pending(stream: *mut Stream) -> i32 {
+pub unsafe extern "C" fn joc_flush_pending(stream: *mut JocStream) -> i32 {
     match stream.as_mut() {
-        Some(stream) => match stream.flush_pending() {
+        Some(JocStream::Legacy(legacy)) => match legacy.flush_pending() {
             Ok(()) => 0,
             Err(error) => report(error),
         },
+        Some(JocStream::OpenJoc(_)) => 0,
         None => report("null stream"),
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_buffered(stream: *mut Stream) -> i32 {
-    stream
-        .as_ref()
-        .map_or(0, |stream| stream.buffered_frames() as i32)
+pub unsafe extern "C" fn joc_buffered(stream: *mut JocStream) -> i32 {
+    match stream.as_ref() {
+        Some(JocStream::Legacy(legacy)) => legacy.buffered_frames() as i32,
+        Some(JocStream::OpenJoc(eng)) => eng.buffered_frames() as i32,
+        None => 0,
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_flush(stream: *mut Stream) -> i32 {
+pub unsafe extern "C" fn joc_flush(stream: *mut JocStream) -> i32 {
     match stream.as_mut() {
-        Some(stream) => match stream.flush() {
+        Some(JocStream::Legacy(legacy)) => match legacy.flush() {
+            Ok(()) => 0,
+            Err(error) => report(error),
+        },
+        Some(JocStream::OpenJoc(eng)) => match eng.flush() {
             Ok(()) => 0,
             Err(error) => report(error),
         },
@@ -552,16 +749,24 @@ fn status_of(info: StreamInfo) -> JocStatus {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn joc_status(stream: *mut Stream, out: *mut JocStatus) -> i32 {
+pub unsafe extern "C" fn joc_status(stream: *mut JocStream, out: *mut JocStatus) -> i32 {
     let Some(stream) = stream.as_ref() else {
         return report("null stream");
     };
     let Some(out) = out.as_mut() else {
         return report("null status");
     };
-    let mut status = status_of(stream.info());
-    status.buffered_frames = stream.buffered_frames() as u32;
-    status.tail_capacity = stream.tail_capacity();
-    *out = status;
-    0
+    match stream {
+        JocStream::Legacy(legacy) => {
+            let mut status = status_of(legacy.info());
+            status.buffered_frames = legacy.buffered_frames() as u32;
+            status.tail_capacity = legacy.tail_capacity();
+            *out = status;
+            0
+        }
+        JocStream::OpenJoc(eng) => {
+            *out = eng.status();
+            0
+        }
+    }
 }

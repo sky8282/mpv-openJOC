@@ -67,10 +67,16 @@ const struct m_sub_options ad_joc_conf = {
         {"output", OPT_CHOICE(output_mode,
                               {"auto", 0}, {"speaker", 1},
                               {"binaural", 2}, {"objects16", 3})},
+        {"engine", OPT_CHOICE(engine,
+                              {"auto", 0}, {"legacy", 1}, {"openjoc", 2})},
         {"hrtf", OPT_STRING(hrtf), .flags = M_OPT_FILE},
         {"layout", OPT_STRING(layout)},
+        {"layout-file", OPT_STRING(layout_file), .flags = M_OPT_FILE},
         {"mode", OPT_CHOICE(binaural_mode,
                             {"near", 1}, {"far", 2}, {"mid", 3})},
+        {"head-track", OPT_CHOICE(head_track_mode,
+                                  {"off", 0}, {"fixed", 1}, {"airpods", 2})},
+        {"recenter-sec", OPT_DOUBLE(recenter_sec), M_RANGE(0.5, 30.0)},
         {"gain-db", OPT_DOUBLE(gain_db), M_RANGE(-60.0, 12.0)},
         {"int24", OPT_BOOL(int24)},
         {"ctrl-port", OPT_INT(ctrl_port), M_RANGE(0, 65535)},
@@ -81,10 +87,14 @@ const struct m_sub_options ad_joc_conf = {
     .defaults = &(const struct ad_joc_params){
         .binaural = true,
         .output_mode = 0,
+        .engine = 0,
         .int24 = false,
         .hrtf = "",
         .layout = "2.0",
+        .layout_file = "",
         .binaural_mode = 3,
+        .head_track_mode = 1,
+        .recenter_sec = 4.0,
         .gain_db = 0.0,
         .ctrl_port = 0,
         .scene_port = 0,
@@ -99,9 +109,13 @@ const struct m_sub_options ad_joc_conf = {
 #define JOC_SCENE_MAGIC 0x53434F4Au /* "JOCS" */
 #define JOC_UDP_VERSION 1u
 
-#define JOC_CTRL_FLAG_GAINS   (1u << 0)
-#define JOC_CTRL_FLAG_GAIN_DB (1u << 1)
-#define JOC_CTRL_FLAG_RESET   (1u << 2)
+#define JOC_CTRL_FLAG_GAINS    (1u << 0)
+#define JOC_CTRL_FLAG_GAIN_DB  (1u << 1)
+#define JOC_CTRL_FLAG_RESET    (1u << 2)
+#define JOC_CTRL_FLAG_AIRPODS  (1u << 3)
+#define JOC_CTRL_FLAG_FIXED    (1u << 4)
+#define JOC_CTRL_FLAG_RECENTER (1u << 5)
+#define JOC_CTRL_FLAG_OFF      (1u << 6)
 
 #define JOC_SCENE_FLAG_BINAURAL  (1u << 0)
 #define JOC_SCENE_FLAG_CONFIRMED (1u << 1)
@@ -168,6 +182,10 @@ struct joc_udp_hub {
     bool initialized;
     uint64_t ctrl_gen;
     uint64_t gain_gen;
+    uint64_t ht_gen;
+    uint32_t ht_mode;
+    bool ht_mode_set;
+    uint32_t ht_recenter_seq;
     double yaw;
     double pitch;
     double roll;
@@ -313,6 +331,8 @@ static void udp_drain_controls_locked(void)
 
         if (pkt.flags & JOC_CTRL_FLAG_RESET) {
             udp_reset_state_locked();
+            g_udp.ht_recenter_seq++;
+            g_udp.ht_gen++;
         } else {
             g_udp.yaw = (double)pkt.yaw;
             g_udp.pitch = (double)pkt.pitch;
@@ -327,6 +347,24 @@ static void udp_drain_controls_locked(void)
             }
         }
         g_udp.ctrl_gen++;
+
+        if (pkt.flags & JOC_CTRL_FLAG_AIRPODS) {
+            g_udp.ht_mode = JOC_HEAD_TRACK_AIRPODS;
+            g_udp.ht_mode_set = true;
+            g_udp.ht_gen++;
+        } else if (pkt.flags & JOC_CTRL_FLAG_FIXED) {
+            g_udp.ht_mode = JOC_HEAD_TRACK_FIXED;
+            g_udp.ht_mode_set = true;
+            g_udp.ht_gen++;
+        } else if (pkt.flags & JOC_CTRL_FLAG_OFF) {
+            g_udp.ht_mode = JOC_HEAD_TRACK_OFF;
+            g_udp.ht_mode_set = true;
+            g_udp.ht_gen++;
+        }
+        if (pkt.flags & JOC_CTRL_FLAG_RECENTER) {
+            g_udp.ht_recenter_seq++;
+            g_udp.ht_gen++;
+        }
 
         if (pkt.flags & JOC_CTRL_FLAG_GAIN_DB) {
             double gdb = (double)pkt.gain_db;
@@ -365,12 +403,17 @@ struct priv {
     bool have_pts;
     bool eof;
     bool binaural;
+    bool needs_bed_pcm;
     uint32_t out_mode;
+    uint32_t head_track_mode;
+    double recenter_sec;
     bool int24;
     int ctrl_port;
     int scene_port;
     uint64_t applied_ctrl_gen;
     uint64_t applied_gain_gen;
+    uint64_t applied_ht_gen;
+    uint32_t applied_recenter_seq;
     enum { PATH_UNDECIDED, PATH_JOC, PATH_NATIVE } path;
     struct mp_decoder *native;
     struct mp_codec_params *codec;
@@ -398,6 +441,9 @@ static void poll_and_apply_controls(struct priv *p)
 
     bool do_ctrl = false;
     bool do_gain = false;
+    bool do_ht = false;
+    uint32_t ht_mode = p->head_track_mode;
+    uint32_t recenter_now = 0;
     double yaw = 0.0, pitch = 0.0, roll = 0.0;
     double x = 0.0, y = 0.0, z = 0.0;
     double focus = 0.0, height = 1.0, gain_db = 0.0;
@@ -423,10 +469,40 @@ static void poll_and_apply_controls(struct priv *p)
         gain_db = g_udp.gain_db;
         do_gain = true;
     }
+    if (g_udp.ht_gen != p->applied_ht_gen) {
+        p->applied_ht_gen = g_udp.ht_gen;
+        if (g_udp.ht_mode_set) {
+            ht_mode = g_udp.ht_mode;
+            p->head_track_mode = ht_mode;
+            if (!do_ctrl) {
+                yaw = g_udp.yaw;
+                pitch = g_udp.pitch;
+                roll = g_udp.roll;
+                x = g_udp.x;
+                y = g_udp.y;
+                z = g_udp.z;
+                focus = g_udp.focus;
+                height = g_udp.height;
+                memcpy(gains, g_udp.gains, sizeof(gains));
+                do_ctrl = true;
+            }
+        }
+        if (g_udp.ht_recenter_seq != p->applied_recenter_seq) {
+            p->applied_recenter_seq = g_udp.ht_recenter_seq;
+            recenter_now = 1;
+        }
+        do_ht = true;
+    }
     joc_mutex_unlock(&g_udp.lock);
 
+    if (do_ht && p->out_mode != JOC_MODE_OBJECTS16) {
+        joc_set_head_tracking(p->stream, ht_mode, p->recenter_sec, recenter_now);
+    }
     if (do_ctrl && p->out_mode != JOC_MODE_OBJECTS16) {
-        joc_set_controls(p->stream, yaw, pitch, roll, x, y, z, focus, height, gains);
+        double eff_yaw = (p->head_track_mode == JOC_HEAD_TRACK_OFF) ? 0.0 : yaw;
+        double eff_pitch = (p->head_track_mode == JOC_HEAD_TRACK_OFF) ? 0.0 : pitch;
+        double eff_roll = (p->head_track_mode == JOC_HEAD_TRACK_OFF) ? 0.0 : roll;
+        joc_set_controls(p->stream, eff_yaw, eff_pitch, eff_roll, x, y, z, focus, height, gains);
     }
     if (do_gain) {
         joc_set_gain(p->stream, gain_db);
@@ -563,7 +639,11 @@ static void feed(struct priv *p, int end_of_stream)
             break;
         }
         p->frames_in++;
-        push_bed(p, p->carry, (int)bytes);
+        if (p->needs_bed_pcm) {
+            push_bed(p, p->carry, (int)bytes);
+        } else {
+            emit_scene_udp(p);
+        }
         int left = p->carry_len - (int)bytes;
         if (left > 0)
             memmove(p->carry, p->carry + bytes, (size_t)left);
@@ -850,6 +930,9 @@ static void ad_joc_reset(struct mp_filter *f)
             MP_ERR(f, "cannot reset the renderer after a seek: %s\n",
                    joc_last_error_cstr());
         }
+        if (p->out_mode != JOC_MODE_OBJECTS16) {
+            joc_set_head_tracking(p->stream, p->head_track_mode, p->recenter_sec, 0);
+        }
         p->applied_ctrl_gen = 0;
         poll_and_apply_controls(p);
     }
@@ -982,7 +1065,8 @@ static char *find_jochrtf(struct mp_filter *da, struct ad_joc_params *opts)
     struct priv *p = da->priv;
     if (opts->hrtf && opts->hrtf[0]) {
         char *path = mp_get_user_path(p, da->global, opts->hrtf);
-        if (file_exists(path) && ends_with_ci(path, ".jochrtf"))
+        if (file_exists(path) &&
+            (ends_with_ci(path, ".jochrtf") || ends_with_ci(path, ".sofa")))
             return path;
         return opts->hrtf;
     }
@@ -1035,48 +1119,64 @@ static struct mp_decoder *create(struct mp_filter *parent,
     }
     bool binaural = (mode == JOC_MODE_BINAURAL);
     char *hrtf_path = NULL;
-    if (binaural) {
+    if (binaural && (opts->engine != JOC_ENGINE_OPENJOC || (opts->hrtf && opts->hrtf[0]))) {
         hrtf_path = find_jochrtf(da, opts);
     }
-
-    const AVCodec *lavc = avcodec_find_decoder(AV_CODEC_ID_EAC3);
-    if (!lavc) {
-        MP_ERR(da, "libavcodec has no E-AC-3 decoder for the bed\n");
-        talloc_free(da);
-        return NULL;
-    }
-    p->avctx = avcodec_alloc_context3(lavc);
-    p->avframe = av_frame_alloc();
-    p->avpkt = av_packet_alloc();
-    if (!p->avctx || !p->avframe || !p->avpkt) {
-        talloc_free(da);
-        return NULL;
-    }
-    p->avctx->pkt_timebase = (AVRational){1, 48000};
-    av_opt_set_double(p->avctx->priv_data, "drc_scale", 0.0, 0);
-    if (avcodec_open2(p->avctx, lavc, NULL) < 0) {
-        MP_ERR(da, "cannot open the E-AC-3 bed decoder\n");
-        talloc_free(da);
-        return NULL;
-    }
+    char *layout_file = (opts->layout_file && opts->layout_file[0])
+                            ? mp_get_user_path(p, da->global, opts->layout_file)
+                            : NULL;
 
     p->profile = map_binaural_profile(opts->binaural_mode);
-    p->stream = joc_open_file_ex(mode,
+    p->stream = joc_open_file_v2((uint32_t)opts->engine,
+                                 mode,
                                  opts->gain_db,
                                  p->profile,
                                  1473u,
                                  5.0,
                                  binaural ? hrtf_path : NULL,
-                                 layout);
+                                 layout,
+                                 layout_file,
+                                 (uint32_t)opts->head_track_mode,
+                                 opts->recenter_sec);
     if (!p->stream) {
         MP_ERR(da, "cannot create joc_native stream: %s\n", joc_last_error_cstr());
         talloc_free(da);
         return NULL;
     }
 
+    p->needs_bed_pcm = joc_needs_bed_pcm(p->stream) != 0;
+    if (p->needs_bed_pcm) {
+        const AVCodec *lavc = avcodec_find_decoder(AV_CODEC_ID_EAC3);
+        if (!lavc) {
+            MP_ERR(da, "libavcodec has no E-AC-3 decoder for the bed\n");
+            talloc_free(da);
+            return NULL;
+        }
+        p->avctx = avcodec_alloc_context3(lavc);
+        p->avframe = av_frame_alloc();
+        p->avpkt = av_packet_alloc();
+        if (!p->avctx || !p->avframe || !p->avpkt) {
+            talloc_free(da);
+            return NULL;
+        }
+        p->avctx->pkt_timebase = (AVRational){1, 48000};
+        av_opt_set_double(p->avctx->priv_data, "drc_scale", 0.0, 0);
+        if (avcodec_open2(p->avctx, lavc, NULL) < 0) {
+            MP_ERR(da, "cannot open the E-AC-3 bed decoder\n");
+            talloc_free(da);
+            return NULL;
+        }
+    }
+
     uint32_t out_ch = joc_output_channels(p->stream);
     if (out_ch == 0)
         out_ch = 2;
+    if (out_ch > MP_NUM_CHANNELS) {
+        MP_ERR(da, "renderer output channels %u exceed mpv limit %d\n",
+               out_ch, MP_NUM_CHANNELS);
+        talloc_free(da);
+        return NULL;
+    }
     const char *chmap_str = joc_chmap_cstr(p->stream);
     struct mp_chmap chmap = {0};
     if (!chmap_str || !chmap_str[0] || !mp_chmap_from_str(&chmap, bstr0(chmap_str)) ||
@@ -1098,6 +1198,8 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->public.f = da;
     p->binaural = binaural;
     p->out_mode = mode;
+    p->head_track_mode = (uint32_t)opts->head_track_mode;
+    p->recenter_sec = opts->recenter_sec;
     p->codec = codec;
     p->path = PATH_UNDECIDED;
     p->int24 = opts->int24;
@@ -1105,19 +1207,27 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->scene_port = opts->scene_port;
     p->applied_ctrl_gen = 0;
     p->applied_gain_gen = 0;
+    joc_mutex_lock(&g_udp.lock);
+    g_udp.ht_mode = p->head_track_mode;
+    g_udp.ht_mode_set = false;
+    p->applied_ht_gen = g_udp.ht_gen;
+    p->applied_recenter_seq = g_udp.ht_recenter_seq;
+    joc_mutex_unlock(&g_udp.lock);
 
     udp_ensure_socket(da, p->ctrl_port, p->scene_port);
     poll_and_apply_controls(p);
 
     const char *mode_desc = binaural ? "binaural" :
-                            (mode == JOC_MODE_OBJECTS16 ? "objects16" : layout);
+                            (mode == JOC_MODE_OBJECTS16 ? "objects16" :
+                             (layout_file ? layout_file : layout));
     codec->codec_desc = "E-AC-3 JOC (joc_native renderer)";
-    MP_VERBOSE(da, "renderer: %s (joc_native v%u), %dch%s%s, ctrl_port=%d, scene_port=%d\n",
+    MP_VERBOSE(da, "renderer: %s (engine=%s, joc_native v%u), %dch%s%s, ctrl_port=%d, scene_port=%d\n",
                mode_desc,
+               joc_engine_name_cstr(p->stream),
                joc_version(),
                p->out_channels,
                binaural ? ", hrtf: " : "",
-               binaural ? (hrtf_path ? hrtf_path : "embedded:D2.jochrtf") : "",
+               binaural ? (hrtf_path ? hrtf_path : "builtin") : "",
                p->ctrl_port,
                p->scene_port);
     if (p->int24)

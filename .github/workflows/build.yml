@@ -94,7 +94,28 @@ jobs:
       - name: Install build tools
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
-        run: brew install meson ninja pkg-config nasm
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          set -euo pipefail
+          BREW_PREFIX="$(brew --prefix)"
+          if [ "${{ matrix.arch }}" = "x86_64" ] && [ ! -x "$BREW_PREFIX/bin/nasm" ]; then
+            brew install nasm
+          fi
+          if [ ! -x "$BREW_PREFIX/bin/pkg-config" ]; then
+            if command -v pkg-config >/dev/null 2>&1; then
+              ln -sf "$(command -v pkg-config)" "$BREW_PREFIX/bin/pkg-config"
+            else
+              brew install pkgconf
+            fi
+          fi
+          python3 -m venv /tmp/mpv-build-tools
+          /tmp/mpv-build-tools/bin/pip install --no-cache-dir meson ninja
+          ln -sf /tmp/mpv-build-tools/bin/meson "$BREW_PREFIX/bin/meson"
+          ln -sf /tmp/mpv-build-tools/bin/ninja "$BREW_PREFIX/bin/ninja"
+          "$BREW_PREFIX/bin/meson" --version
+          "$BREW_PREFIX/bin/ninja" --version
+          "$BREW_PREFIX/bin/pkg-config" --version
 
       - name: Restore static deps cache (${{ matrix.arch }})
         id: cache-macos-deps

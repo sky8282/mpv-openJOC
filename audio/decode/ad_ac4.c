@@ -360,6 +360,13 @@ struct priv {
     uint64_t applied_gain_gen;
     uint64_t applied_ht_gen;
     uint32_t applied_recenter_seq;
+    uint64_t frames_in;
+    uint64_t samples_out;
+    uint64_t last_diag_frame;
+    uint32_t last_logged_non_finite;
+    uint32_t last_logged_concealed;
+    double last_pkt_pts;
+    bool have_last_pkt_pts;
     double next_pts;
     bool have_pts;
     bool eof;
@@ -450,21 +457,55 @@ static void poll_and_apply_controls(struct priv *p)
         ac4_set_gain(p->stream, gain_db);
 }
 
-static void emit_scene_udp(struct priv *p)
+static void emit_scene_udp(struct mp_filter *f, struct priv *p, double frame_pts)
 {
-    if (!p->stream || p->scene_port <= 0)
+    if (!p->stream)
         return;
 
     struct ac4_scene_packet pkt;
+    Ac4SceneInfo info;
     memset(&pkt, 0, sizeof(pkt));
-    if (ac4_scene(p->stream, pkt.scene) != 1)
+    memset(&info, 0, sizeof(info));
+    if (ac4_scene_v2(p->stream, pkt.scene, &info) != 1)
+        return;
+
+    if (info.non_finite_samples > p->last_logged_non_finite ||
+        info.dropped_or_concealed > p->last_logged_concealed)
+    {
+        p->last_logged_non_finite = info.non_finite_samples;
+        p->last_logged_concealed = info.dropped_or_concealed;
+        MP_WARN(f, "ac4 diag: frame=%llu non_finite=%u concealed=%u seq=%u\n",
+                (unsigned long long)info.frame_id,
+                info.non_finite_samples,
+                info.dropped_or_concealed,
+                info.sequence);
+    }
+
+    if (info.frame_id >= p->last_diag_frame + 128) {
+        p->last_diag_frame = info.frame_id;
+        MP_VERBOSE(f, "ac4 scene: frame=%llu confirmed=%u pres=%d sub=%u seq=%u "
+                      "obj=%u->%u delay=%u buf=%u samples_out=%llu\n",
+                   (unsigned long long)info.frame_id,
+                   info.confirmed,
+                   info.presentation_id,
+                   info.substream_id,
+                   info.sequence,
+                   info.source_object_count,
+                   info.visible_group_count,
+                   info.delay_samples,
+                   info.buffered_samples,
+                   (unsigned long long)p->samples_out);
+    }
+
+    if (p->scene_port <= 0)
         return;
 
     pkt.magic = AC4_SCENE_MAGIC;
     pkt.version = AC4_UDP_VERSION;
-    pkt.flags = (p->binaural ? AC4_SCENE_FLAG_BINAURAL : 0u) | AC4_SCENE_FLAG_CONFIRMED;
+    pkt.flags = (p->binaural ? AC4_SCENE_FLAG_BINAURAL : 0u) |
+                (info.confirmed ? AC4_SCENE_FLAG_CONFIRMED : 0u);
     pkt.profile = p->profile;
-    pkt.pts = p->have_pts ? p->next_pts : 0.0;
+    pkt.pts = (frame_pts != MP_NOPTS_VALUE) ? frame_pts : 0.0;
 
     ac4_sock_t fd = AC4_INVALID_SOCK;
     ac4_mutex_lock(&g_ac4_udp.lock);
@@ -566,11 +607,14 @@ static bool emit(struct mp_filter *f)
             s[i] = quantize_int24(s[i]);
     }
 
+    double frame_pts = p->have_pts ? p->next_pts : MP_NOPTS_VALUE;
     mp_aframe_set_size(frame, (int)rc);
-    mp_aframe_set_pts(frame, p->have_pts ? p->next_pts : MP_NOPTS_VALUE);
+    mp_aframe_set_pts(frame, frame_pts);
     if (p->have_pts)
         p->next_pts += (double)rc / (double)p->samplerate;
+    p->samples_out += (uint64_t)rc;
     mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, frame));
+    emit_scene_udp(f, p, frame_pts);
     return true;
 }
 
@@ -620,16 +664,27 @@ static void ad_ac4_process(struct mp_filter *f)
     }
 
     struct demux_packet *pkt = in.data;
-    if (!p->have_pts && pkt->pts != MP_NOPTS_VALUE) {
-        p->next_pts = pkt->pts;
-        p->have_pts = true;
+    if (pkt->pts != MP_NOPTS_VALUE) {
+        if (p->have_last_pkt_pts) {
+            double dp = pkt->pts - p->last_pkt_pts;
+            if (dp < -0.25 || dp > 1.0) {
+                MP_VERBOSE(f, "ac4 pts jump: %.3f -> %.3f (delta=%.3fs)\n",
+                           p->last_pkt_pts, pkt->pts, dp);
+            }
+        }
+        p->last_pkt_pts = pkt->pts;
+        p->have_last_pkt_pts = true;
+        if (!p->have_pts) {
+            p->next_pts = pkt->pts;
+            p->have_pts = true;
+        }
     }
     poll_and_apply_controls(p);
     if (pkt->len > 0) {
         if (ac4_push(p->stream, pkt->buffer, (size_t)pkt->len) != 0)
             MP_ERR(f, "ac4 push failed (%zu bytes): %s\n", pkt->len, ac4_last_error_cstr());
         else
-            emit_scene_udp(p);
+            p->frames_in++;
     }
     mp_frame_unref(&in);
 
@@ -641,8 +696,21 @@ static void ad_ac4_process(struct mp_filter *f)
 static void ad_ac4_reset(struct mp_filter *f)
 {
     struct priv *p = f->priv;
-    if (p->stream && ac4_reset(p->stream) != 0)
-        MP_ERR(f, "ac4 reset failed: %s\n", ac4_last_error_cstr());
+    if (p->stream) {
+        if (ac4_reset(p->stream) != 0)
+            MP_ERR(f, "ac4 reset failed: %s\n", ac4_last_error_cstr());
+        ac4_set_head_tracking(p->stream, p->head_track_mode, p->recenter_sec, 0);
+        p->applied_ctrl_gen = 0;
+        p->applied_gain_gen = 0;
+        poll_and_apply_controls(p);
+    }
+    p->frames_in = 0;
+    p->samples_out = 0;
+    p->last_diag_frame = 0;
+    p->last_logged_non_finite = 0;
+    p->last_logged_concealed = 0;
+    p->have_last_pkt_pts = false;
+    p->last_pkt_pts = MP_NOPTS_VALUE;
     p->have_pts = false;
     p->next_pts = MP_NOPTS_VALUE;
     p->eof = false;
@@ -747,15 +815,26 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->pool = mp_aframe_pool_create(p);
     p->public.f = da;
     p->next_pts = MP_NOPTS_VALUE;
+    p->last_pkt_pts = MP_NOPTS_VALUE;
+    ac4_mutex_lock(&g_ac4_udp.lock);
+    g_ac4_udp.ht_mode = p->head_track_mode;
+    g_ac4_udp.ht_mode_set = false;
+    p->applied_ht_gen = g_ac4_udp.ht_gen;
+    p->applied_recenter_seq = g_ac4_udp.ht_recenter_seq;
+    ac4_mutex_unlock(&g_ac4_udp.lock);
+    poll_and_apply_controls(p);
     if (!ensure_format(da)) {
         talloc_free(da);
         return NULL;
     }
 
+    const char *engine_name = opts->engine == 1 ? "legacy" :
+                              (opts->engine == 2 ? "openjoc" : "auto");
     codec->codec_desc = "Dolby AC-4 (ac4_native decoder)";
-    MP_VERBOSE(da, "ac4_native v%u: %dHz, %dch, mode=%s, layout=%s, pres=%d\n",
+    MP_VERBOSE(da, "ac4_native v%u: %dHz, %dch, mode=%s, engine=%s, layout=%s, pres=%d, extradata=%zu\n",
                ac4_version(), p->samplerate, p->out_channels,
-               p->binaural ? "binaural" : "speaker", layout, opts->presentation);
+               p->binaural ? "binaural" : "speaker", engine_name, layout,
+               opts->presentation, extradata_size);
     return &p->public;
 }
 

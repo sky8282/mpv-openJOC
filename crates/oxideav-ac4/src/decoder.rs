@@ -135,6 +135,11 @@ pub struct AjocSceneFrame {
     pub lfe: Option<Vec<f32>>,
     pub objects: Vec<Vec<f32>>,
     pub meta: Vec<AjocObjectState>,
+    pub confirmed: bool,
+    pub presentation_id: i32,
+    pub substream_index: u32,
+    pub sequence: u32,
+    pub delay_samples: u32,
 }
 
 pub struct Ac4Decoder {
@@ -291,11 +296,9 @@ pub struct Ac4Decoder {
     /// Sticky `de_config()` for P-frame `dialog_enhancement()` parses
     /// on the immersive route.
     ice_prev_de: Option<crate::de::DeConfig>,
-    /// Streaming per-output-slot QMF (analysis, synthesis) pairs for
-    /// the dialogue-enhancement stage — every output channel routes
-    /// through the same filterbank when the tool is active so the
-    /// processed and pass-through channels stay time-aligned.
     ice_de_qmf: Vec<(qmf::QmfAnalysisBank, qmf::QmfSynthesisBank)>,
+    preferred_presentation: i32,
+    extradata: Vec<u8>,
 }
 
 /// Per-decoder immersive A-CPL state — see [`Ac4Decoder::ice_acpl`].
@@ -480,7 +483,18 @@ impl Ac4Decoder {
             ice_de_state: crate::de_apply::DeApplyState::new(),
             ice_prev_de: None,
             ice_de_qmf: Vec::new(),
+            preferred_presentation: -1,
+            extradata: Vec::new(),
         }
+    }
+
+    pub fn set_preferred_presentation(&mut self, presentation_id: i32) {
+        self.preferred_presentation = presentation_id;
+    }
+
+    pub fn set_extradata(&mut self, data: &[u8]) {
+        self.extradata.clear();
+        self.extradata.extend_from_slice(data);
     }
 
     /// Select the §4.7 decoding mode (see [`DecodingMode`]). Switch
@@ -551,6 +565,8 @@ impl Ac4Decoder {
         let mut fresh = Ac4Decoder::new(&params);
         fresh.decoding_mode = self.decoding_mode;
         fresh.de_gain_db = self.de_gain_db;
+        fresh.preferred_presentation = self.preferred_presentation;
+        fresh.extradata = self.extradata.clone();
         fresh.eof = self.eof;
         fresh.latency_mode = self.latency_mode;
         fresh.latency_fifo = std::mem::take(&mut self.latency_fifo);
@@ -4071,7 +4087,11 @@ impl Ac4Decoder {
         info: toc::Ac4FrameInfo,
         pts: Option<i64>,
     ) -> Result<Frame> {
-        let desc = info.ajoc_substreams[0].clone();
+        let chosen_idx = usize::try_from(self.preferred_presentation)
+            .ok()
+            .filter(|&idx| idx < info.ajoc_substreams.len())
+            .unwrap_or(0);
+        let desc = info.ajoc_substreams[chosen_idx].clone();
         let params = crate::ajoc_substream::AjocBodyParams::from_substream_info(&desc);
         let num_dmx = params.n_fullband_dmx_signals as usize;
         let num_umx = params.n_fullband_upmix_signals as usize;
@@ -4256,12 +4276,18 @@ impl Ac4Decoder {
         } else {
             self.hint_sample_rate
         };
+        let confirmed = !objects.is_empty() && !oamd_src.object_blocks.is_empty();
         self.last_ajoc_scene = Some(AjocSceneFrame {
             sample_rate: sr,
             samples: samples as usize,
             lfe,
             objects,
             meta: self.ajoc_obj_states.clone(),
+            confirmed,
+            presentation_id: chosen_idx as i32,
+            substream_index: sub_idx as u32,
+            sequence: info.sequence_counter as u32,
+            delay_samples: self.route_delay as u32,
         });
         self.last_info = Some(info);
         Ok(Frame::Audio(AudioFrame {
@@ -5695,6 +5721,7 @@ impl Ac4Decoder {
     /// concealment around it.
     fn decode_pending(&mut self, pkt: Packet) -> Result<Frame> {
         self.last_was_source_change = false;
+        self.last_ajoc_scene = None;
         // Sequence counter: peek at the TOC of an intact frame.
         let toc = self
             .extract_raw_frame(&pkt)

@@ -857,6 +857,9 @@ impl OpenJocEngine {
         if count > 0 {
             let rms = (sum_sq / count as f64).sqrt() as f32;
             self.last_rms = self.last_rms * 0.6 + rms * 0.4;
+            if self.oamd_payloads > 0 {
+                self.scene_dirty = true;
+            }
         }
     }
 
@@ -928,7 +931,7 @@ impl OpenJocEngine {
     }
 
     pub fn take_scene(&mut self, out: &mut [f32]) -> i32 {
-        if !self.scene_dirty && self.oamd_payloads == 0 {
+        if !self.scene_dirty || self.oamd_payloads == 0 {
             return 0;
         }
         self.scene_dirty = false;
@@ -1023,6 +1026,9 @@ impl OpenJocEngine {
         self.over_unity = 0;
         self.non_finite = 0;
         self.ended = false;
+        self.scene_positions = [[0.0, 0.0, 0.0]; 15];
+        self.scene_active = [false; 15];
+        self.scene_levels = [0.0; 16];
         self.scene_dirty = false;
         self.last_rms = 0.0;
         self.profiler.reset();

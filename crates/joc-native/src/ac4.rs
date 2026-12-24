@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -49,6 +50,41 @@ const VIRTUAL_714_POSITIONS: [[f64; 3]; 11] = [
 ];
 
 const VIRTUAL_714_SRC_INDEX: [usize; 11] = [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11];
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Ac4SceneInfo {
+    pub frame_id: u64,
+    pub confirmed: u32,
+    pub presentation_id: i32,
+    pub substream_id: u32,
+    pub sequence: u32,
+    pub source_object_count: u32,
+    pub visible_group_count: u32,
+    pub delay_samples: u32,
+    pub buffered_samples: u32,
+    pub non_finite_samples: u32,
+    pub dropped_or_concealed: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Ac4SceneMeta {
+    confirmed: bool,
+    presentation_id: i32,
+    substream_id: u32,
+    sequence: u32,
+    source_object_count: u32,
+    visible_group_count: u32,
+    delay_samples: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Ac4SceneEntry {
+    start_frame: u64,
+    frame_id: u64,
+    scene: [f32; SCENE_FLOATS],
+    meta: Ac4SceneMeta,
+}
 
 thread_local! {
     static AC4_LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -888,6 +924,13 @@ enum BinauralBackend {
 }
 
 impl BinauralBackend {
+    fn delay_samples(&self) -> u32 {
+        match self {
+            Self::Legacy(stage) => (stage.staged + QMF_HOP_SAMPLES) as u32,
+            Self::OpenJoc(stage) => stage.lfe_delay_samples as u32,
+        }
+    }
+
     fn reset(&mut self, controls: &mut SpatialControls) {
         match self {
             Self::Legacy(stage) => stage.reset(controls),
@@ -936,6 +979,8 @@ struct Ac4SpatialRenderer {
     initialized: bool,
     scratch: Vec<f64>,
     last_scene: Option<[f32; SCENE_FLOATS]>,
+    last_scene_meta: Option<Ac4SceneMeta>,
+    non_finite_samples: u64,
     lim_gain: f64,
 }
 
@@ -972,6 +1017,8 @@ impl Ac4SpatialRenderer {
                         initialized: false,
                         scratch: Vec::new(),
                         last_scene: None,
+                        last_scene_meta: None,
+                        non_finite_samples: 0,
                         lim_gain: 1.0,
                     };
                 }
@@ -987,6 +1034,8 @@ impl Ac4SpatialRenderer {
                     initialized: false,
                     scratch: Vec::new(),
                     last_scene: None,
+                    last_scene_meta: None,
+                    non_finite_samples: 0,
                     lim_gain: 1.0,
                 };
             }
@@ -998,6 +1047,8 @@ impl Ac4SpatialRenderer {
                 initialized: false,
                 scratch: Vec::new(),
                 last_scene: None,
+                last_scene_meta: None,
+                non_finite_samples: 0,
                 lim_gain: 1.0,
             };
         }
@@ -1014,6 +1065,8 @@ impl Ac4SpatialRenderer {
             initialized: false,
             scratch: Vec::new(),
             last_scene: None,
+            last_scene_meta: None,
+            non_finite_samples: 0,
             lim_gain: 1.0,
         }
     }
@@ -1038,6 +1091,8 @@ impl Ac4SpatialRenderer {
         self.prev_gains.clear();
         self.initialized = false;
         self.last_scene = None;
+        self.last_scene_meta = None;
+        self.non_finite_samples = 0;
         self.lim_gain = 1.0;
         if let Some(bin) = self.binaural.as_mut() {
             bin.reset(&mut self.controls);
@@ -1146,6 +1201,8 @@ impl Ac4SpatialRenderer {
                 let s = f64::from(raw);
                 if s.is_finite() {
                     sum_sq += s * s;
+                } else {
+                    self.non_finite_samples = self.non_finite_samples.saturating_add(1);
                 }
             }
             let raw_rms = if n > 0 { (sum_sq / n as f64).sqrt() } else { 0.0 };
@@ -1287,6 +1344,8 @@ impl Ac4SpatialRenderer {
                     if s.is_finite() {
                         lfe_sq += s * s;
                         mix[i * ch_count + lfe_ch] += s;
+                    } else {
+                        self.non_finite_samples = self.non_finite_samples.saturating_add(1);
                     }
                 }
             } else if ch_count >= 2 {
@@ -1297,6 +1356,8 @@ impl Ac4SpatialRenderer {
                         let row = i * ch_count;
                         mix[row] += s * 0.25;
                         mix[row + 1] += s * 0.25;
+                    } else {
+                        self.non_finite_samples = self.non_finite_samples.saturating_add(1);
                     }
                 }
             }
@@ -1316,6 +1377,19 @@ impl Ac4SpatialRenderer {
         scene_out[62] = self.controls.walk[1] as f32;
         scene_out[63] = self.controls.walk[2] as f32;
         self.last_scene = Some(scene_out);
+        let renderer_delay = self
+            .binaural
+            .as_ref()
+            .map_or(0, BinauralBackend::delay_samples);
+        self.last_scene_meta = Some(Ac4SceneMeta {
+            confirmed: scene.confirmed && n_obj > 0 && !groups.is_empty(),
+            presentation_id: scene.presentation_id,
+            substream_id: scene.substream_index,
+            sequence: scene.sequence,
+            source_object_count: n_obj as u32,
+            visible_group_count: groups.len().min(15) as u32,
+            delay_samples: scene.delay_samples.saturating_add(renderer_delay),
+        });
 
         let out_start = out_pcm.len();
 
@@ -1379,11 +1453,21 @@ impl Ac4SpatialRenderer {
     }
 }
 
-fn build_decoder(dialogue_enhancement_db: i32) -> Ac4Decoder {
+fn build_decoder(
+    extradata: &[u8],
+    presentation_id: i32,
+    dialogue_enhancement_db: i32,
+) -> Ac4Decoder {
     let mut params = CodecParameters::audio(CodecId::new("ac4"));
     params.sample_rate = Some(48_000);
     params.channels = Some(2);
     let mut dec = Ac4Decoder::new(&params);
+    if !extradata.is_empty() {
+        dec.set_extradata(extradata);
+    }
+    if presentation_id >= 0 {
+        dec.set_preferred_presentation(presentation_id);
+    }
     dec.set_error_concealment(true);
     dec.set_latency_mode(LatencyMode::Raw);
     dec.set_decoding_mode(DecodingMode::Full);
@@ -1422,7 +1506,9 @@ struct Ac4Decoded {
     channels: usize,
     chmap: String,
     pcm: Vec<f32>,
-    scene: Option<[f32; SCENE_FLOATS]>,
+    scenes: Vec<(usize, [f32; SCENE_FLOATS], Ac4SceneMeta)>,
+    non_finite_samples: u64,
+    concealed_frames: u64,
 }
 
 fn ingest_frame(
@@ -1434,6 +1520,7 @@ fn ingest_frame(
     channels: &mut usize,
     chmap: &mut String,
     pcm: &mut Vec<f32>,
+    scenes: &mut Vec<(usize, [f32; SCENE_FLOATS], Ac4SceneMeta)>,
 ) {
     if let Some(info) = dec.last_info.as_ref() {
         if info.sample_rate > 0 {
@@ -1448,10 +1535,20 @@ fn ingest_frame(
         let target_map = renderer.chmap();
         if target_ch != *channels || chmap.as_str() != target_map {
             pcm.clear();
+            scenes.clear();
             *channels = target_ch;
             *chmap = target_map.to_string();
         }
+        let frame_offset = if target_ch > 0 {
+            pcm.len() / target_ch
+        } else {
+            0
+        };
         renderer.render_scene(&scene, gain_linear, pcm);
+        if let (Some(sc), Some(meta)) = (renderer.last_scene.take(), renderer.last_scene_meta.take())
+        {
+            scenes.push((frame_offset, sc, meta));
+        }
         return;
     }
     let Some(plane) = af.data.first() else {
@@ -1472,6 +1569,7 @@ fn ingest_frame(
     }
     if ch != *channels {
         pcm.clear();
+        scenes.clear();
         *channels = ch;
         *chmap = chmap_for_channels(ch).to_string_lossy().into_owned();
     }
@@ -1495,6 +1593,7 @@ fn drain_worker(
     flush_tail: bool,
 ) -> Result<Ac4Decoded, String> {
     let mut pcm = Vec::new();
+    let mut scenes = Vec::new();
     loop {
         match dec.receive_frame() {
             Ok(Frame::Audio(af)) => {
@@ -1507,6 +1606,7 @@ fn drain_worker(
                     channels,
                     chmap,
                     &mut pcm,
+                    &mut scenes,
                 );
             }
             Ok(_) => {}
@@ -1519,7 +1619,9 @@ fn drain_worker(
                     channels: *channels,
                     chmap: chmap.clone(),
                     pcm,
-                    scene: renderer.last_scene.take(),
+                    scenes,
+                    non_finite_samples: renderer.non_finite_samples,
+                    concealed_frames: dec.concealed_frames(),
                 });
             }
             Err(err) => return Err(err.to_string()),
@@ -1536,11 +1638,19 @@ pub struct Ac4Stream {
     chmap_cstr: CString,
     pcm_buf: Vec<f32>,
     pcm_offset: usize,
-    latest_scene: Option<[f32; SCENE_FLOATS]>,
+    produced_frames: u64,
+    pulled_frames: u64,
+    next_frame_id: u64,
+    scene_queue: VecDeque<Ac4SceneEntry>,
+    ready_scene: Option<Ac4SceneEntry>,
+    non_finite_samples: u64,
+    concealed_frames: u64,
 }
 
 impl Ac4Stream {
     fn new(
+        extradata: Vec<u8>,
+        presentation_id: i32,
         dialogue_enhancement_db: i32,
         output_mode: u32,
         engine: u32,
@@ -1559,7 +1669,7 @@ impl Ac4Stream {
             .name("ac4-decoder".into())
             .stack_size(AC4_STACK_BYTES)
             .spawn(move || {
-                let mut dec = build_decoder(dialogue_enhancement_db);
+                let mut dec = build_decoder(&extradata, presentation_id, dialogue_enhancement_db);
                 let mut renderer = Ac4SpatialRenderer::new(
                     output_mode,
                     engine,
@@ -1577,7 +1687,9 @@ impl Ac4Stream {
                     channels,
                     chmap: chmap.clone(),
                     pcm: Vec::new(),
-                    scene: None,
+                    scenes: Vec::new(),
+                    non_finite_samples: 0,
+                    concealed_frames: 0,
                 }));
                 while let Ok(cmd) = cmd_rx.recv() {
                     let res = match cmd {
@@ -1613,7 +1725,8 @@ impl Ac4Stream {
                             Err(err) => Err(err.to_string()),
                         },
                         Ac4Cmd::Reset => {
-                            dec = build_decoder(dialogue_enhancement_db);
+                            dec =
+                                build_decoder(&extradata, presentation_id, dialogue_enhancement_db);
                             renderer.reset();
                             channels = renderer.output_channels();
                             chmap = renderer.chmap().to_string();
@@ -1622,7 +1735,9 @@ impl Ac4Stream {
                                 channels,
                                 chmap: chmap.clone(),
                                 pcm: Vec::new(),
-                                scene: None,
+                                scenes: Vec::new(),
+                                non_finite_samples: 0,
+                                concealed_frames: 0,
                             })
                         }
                         Ac4Cmd::SetGain(db) => {
@@ -1632,7 +1747,9 @@ impl Ac4Stream {
                                 channels,
                                 chmap: chmap.clone(),
                                 pcm: Vec::new(),
-                                scene: None,
+                                scenes: Vec::new(),
+                                non_finite_samples: renderer.non_finite_samples,
+                                concealed_frames: dec.concealed_frames(),
                             })
                         }
                         Ac4Cmd::SetControls {
@@ -1652,7 +1769,9 @@ impl Ac4Stream {
                                 channels,
                                 chmap: chmap.clone(),
                                 pcm: Vec::new(),
-                                scene: None,
+                                scenes: Vec::new(),
+                                non_finite_samples: renderer.non_finite_samples,
+                                concealed_frames: dec.concealed_frames(),
                             })
                         }
                         Ac4Cmd::SetHeadTracking {
@@ -1666,7 +1785,9 @@ impl Ac4Stream {
                                 channels,
                                 chmap: chmap.clone(),
                                 pcm: Vec::new(),
-                                scene: None,
+                                scenes: Vec::new(),
+                                non_finite_samples: renderer.non_finite_samples,
+                                concealed_frames: dec.concealed_frames(),
                             })
                         }
                         Ac4Cmd::Shutdown => break,
@@ -1691,7 +1812,13 @@ impl Ac4Stream {
                     chmap_cstr,
                     pcm_buf: Vec::with_capacity(4096 * init.channels.max(2)),
                     pcm_offset: 0,
-                    latest_scene: None,
+                    produced_frames: 0,
+                    pulled_frames: 0,
+                    next_frame_id: 0,
+                    scene_queue: VecDeque::with_capacity(16),
+                    ready_scene: None,
+                    non_finite_samples: 0,
+                    concealed_frames: 0,
                 })
             }
             Ok(Err(e)) => Err(e),
@@ -1703,6 +1830,8 @@ impl Ac4Stream {
         if decoded.sample_rate > 0 {
             self.sample_rate = decoded.sample_rate;
         }
+        self.non_finite_samples = decoded.non_finite_samples;
+        self.concealed_frames = decoded.concealed_frames;
         let next_map = CString::new(decoded.chmap.as_str())
             .unwrap_or_else(|_| chmap_for_channels(decoded.channels));
         if decoded.channels > 0
@@ -1710,17 +1839,32 @@ impl Ac4Stream {
         {
             self.pcm_buf.clear();
             self.pcm_offset = 0;
+            self.scene_queue.clear();
+            self.ready_scene = None;
+            self.produced_frames = self.pulled_frames;
             self.channels = decoded.channels;
             self.chmap_cstr = next_map;
         } else if self.pcm_offset > 0 && self.pcm_offset >= self.pcm_buf.len() {
             self.pcm_buf.clear();
             self.pcm_offset = 0;
         }
+        let base_frame = self.produced_frames;
         if !decoded.pcm.is_empty() {
             self.pcm_buf.extend_from_slice(&decoded.pcm);
+            let added_frames = decoded.pcm.len() / self.channels.max(1);
+            self.produced_frames = self.produced_frames.saturating_add(added_frames as u64);
         }
-        if decoded.scene.is_some() {
-            self.latest_scene = decoded.scene;
+        for (rel_frame, scene, meta) in decoded.scenes {
+            self.next_frame_id = self.next_frame_id.saturating_add(1);
+            self.scene_queue.push_back(Ac4SceneEntry {
+                start_frame: base_frame.saturating_add(rel_frame as u64),
+                frame_id: self.next_frame_id,
+                scene,
+                meta,
+            });
+            while self.scene_queue.len() > 64 {
+                self.scene_queue.pop_front();
+            }
         }
     }
 
@@ -1753,7 +1897,12 @@ impl Ac4Stream {
         let _ = self.send_cmd(Ac4Cmd::Reset);
         self.pcm_buf.clear();
         self.pcm_offset = 0;
-        self.latest_scene = None;
+        self.produced_frames = 0;
+        self.pulled_frames = 0;
+        self.scene_queue.clear();
+        self.ready_scene = None;
+        self.non_finite_samples = 0;
+        self.concealed_frames = 0;
     }
 
     fn buffered_frames(&self) -> usize {
@@ -1779,7 +1928,36 @@ impl Ac4Stream {
             self.pcm_buf.drain(..self.pcm_offset);
             self.pcm_offset = 0;
         }
+        if frames > 0 {
+            let end_frame = self.pulled_frames.saturating_add(frames as u64);
+            while self
+                .scene_queue
+                .front()
+                .is_some_and(|e| e.start_frame < end_frame)
+            {
+                self.ready_scene = self.scene_queue.pop_front();
+            }
+            self.pulled_frames = end_frame;
+        }
         frames
+    }
+
+    fn take_scene(&mut self) -> Option<([f32; SCENE_FLOATS], Ac4SceneInfo)> {
+        let entry = self.ready_scene.take()?;
+        let info = Ac4SceneInfo {
+            frame_id: entry.frame_id,
+            confirmed: u32::from(entry.meta.confirmed),
+            presentation_id: entry.meta.presentation_id,
+            substream_id: entry.meta.substream_id,
+            sequence: entry.meta.sequence,
+            source_object_count: entry.meta.source_object_count,
+            visible_group_count: entry.meta.visible_group_count,
+            delay_samples: entry.meta.delay_samples,
+            buffered_samples: self.buffered_frames() as u32,
+            non_finite_samples: self.non_finite_samples.min(u64::from(u32::MAX)) as u32,
+            dropped_or_concealed: self.concealed_frames.min(u64::from(u32::MAX)) as u32,
+        };
+        Some((entry.scene, info))
     }
 }
 
@@ -1796,7 +1974,7 @@ impl Drop for Ac4Stream {
 
 #[no_mangle]
 pub extern "C" fn ac4_version() -> u32 {
-    2
+    3
 }
 
 #[no_mangle]
@@ -1813,9 +1991,9 @@ pub extern "C" fn ac4_last_error_cstr() -> *const c_char {
 
 #[no_mangle]
 pub unsafe extern "C" fn ac4_open_v3(
-    _extradata: *const u8,
-    _extradata_size: usize,
-    _presentation_id: i32,
+    extradata: *const u8,
+    extradata_size: usize,
+    presentation_id: i32,
     dialogue_enhancement_db: i32,
     _drc_mode: u32,
     output_mode: u32,
@@ -1827,6 +2005,11 @@ pub unsafe extern "C" fn ac4_open_v3(
     recenter_sec: f64,
     gain_db: f64,
 ) -> *mut Ac4Stream {
+    let extradata_vec = if !extradata.is_null() && extradata_size > 0 {
+        std::slice::from_raw_parts(extradata, extradata_size).to_vec()
+    } else {
+        Vec::new()
+    };
     let layout_str = if layout.is_null() {
         String::from("5.1")
     } else {
@@ -1844,6 +2027,8 @@ pub unsafe extern "C" fn ac4_open_v3(
             .to_string()
     };
     match Ac4Stream::new(
+        extradata_vec,
+        presentation_id,
         dialogue_enhancement_db,
         output_mode,
         engine,
@@ -2064,18 +2249,30 @@ pub unsafe extern "C" fn ac4_set_head_tracking(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn ac4_scene(stream: *mut Ac4Stream, out: *mut f32) -> i32 {
+pub unsafe extern "C" fn ac4_scene_v2(
+    stream: *mut Ac4Stream,
+    out: *mut f32,
+    info: *mut Ac4SceneInfo,
+) -> i32 {
     let Some(stream) = stream.as_mut() else {
         return 0;
     };
     if out.is_null() {
         return 0;
     }
-    let Some(scene) = stream.latest_scene.take() else {
+    let Some((scene, meta)) = stream.take_scene() else {
         return 0;
     };
     std::slice::from_raw_parts_mut(out, SCENE_FLOATS).copy_from_slice(&scene);
+    if !info.is_null() {
+        *info = meta;
+    }
     1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ac4_scene(stream: *mut Ac4Stream, out: *mut f32) -> i32 {
+    ac4_scene_v2(stream, out, std::ptr::null_mut())
 }
 
 #[no_mangle]

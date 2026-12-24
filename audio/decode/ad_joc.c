@@ -509,7 +509,9 @@ static void poll_and_apply_controls(struct priv *p)
     }
 }
 
-static void emit_scene_udp(struct priv *p)
+static bool classify_has_joc(struct priv *p);
+
+static void emit_scene_udp(struct priv *p, double frame_pts)
 {
     if (!p->stream || p->out_mode == JOC_MODE_OBJECTS16 || p->scene_port <= 0 || p->path != PATH_JOC)
         return;
@@ -521,18 +523,10 @@ static void emit_scene_udp(struct priv *p)
 
     pkt.magic = JOC_SCENE_MAGIC;
     pkt.version = JOC_UDP_VERSION;
-    pkt.flags = (p->binaural ? JOC_SCENE_FLAG_BINAURAL : 0u) | JOC_SCENE_FLAG_CONFIRMED;
+    pkt.flags = (p->binaural ? JOC_SCENE_FLAG_BINAURAL : 0u) |
+                (classify_has_joc(p) ? JOC_SCENE_FLAG_CONFIRMED : 0u);
     pkt.profile = p->profile;
-
-    if (p->have_pts) {
-        int32_t buffered = joc_buffered(p->stream);
-        double lead = (buffered > JOC_FRAME_SAMPLES)
-                          ? (double)(buffered - JOC_FRAME_SAMPLES)
-                          : 0.0;
-        pkt.pts = p->next_pts + lead / 48000.0;
-    } else {
-        pkt.pts = 0.0;
-    }
+    pkt.pts = (frame_pts != MP_NOPTS_VALUE) ? frame_pts : 0.0;
 
     joc_sock_t fd = JOC_INVALID_SOCK;
     joc_mutex_lock(&g_udp.lock);
@@ -611,8 +605,6 @@ static void push_bed(struct priv *p, const uint8_t *data, int bytes)
         if (joc_push_pcm(p->stream, p->bed, (size_t)samples, (size_t)channels) != 0) {
             MP_ERR(p->public.f, "renderer refused bed PCM (%d ch, %d samples): %s\n",
                    channels, samples, joc_last_error_cstr());
-        } else {
-            emit_scene_udp(p);
         }
         av_frame_unref(p->avframe);
     }
@@ -639,11 +631,8 @@ static void feed(struct priv *p, int end_of_stream)
             break;
         }
         p->frames_in++;
-        if (p->needs_bed_pcm) {
+        if (p->needs_bed_pcm)
             push_bed(p, p->carry, (int)bytes);
-        } else {
-            emit_scene_udp(p);
-        }
         int left = p->carry_len - (int)bytes;
         if (left > 0)
             memmove(p->carry, p->carry + bytes, (size_t)left);
@@ -715,22 +704,30 @@ static bool emit(struct mp_filter *f)
         for (size_t i = 0; i < (size_t)produced * (size_t)p->out_channels; i++)
             s[i] = quantize_int24(s[i]);
     }
+    double frame_pts = p->have_pts ? p->next_pts : MP_NOPTS_VALUE;
     mp_aframe_set_size(frame, (int)produced);
-    mp_aframe_set_pts(frame, p->next_pts);
-    p->next_pts += (double)produced / 48000.0;
+    mp_aframe_set_pts(frame, frame_pts);
+    if (p->have_pts)
+        p->next_pts += (double)produced / 48000.0;
     p->samples_out += produced;
     if (p->frames_in != p->last_report && p->frames_in % 128 == 0) {
         p->last_report = p->frames_in;
         JocStatus st;
         memset(&st, 0, sizeof(st));
         joc_status(p->stream, &st);
-        MP_VERBOSE(f, "frames_in=%llu samples_out=%llu buffered=%u oamd=%u\n",
+        MP_VERBOSE(f, "frames_in=%llu samples_out=%llu buffered=%u oamd=%u "
+                      "missing_joc=%u non_finite=%llu over_unity=%llu peak=%.3f\n",
                    (unsigned long long)p->frames_in,
                    (unsigned long long)p->samples_out,
                    st.buffered_frames,
-                   st.oamd_payloads);
+                   st.oamd_payloads,
+                   st.missing_joc_frames,
+                   (unsigned long long)st.non_finite,
+                   (unsigned long long)st.over_unity,
+                   st.peak);
     }
     mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, frame));
+    emit_scene_udp(p, frame_pts);
     return true;
 }
 
@@ -845,7 +842,6 @@ static void ad_joc_process(struct mp_filter *f)
             if (classify_has_joc(p)) {
                 p->path = PATH_JOC;
                 clear_probe_packets(p);
-                emit_scene_udp(p);
             } else if (switch_to_native(f, p)) {
                 struct mp_pin *child_in = p->native->f->pins[0];
                 for (int i = 0; i < p->num_probe_packets; i++) {
@@ -908,7 +904,6 @@ static void ad_joc_process(struct mp_filter *f)
         if (classify_has_joc(p)) {
             p->path = PATH_JOC;
             clear_probe_packets(p);
-            emit_scene_udp(p);
         } else {
             process_host(f, p);
             return;
@@ -934,16 +929,19 @@ static void ad_joc_reset(struct mp_filter *f)
             joc_set_head_tracking(p->stream, p->head_track_mode, p->recenter_sec, 0);
         }
         p->applied_ctrl_gen = 0;
+        p->applied_gain_gen = 0;
         poll_and_apply_controls(p);
     }
     p->frames_in = 0;
     p->samples_out = 0;
+    p->last_report = 0;
     if (p->avctx)
         avcodec_flush_buffers(p->avctx);
     if (p->path == PATH_NATIVE)
         return;
     p->carry_len = 0;
     p->have_pts = false;
+    p->next_pts = MP_NOPTS_VALUE;
     p->eof = false;
     p->eof_pending = false;
     mp_frame_unref(&p->eof_frame);

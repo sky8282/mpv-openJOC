@@ -9,6 +9,20 @@ extern "C" {
 
 typedef struct Ac4Stream Ac4Stream;
 
+typedef struct Ac4SceneInfo {
+    uint64_t frame_id;
+    uint32_t confirmed;
+    int32_t presentation_id;
+    uint32_t substream_id;
+    uint32_t sequence;
+    uint32_t source_object_count;
+    uint32_t visible_group_count;
+    uint32_t delay_samples;
+    uint32_t buffered_samples;
+    uint32_t non_finite_samples;
+    uint32_t dropped_or_concealed;
+} Ac4SceneInfo;
+
 #define AC4_SCENE_FLOATS  64
 #define AC4_MODE_AUTO     0u
 #define AC4_MODE_SPEAKER  1u
@@ -83,6 +97,7 @@ int32_t ac4_set_head_tracking(Ac4Stream *stream,
                               double recenter_sec,
                               uint32_t recenter_now);
 int32_t ac4_scene(Ac4Stream *stream, float *out);
+int32_t ac4_scene_v2(Ac4Stream *stream, float *out, Ac4SceneInfo *info);
 int32_t ac4_buffered(Ac4Stream *stream);
 uint32_t ac4_sample_rate(Ac4Stream *stream);
 uint32_t ac4_output_channels(Ac4Stream *stream);

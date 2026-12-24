@@ -35,7 +35,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust (x86_64-pc-windows-gnu)
         uses: dtolnay/rust-toolchain@master
@@ -106,7 +106,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@master
@@ -234,7 +234,7 @@ jobs:
           "$HOME/.cargo/bin/cargo" --version
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Restore static deps cache (${{ matrix.arch }})
         id: cache-linux-deps

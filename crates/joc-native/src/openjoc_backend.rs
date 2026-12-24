@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use openjoc_api::admission::{
     inspect_complete_access_unit, AdmissionPolicy, JocClassification,
@@ -168,9 +168,9 @@ struct HeadTrackState {
     ref_pitch: f64,
     last_raw_yaw: f64,
     last_raw_pitch: f64,
-    still_since: Instant,
-    last_step: Instant,
-    last_request: Instant,
+    audio_time_sec: f64,
+    still_since_sec: f64,
+    last_request_sec: f64,
     last_sent_yaw: f64,
     last_sent_pitch: f64,
     last_sent_roll: f64,
@@ -180,7 +180,6 @@ struct HeadTrackState {
 
 impl HeadTrackState {
     fn new(mode: u32, recenter_sec: f64) -> Self {
-        let now = Instant::now();
         Self {
             mode,
             recenter_sec: recenter_sec.clamp(0.5, 30.0),
@@ -191,9 +190,9 @@ impl HeadTrackState {
             ref_pitch: 0.0,
             last_raw_yaw: 0.0,
             last_raw_pitch: 0.0,
-            still_since: now,
-            last_step: now,
-            last_request: now,
+            audio_time_sec: 0.0,
+            still_since_sec: 0.0,
+            last_request_sec: -1.0,
             last_sent_yaw: 0.0,
             last_sent_pitch: 0.0,
             last_sent_roll: 0.0,
@@ -212,7 +211,7 @@ impl HeadTrackState {
             self.ref_pitch = self.raw_pitch;
             self.last_raw_yaw = self.raw_yaw;
             self.last_raw_pitch = self.raw_pitch;
-            self.still_since = Instant::now();
+            self.still_since_sec = self.audio_time_sec;
         }
         self.force_send = true;
     }
@@ -227,7 +226,7 @@ impl HeadTrackState {
         let dy = wrap_pi(yaw - self.last_raw_yaw).abs();
         let dp = (pitch - self.last_raw_pitch).abs();
         if dy > 0.015 || dp > 0.015 {
-            self.still_since = Instant::now();
+            self.still_since_sec = self.audio_time_sec;
             self.last_raw_yaw = yaw;
             self.last_raw_pitch = pitch;
         }
@@ -237,7 +236,14 @@ impl HeadTrackState {
         self.pose_dirty = true;
     }
 
-    fn step_and_orientation(&mut self) -> Option<ListenerOrientation> {
+    fn step_and_orientation(&mut self, dt_sec: f64) -> Option<ListenerOrientation> {
+        let dt = if dt_sec.is_finite() {
+            dt_sec.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        self.audio_time_sec += dt;
+
         if self.mode == HEAD_TRACK_OFF {
             if !self.force_send
                 && self.last_sent_yaw.abs() <= 1e-6
@@ -247,11 +253,9 @@ impl HeadTrackState {
                 self.pose_dirty = false;
                 return None;
             }
-            let now = Instant::now();
             self.force_send = false;
             self.pose_dirty = false;
-            self.last_step = now;
-            self.last_request = now;
+            self.last_request_sec = self.audio_time_sec;
             self.last_sent_yaw = 0.0;
             self.last_sent_pitch = 0.0;
             self.last_sent_roll = 0.0;
@@ -276,15 +280,11 @@ impl HeadTrackState {
             }
         }
 
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_step).as_secs_f64().min(0.25);
-        self.last_step = now;
-
         let (eff_yaw, eff_pitch, eff_roll) = match self.mode {
             HEAD_TRACK_AIRPODS => {
                 let dy = wrap_pi(self.raw_yaw - self.ref_yaw);
                 let dp = self.raw_pitch - self.ref_pitch;
-                let dwell = now.duration_since(self.still_since).as_secs_f64();
+                let dwell = self.audio_time_sec - self.still_since_sec;
                 if dt > 0.0 && dwell >= 0.6 {
                     let tau = self.recenter_sec.max(0.5);
                     let alpha = 1.0 - (-dt / tau).exp();
@@ -313,13 +313,13 @@ impl HeadTrackState {
                 self.pose_dirty = false;
                 return None;
             }
-            if now.duration_since(self.last_request).as_secs_f64() < MIN_HRIR_UPDATE_INTERVAL_SEC {
+            if self.audio_time_sec - self.last_request_sec < MIN_HRIR_UPDATE_INTERVAL_SEC {
                 return None;
             }
         }
         self.force_send = false;
         self.pose_dirty = false;
-        self.last_request = now;
+        self.last_request_sec = self.audio_time_sec;
         self.last_sent_yaw = eff_yaw;
         self.last_sent_pitch = eff_pitch;
         self.last_sent_roll = eff_roll;
@@ -327,12 +327,11 @@ impl HeadTrackState {
     }
 
     fn reset(&mut self) {
-        let now = Instant::now();
         self.ref_yaw = self.raw_yaw;
         self.ref_pitch = self.raw_pitch;
-        self.still_since = now;
-        self.last_step = now;
-        self.last_request = now;
+        self.audio_time_sec = 0.0;
+        self.still_since_sec = 0.0;
+        self.last_request_sec = -1.0;
         self.last_sent_yaw = 0.0;
         self.last_sent_pitch = 0.0;
         self.last_sent_roll = 0.0;
@@ -623,6 +622,7 @@ pub struct OpenJocEngine {
     output_channels: usize,
     chmap_cstr: CString,
     gain_linear: f32,
+    cur_gain_linear: f32,
     pcm_buf: Vec<f32>,
     pcm_offset: usize,
     frames_in: u64,
@@ -763,6 +763,7 @@ impl OpenJocEngine {
             output_channels,
             chmap_cstr,
             gain_linear,
+            cur_gain_linear: gain_linear,
             pcm_buf: Vec::with_capacity(4096 * output_channels),
             pcm_offset: 0,
             frames_in: 0,
@@ -800,16 +801,16 @@ impl OpenJocEngine {
 
     pub fn set_head_tracking(&mut self, mode: u32, recenter_sec: f64, recenter_now: bool) {
         self.head_track.set_mode(mode, recenter_sec, recenter_now);
-        self.sync_head_tracking();
+        self.sync_head_tracking(0.0);
         self.scene_dirty = true;
     }
 
     pub fn set_controls(&mut self, yaw: f64, pitch: f64, roll: f64) {
         self.head_track.set_pose(yaw, pitch, roll);
-        self.sync_head_tracking();
+        self.sync_head_tracking(0.0);
     }
 
-    fn sync_head_tracking(&mut self) {
+    fn sync_head_tracking(&mut self, dt_sec: f64) {
         if !self.is_dynamic_binaural {
             return;
         }
@@ -817,7 +818,7 @@ impl OpenJocEngine {
             return;
         };
         let epoch = self.session.listener_orientation_stream_epoch().unwrap_or(0);
-        if let Some(orientation) = self.head_track.step_and_orientation() {
+        if let Some(orientation) = self.head_track.step_and_orientation(dt_sec) {
             worker.request(orientation, epoch);
             self.profiler.hrir_requests += 1;
         }
@@ -836,24 +837,43 @@ impl OpenJocEngine {
         }
         let mut sum_sq = 0.0_f64;
         let count = frame.interleaved_f32.len();
+        let ch = self.output_channels.max(1);
+        let frames = count / ch;
+        let ramp_len = frames.min(256);
+        let start_g = self.cur_gain_linear;
+        let delta_g = self.gain_linear - start_g;
+        let do_ramp = ramp_len > 0 && delta_g.abs() > 1.0e-6;
+        let inv_ramp = if ramp_len > 0 {
+            1.0 / (ramp_len as f32)
+        } else {
+            1.0
+        };
         self.pcm_buf.reserve(count);
-        for &raw in &frame.interleaved_f32 {
-            let v = raw * self.gain_linear;
-            if !v.is_finite() {
-                self.non_finite = self.non_finite.saturating_add(1);
-                self.pcm_buf.push(0.0);
-                continue;
+        for (idx, chunk) in frame.interleaved_f32.chunks(ch).enumerate() {
+            let g = if do_ramp && idx < ramp_len {
+                start_g + delta_g * ((idx + 1) as f32 * inv_ramp)
+            } else {
+                self.gain_linear
+            };
+            for &raw in chunk {
+                let v = raw * g;
+                if !v.is_finite() {
+                    self.non_finite = self.non_finite.saturating_add(1);
+                    self.pcm_buf.push(0.0);
+                    continue;
+                }
+                let av = f64::from(v.abs());
+                if av > self.peak {
+                    self.peak = av;
+                }
+                if av > 1.0 {
+                    self.over_unity = self.over_unity.saturating_add(1);
+                }
+                sum_sq += av * av;
+                self.pcm_buf.push(v);
             }
-            let av = f64::from(v.abs());
-            if av > self.peak {
-                self.peak = av;
-            }
-            if av > 1.0 {
-                self.over_unity = self.over_unity.saturating_add(1);
-            }
-            sum_sq += av * av;
-            self.pcm_buf.push(v);
         }
+        self.cur_gain_linear = self.gain_linear;
         if count > 0 {
             let rms = (sum_sq / count as f64).sqrt() as f32;
             self.last_rms = self.last_rms * 0.6 + rms * 0.4;
@@ -892,7 +912,7 @@ impl OpenJocEngine {
         }
 
         self.drain_output_frames();
-        self.sync_head_tracking();
+        self.sync_head_tracking(1536.0 / 48_000.0);
         let packet = OpenJocPacket {
             data: bytes,
             pts_samples: None,
@@ -1014,6 +1034,7 @@ impl OpenJocEngine {
             worker.reset_epoch(epoch);
         }
         self.head_track.reset();
+        self.cur_gain_linear = self.gain_linear;
         self.pcm_buf.clear();
         self.pcm_offset = 0;
         self.frames_in = 0;

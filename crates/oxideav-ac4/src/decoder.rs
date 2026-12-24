@@ -135,6 +135,7 @@ pub struct AjocSceneFrame {
     pub lfe: Option<Vec<f32>>,
     pub objects: Vec<Vec<f32>>,
     pub meta: Vec<AjocObjectState>,
+    pub subblocks: Vec<Vec<AjocObjectState>>,
     pub confirmed: bool,
     pub presentation_id: i32,
     pub substream_index: u32,
@@ -4130,7 +4131,7 @@ impl Ac4Decoder {
         // — in core decoding mode the substream renders its downmix
         // signal set (described by the first OAMD portion, §4.8.3.4)
         // without the spatial reconstruction.
-        let (objects, lfe, body, _metadata) = if core_mode {
+        let (objects, mut lfe, body, _metadata) = if core_mode {
             dec.decode_substream_pcm_core(
                 substream,
                 &params,
@@ -4148,17 +4149,16 @@ impl Ac4Decoder {
             )?
         };
         let samples = info.frame_length;
-        // Output layout mirrors the rendered signal set: decoded LFE
-        // slot first when signalled, then the fullband objects (full
-        // decoding) or downmix signals (core decoding).
-        // Full decoding reconstructs the objects in one QMF analysis /
-        // synthesis pass; the LFE (coded directly) and the core-mode
-        // downmix set are not characterised here and report no delay.
         self.route_delay = if core_mode {
             0
         } else {
             qmf::QMF_ROUND_TRIP_DELAY
         };
+        if !core_mode && self.route_delay > 0 {
+            if let Some(lfe_pcm) = lfe.as_mut() {
+                *lfe_pcm = self.lfe_align[0].delay(lfe_pcm, self.route_delay);
+            }
+        }
         let channels_out = if core_mode {
             num_dmx + usize::from(desc.b_lfe)
         } else {
@@ -4209,10 +4209,20 @@ impl Ac4Decoder {
                 objects.len()
             ];
         }
-        let mut prev_gain = 1.0_f32;
-        for (o, st) in self.ajoc_obj_states.iter_mut().enumerate() {
-            if let Some(blks) = oamd_src.object_blocks.get(o + lfe_off) {
-                for blk in blks {
+        let max_blks = (0..objects.len())
+            .filter_map(|o| oamd_src.object_blocks.get(o + lfe_off).map(|b| b.len()))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut subblocks = Vec::with_capacity(max_blks);
+        for b_idx in 0..max_blks {
+            let mut prev_gain = 1.0_f32;
+            for (o, st) in self.ajoc_obj_states.iter_mut().enumerate() {
+                if let Some(blk) = oamd_src
+                    .object_blocks
+                    .get(o + lfe_off)
+                    .and_then(|blks| blks.get(b_idx))
+                {
                     st.active = !blk.b_object_not_active;
                     match blk.basic_status {
                         crate::oamd::InfoStatus::Default => {
@@ -4227,7 +4237,8 @@ impl Ac4Decoder {
                                         Some(crate::oamd::ObjectGain::Value(v)) => {
                                             let db = crate::oamd::ObjectGain::Value(v)
                                                 .db()
-                                                .unwrap_or(0) as f32;
+                                                .unwrap_or(0)
+                                                as f32;
                                             st.gain = 10.0_f32.powf(db / 20.0);
                                         }
                                         Some(crate::oamd::ObjectGain::NegInf) => {
@@ -4268,8 +4279,9 @@ impl Ac4Decoder {
                         crate::oamd::InfoStatus::Default | crate::oamd::InfoStatus::Reuse => {}
                     }
                 }
+                prev_gain = st.gain;
             }
-            prev_gain = st.gain;
+            subblocks.push(self.ajoc_obj_states.clone());
         }
         let sr = if info.sample_rate > 0 {
             info.sample_rate
@@ -4283,6 +4295,7 @@ impl Ac4Decoder {
             lfe,
             objects,
             meta: self.ajoc_obj_states.clone(),
+            subblocks,
             confirmed,
             presentation_id: chosen_idx as i32,
             substream_index: sub_idx as u32,

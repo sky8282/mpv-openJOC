@@ -7,7 +7,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use joc_core::jochrtf::{builtin_kernels, load_jochrtf};
 use joc_core::sofa_binaural::{head_rotation, source_offset, BinauralRenderer, RoomConstants};
@@ -21,7 +20,9 @@ use openjoc_render::{
     BinauralSourceBlock, DynamicBinauralRenderer, DynamicBinauralSource, SampleDelay, SourceId,
     DEFAULT_DYNAMIC_BINAURAL_TRANSITION_SAMPLES, MAX_DYNAMIC_BINAURAL_BLOCK_SAMPLES,
 };
-use oxideav_ac4::decoder::{Ac4Decoder, AjocSceneFrame, DecodingMode, LatencyMode};
+use oxideav_ac4::decoder::{
+    Ac4Decoder, AjocObjectState, AjocSceneFrame, DecodingMode, LatencyMode,
+};
 use oxideav_core::{AudioFrame, CodecId, CodecParameters, Decoder, Error, Frame, Packet, TimeBase};
 
 const ATTENUATION_DB: f64 = -4.5;
@@ -260,8 +261,8 @@ struct SpatialControls {
     last_pose_yaw: f64,
     last_pose_pitch: f64,
     last_pose_roll: f64,
-    still_since: Option<Instant>,
-    last_ht_update: Option<Instant>,
+    audio_time_sec: f64,
+    still_since_sec: f64,
 }
 
 impl Default for SpatialControls {
@@ -282,41 +283,42 @@ impl Default for SpatialControls {
             last_pose_yaw: 0.0,
             last_pose_pitch: 0.0,
             last_pose_roll: 0.0,
-            still_since: None,
-            last_ht_update: None,
+            audio_time_sec: 0.0,
+            still_since_sec: 0.0,
         }
     }
 }
 
 impl SpatialControls {
-    fn effective_angles(&mut self) -> (f64, f64, f64) {
+    fn effective_angles(&mut self, dt_sec: f64) -> (f64, f64, f64) {
+        let dt = if dt_sec.is_finite() {
+            dt_sec.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.audio_time_sec += dt;
         if self.head_track_mode == HEAD_TRACK_OFF {
             return (0.0, 0.0, 0.0);
         }
         if self.head_track_mode == HEAD_TRACK_AIRPODS {
-            let now = Instant::now();
             let dy_move = wrap_angle(self.yaw - self.last_pose_yaw).abs();
             let dp_move = (self.pitch - self.last_pose_pitch).abs();
             let dr_move = wrap_angle(self.roll - self.last_pose_roll).abs();
-            if dy_move > 0.015 || dp_move > 0.015 || dr_move > 0.015 || self.still_since.is_none() {
+            if dy_move > 0.015 || dp_move > 0.015 || dr_move > 0.015 {
                 self.last_pose_yaw = self.yaw;
                 self.last_pose_pitch = self.pitch;
                 self.last_pose_roll = self.roll;
-                self.still_since = Some(now);
+                self.still_since_sec = self.audio_time_sec;
             }
-            if let (Some(prev), Some(still)) = (self.last_ht_update, self.still_since) {
-                if now.duration_since(still).as_secs_f64() >= 0.6 {
-                    let dt = now.duration_since(prev).as_secs_f64().clamp(0.0, 1.0);
-                    let tau = self.recenter_sec.clamp(0.5, 30.0);
-                    let alpha = 1.0 - (-dt / tau).exp();
-                    self.ref_yaw =
-                        wrap_angle(self.ref_yaw + wrap_angle(self.yaw - self.ref_yaw) * alpha);
-                    self.ref_pitch += (self.pitch - self.ref_pitch) * alpha;
-                    self.ref_roll =
-                        wrap_angle(self.ref_roll + wrap_angle(self.roll - self.ref_roll) * alpha);
-                }
+            if dt > 0.0 && self.audio_time_sec - self.still_since_sec >= 0.6 {
+                let tau = self.recenter_sec.clamp(0.5, 30.0);
+                let alpha = 1.0 - (-dt / tau).exp();
+                self.ref_yaw =
+                    wrap_angle(self.ref_yaw + wrap_angle(self.yaw - self.ref_yaw) * alpha);
+                self.ref_pitch += (self.pitch - self.ref_pitch) * alpha;
+                self.ref_roll =
+                    wrap_angle(self.ref_roll + wrap_angle(self.roll - self.ref_roll) * alpha);
             }
-            self.last_ht_update = Some(now);
             return (
                 wrap_angle(self.yaw - self.ref_yaw),
                 self.pitch - self.ref_pitch,
@@ -327,15 +329,13 @@ impl SpatialControls {
     }
 
     fn recenter_now(&mut self) {
-        let now = Instant::now();
         self.ref_yaw = wrap_angle(self.yaw);
         self.ref_pitch = self.pitch;
         self.ref_roll = wrap_angle(self.roll);
         self.last_pose_yaw = self.yaw;
         self.last_pose_pitch = self.pitch;
         self.last_pose_roll = self.roll;
-        self.still_since = Some(now);
-        self.last_ht_update = Some(now);
+        self.still_since_sec = self.audio_time_sec;
     }
 }
 
@@ -379,7 +379,7 @@ impl BinauralStage {
             staged: 0,
             block_out: vec![0.0; BINAURAL_BLOCK_SAMPLES * 2],
         };
-        stage.apply_sources(&mut SpatialControls::default(), false);
+        stage.apply_sources(&mut SpatialControls::default(), 0.0, false);
         Some(stage)
     }
 
@@ -404,8 +404,8 @@ impl BinauralStage {
         10f64.powf(focus * (-15.0 + 21.0 * weight) / 20.0)
     }
 
-    fn apply_sources(&mut self, controls: &mut SpatialControls, fade: bool) {
-        let (yaw, pitch, roll) = controls.effective_angles();
+    fn apply_sources(&mut self, controls: &mut SpatialControls, dt_sec: f64, fade: bool) {
+        let (yaw, pitch, roll) = controls.effective_angles(dt_sec);
         let head = head_rotation(yaw, pitch, roll);
         self.renderer.set_listener_pose(&head, &controls.walk);
         let _ = self.renderer.set_source(
@@ -442,17 +442,19 @@ impl BinauralStage {
         self.renderer.reset();
         self.staging.fill(0.0);
         self.staged = 0;
-        self.apply_sources(controls, false);
+        self.apply_sources(controls, 0.0, false);
     }
 
     fn push_virtual_714(
         &mut self,
         v714: &[f64],
         samples: usize,
+        sample_rate: u32,
         gain_linear: f32,
         controls: &mut SpatialControls,
         out_pcm: &mut Vec<f32>,
     ) {
+        let block_dt = BINAURAL_BLOCK_SAMPLES as f64 / f64::from(sample_rate.max(1));
         let mut idx = 0usize;
         while idx < samples {
             let take = (BINAURAL_BLOCK_SAMPLES - self.staged).min(samples - idx);
@@ -470,7 +472,7 @@ impl BinauralStage {
             self.staged += take;
             idx += take;
             if self.staged == BINAURAL_BLOCK_SAMPLES {
-                self.apply_sources(controls, true);
+                self.apply_sources(controls, block_dt, true);
                 if let Ok(produced) = self.renderer.process(
                     &self.staging,
                     BINAURAL_BLOCK_SAMPLES,
@@ -497,7 +499,7 @@ impl BinauralStage {
                     self.staging[dst + ch] = 0.0;
                 }
             }
-            self.apply_sources(controls, true);
+            self.apply_sources(controls, aligned as f64 / 48_000.0, true);
             if let Ok(produced) = self.renderer.process(
                 &self.staging[..aligned * OUTPUT_CHANNELS],
                 aligned,
@@ -550,8 +552,67 @@ fn resolve_openjoc_vlayout(layout_name: &str) -> &'static str {
         "5.1.4" => "5.1.4",
         "7.1" => "7.1",
         "7.1.2" => "7.1.2",
+        "9.1.4" => "9.1.4",
         _ => "7.1.4",
     }
+}
+
+fn virtual_speaker_positions(vlayout: &str, ch_count: usize) -> Vec<Option<[f64; 3]>> {
+    let mut pos = vec![None; ch_count];
+    if ch_count >= 3 {
+        pos[0] = Some([-1.0, 1.0, 0.0]);
+        pos[1] = Some([1.0, 1.0, 0.0]);
+        pos[2] = Some([0.0, 1.0, 0.0]);
+    }
+    match vlayout {
+        "5.1" | "5.1.2" | "5.1.4" => {
+            if ch_count > 5 {
+                pos[4] = Some([-1.0, -0.5, 0.0]);
+                pos[5] = Some([1.0, -0.5, 0.0]);
+            }
+            if ch_count > 7 {
+                pos[6] = Some([-1.0, 0.5, 1.0]);
+                pos[7] = Some([1.0, 0.5, 1.0]);
+            }
+            if ch_count > 9 {
+                pos[8] = Some([-1.0, -0.5, 1.0]);
+                pos[9] = Some([1.0, -0.5, 1.0]);
+            }
+        }
+        "9.1.4" => {
+            if ch_count > 9 {
+                pos[4] = Some([-1.0, -1.0, 0.0]);
+                pos[5] = Some([1.0, -1.0, 0.0]);
+                pos[6] = Some([-1.0, 0.0, 0.0]);
+                pos[7] = Some([1.0, 0.0, 0.0]);
+                pos[8] = Some([-1.0, 0.5, 0.0]);
+                pos[9] = Some([1.0, 0.5, 0.0]);
+            }
+            if ch_count > 13 {
+                pos[10] = Some([-1.0, 0.5, 1.0]);
+                pos[11] = Some([1.0, 0.5, 1.0]);
+                pos[12] = Some([-1.0, -0.5, 1.0]);
+                pos[13] = Some([1.0, -0.5, 1.0]);
+            }
+        }
+        _ => {
+            if ch_count > 7 {
+                pos[4] = Some([-1.0, -1.0, 0.0]);
+                pos[5] = Some([1.0, -1.0, 0.0]);
+                pos[6] = Some([-1.0, 0.0, 0.0]);
+                pos[7] = Some([1.0, 0.0, 0.0]);
+            }
+            if ch_count > 9 {
+                pos[8] = Some([-1.0, 0.5, 1.0]);
+                pos[9] = Some([1.0, 0.5, 1.0]);
+            }
+            if ch_count > 11 {
+                pos[10] = Some([-1.0, -0.5, 1.0]);
+                pos[11] = Some([1.0, -0.5, 1.0]);
+            }
+        }
+    }
+    pos
 }
 
 struct Ac4WorkerShared {
@@ -689,18 +750,28 @@ struct OpenJocBinauralStage {
     lfe_index: Option<usize>,
     lfe_delay_samples: usize,
     lfe_delay: SampleDelay,
+    profile: u32,
+    ch_positions: Vec<Option<[f64; 3]>>,
+    prev_ch_weights: Vec<f64>,
+    prev_lfe_gain: f64,
     planar: Vec<Vec<f64>>,
     left_buf: Vec<f64>,
     right_buf: Vec<f64>,
     last_sent_yaw: f64,
     last_sent_pitch: f64,
     last_sent_roll: f64,
-    last_request: Instant,
+    audio_time_sec: f64,
+    last_request_sec: f64,
     force_update: bool,
 }
 
 impl OpenJocBinauralStage {
-    fn new(hrtf_path: &str, vlayout: &str, ch_count: usize) -> Result<Self, String> {
+    fn new(
+        hrtf_path: &str,
+        vlayout: &str,
+        ch_count: usize,
+        profile: u32,
+    ) -> Result<Self, String> {
         let hq = hrtf_path.trim();
         let lower = hq.to_ascii_lowercase();
         let mut bcfg = if !hq.is_empty() && lower.ends_with(".sofa") && Path::new(hq).is_file() {
@@ -752,9 +823,7 @@ impl OpenJocBinauralStage {
         )
         .map_err(|e| e.to_string())?;
         let worker = Ac4OrientationWorker::new(preparer.clone(), 0);
-        let past = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
+        let ch_positions = virtual_speaker_positions(vlayout, ch_count);
 
         Ok(Self {
             preparer,
@@ -764,34 +833,92 @@ impl OpenJocBinauralStage {
             lfe_index,
             lfe_delay_samples,
             lfe_delay: SampleDelay::new(lfe_delay_samples),
+            profile: profile.min(2),
+            ch_positions,
+            prev_ch_weights: vec![1.0; ch_count],
+            prev_lfe_gain: FRAC_1_SQRT_2,
             planar: vec![vec![0.0; max_block]; ch_count],
             left_buf: vec![0.0; max_block],
             right_buf: vec![0.0; max_block],
             last_sent_yaw: 0.0,
             last_sent_pitch: 0.0,
             last_sent_roll: 0.0,
-            last_request: past,
+            audio_time_sec: 0.0,
+            last_request_sec: -1.0,
             force_update: false,
         })
     }
 
-    fn sync_orientation(&mut self, controls: &mut SpatialControls) {
-        let (yaw, pitch, roll) = controls.effective_angles();
+    fn channel_interaction_weight(
+        &self,
+        ch_idx: usize,
+        head: &[[f64; 3]; 3],
+        controls: &SpatialControls,
+    ) -> f64 {
+        let has_walk =
+            controls.walk[0] != 0.0 || controls.walk[1] != 0.0 || controls.walk[2] != 0.0;
+        let has_focus = controls.focus > 0.0;
+        if !has_walk && !has_focus {
+            return 1.0;
+        }
+        let Some(base_pos) = self.ch_positions.get(ch_idx).and_then(|p| *p) else {
+            return 1.0;
+        };
+        let pos = [
+            base_pos[0],
+            base_pos[1],
+            (base_pos[2] * controls.height).clamp(-1.0, 1.0),
+        ];
+        let offset = source_offset(&pos, self.profile);
+        let vx = offset[0] - controls.walk[0];
+        let vy = offset[1] - controls.walk[1];
+        let vz = offset[2] - controls.walk[2];
+        let dist = (vx * vx + vy * vy + vz * vz).sqrt();
+        let dist_gain = if has_walk {
+            let base_dist = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2])
+                .sqrt()
+                .max(0.25);
+            (base_dist / dist.max(0.35)).clamp(0.25, 2.5)
+        } else {
+            1.0
+        };
+        let focus_gain = if has_focus {
+            if dist < 1.0e-9 {
+                10.0_f64.powf(6.0 * controls.focus / 20.0)
+            } else {
+                let face = head[1];
+                let cosine =
+                    ((face[0] * vx + face[1] * vy + face[2] * vz) / dist).clamp(-1.0, 1.0);
+                let weight = ((cosine + 1.0) * 0.5).powi(4);
+                10.0_f64.powf(controls.focus * (-15.0 + 21.0 * weight) / 20.0)
+            }
+        } else {
+            1.0
+        };
+        dist_gain * focus_gain
+    }
+
+    fn sync_orientation(
+        &mut self,
+        controls: &mut SpatialControls,
+        dt_sec: f64,
+    ) -> (f64, f64, f64) {
+        self.audio_time_sec += dt_sec;
+        let (yaw, pitch, roll) = controls.effective_angles(dt_sec);
         let epoch = self.engine.stream_epoch();
         let delta = wrap_angle(yaw - self.last_sent_yaw)
             .abs()
             .max((pitch - self.last_sent_pitch).abs())
             .max(wrap_angle(roll - self.last_sent_roll).abs());
-        let now = Instant::now();
         let due = self.force_update
-            || (delta >= 0.015 && now.duration_since(self.last_request).as_secs_f64() >= 0.03);
+            || (delta >= 0.015 && self.audio_time_sec - self.last_request_sec >= 0.025);
         if due {
             if let Some(orientation) = euler_to_orientation(yaw, pitch, roll) {
                 self.worker.request(orientation, epoch);
                 self.last_sent_yaw = yaw;
                 self.last_sent_pitch = pitch;
                 self.last_sent_roll = roll;
-                self.last_request = now;
+                self.last_request_sec = self.audio_time_sec;
                 self.force_update = false;
             }
         }
@@ -800,6 +927,7 @@ impl OpenJocBinauralStage {
                 drop(accepted.retired_kernels);
             }
         }
+        (yaw, pitch, roll)
     }
 
     fn mark_orientation_dirty(&mut self) {
@@ -833,9 +961,13 @@ impl OpenJocBinauralStage {
             }
         }
         self.lfe_delay = SampleDelay::new(self.lfe_delay_samples);
+        self.prev_ch_weights.fill(1.0);
+        self.prev_lfe_gain = FRAC_1_SQRT_2;
         self.last_sent_yaw = 0.0;
         self.last_sent_pitch = 0.0;
         self.last_sent_roll = 0.0;
+        self.audio_time_sec = 0.0;
+        self.last_request_sec = -1.0;
         self.force_update = true;
     }
 
@@ -844,21 +976,43 @@ impl OpenJocBinauralStage {
         mix: &[f64],
         ch_count: usize,
         samples: usize,
+        sample_rate: u32,
         gain_linear: f32,
         controls: &mut SpatialControls,
         out_pcm: &mut Vec<f32>,
     ) {
         let max_chunk = self.left_buf.len();
+        let sr = f64::from(sample_rate.max(1));
         let mut offset = 0usize;
         while offset < samples {
-            self.sync_orientation(controls);
             let chunk = (samples - offset).min(max_chunk);
+            let dt_sec = chunk as f64 / sr;
+            let (yaw, pitch, roll) = self.sync_orientation(controls, dt_sec);
+            let head = head_rotation(yaw, pitch, roll);
+            let inv_chunk = 1.0 / (chunk as f64);
             for c in 0..ch_count {
+                let target_w = self.channel_interaction_weight(c, &head, controls);
+                let prev_w = self.prev_ch_weights[c];
+                let delta_w = target_w - prev_w;
                 let plane = &mut self.planar[c][..chunk];
-                for i in 0..chunk {
-                    let v = mix[(offset + i) * ch_count + c];
-                    plane[i] = if v.is_finite() { v } else { 0.0 };
+                if delta_w.abs() > 1.0e-6 {
+                    for i in 0..chunk {
+                        let v = mix[(offset + i) * ch_count + c];
+                        let w = prev_w + delta_w * ((i + 1) as f64 * inv_chunk);
+                        plane[i] = if v.is_finite() { v * w } else { 0.0 };
+                    }
+                } else if (target_w - 1.0).abs() > 1.0e-6 {
+                    for i in 0..chunk {
+                        let v = mix[(offset + i) * ch_count + c];
+                        plane[i] = if v.is_finite() { v * target_w } else { 0.0 };
+                    }
+                } else {
+                    for i in 0..chunk {
+                        let v = mix[(offset + i) * ch_count + c];
+                        plane[i] = if v.is_finite() { v } else { 0.0 };
+                    }
                 }
+                self.prev_ch_weights[c] = target_w;
             }
             let mut blocks = Vec::with_capacity(self.mappings.len());
             for &(ch_idx, src_id) in &self.mappings {
@@ -871,13 +1025,17 @@ impl OpenJocBinauralStage {
             let right = &mut self.right_buf[..chunk];
             if self.engine.render_block(&blocks, left, right).is_ok() {
                 if let Some(lfe_ch) = self.lfe_index {
-                    let lfe_gain = controls.gains[0] * FRAC_1_SQRT_2;
+                    let target_lfe = controls.gains[0] * FRAC_1_SQRT_2;
+                    let prev_lfe = self.prev_lfe_gain;
+                    let delta_lfe = target_lfe - prev_lfe;
                     let lfe_plane = &self.planar[lfe_ch][..chunk];
                     for i in 0..chunk {
-                        let lfe_v = self.lfe_delay.process_sample(lfe_plane[i]) * lfe_gain;
+                        let lg = prev_lfe + delta_lfe * ((i + 1) as f64 * inv_chunk);
+                        let lfe_v = self.lfe_delay.process_sample(lfe_plane[i]) * lg;
                         left[i] += lfe_v;
                         right[i] += lfe_v;
                     }
+                    self.prev_lfe_gain = target_lfe;
                 }
                 let out_gain = gain_linear * OPENJOC_BINAURAL_REF_GAIN;
                 out_pcm.reserve(chunk * 2);
@@ -949,16 +1107,25 @@ impl BinauralBackend {
         mix: &[f64],
         ch_count: usize,
         samples: usize,
+        sample_rate: u32,
         gain_linear: f32,
         controls: &mut SpatialControls,
         out_pcm: &mut Vec<f32>,
     ) {
         match self {
             Self::Legacy(stage) => {
-                stage.push_virtual_714(mix, samples, gain_linear, controls, out_pcm);
+                stage.push_virtual_714(mix, samples, sample_rate, gain_linear, controls, out_pcm);
             }
             Self::OpenJoc(stage) => {
-                stage.push_virtual_speakers(mix, ch_count, samples, gain_linear, controls, out_pcm);
+                stage.push_virtual_speakers(
+                    mix,
+                    ch_count,
+                    samples,
+                    sample_rate,
+                    gain_linear,
+                    controls,
+                    out_pcm,
+                );
             }
         }
     }
@@ -980,11 +1147,40 @@ struct Ac4SpatialRenderer {
     scratch: Vec<f64>,
     last_scene: Option<[f32; SCENE_FLOATS]>,
     last_scene_meta: Option<Ac4SceneMeta>,
+    slot_centroids: [[f64; 3]; 15],
+    slot_occupied: [bool; 15],
+    cur_spk_gains: [f64; OUTPUT_CHANNELS],
+    cur_master_gain: f64,
+    master_gain_init: bool,
     non_finite_samples: u64,
     lim_gain: f64,
 }
 
 impl Ac4SpatialRenderer {
+    fn build(
+        layout: &'static SpeakerLayout,
+        binaural: Option<BinauralBackend>,
+        controls: SpatialControls,
+    ) -> Self {
+        Self {
+            layout,
+            binaural,
+            cur_spk_gains: controls.gains,
+            controls,
+            prev_gains: Vec::new(),
+            initialized: false,
+            scratch: Vec::new(),
+            last_scene: None,
+            last_scene_meta: None,
+            slot_centroids: [[0.0; 3]; 15],
+            slot_occupied: [false; 15],
+            cur_master_gain: 1.0,
+            master_gain_init: false,
+            non_finite_samples: 0,
+            lim_gain: 1.0,
+        }
+    }
+
     fn new(
         output_mode: u32,
         engine: u32,
@@ -1007,68 +1203,25 @@ impl Ac4SpatialRenderer {
                 let vlayout_name = resolve_openjoc_vlayout(layout_name);
                 let vlayout = SpeakerLayout::parse(vlayout_name)
                     .unwrap_or_else(|_| SpeakerLayout::default_20());
-                if let Ok(oj) = OpenJocBinauralStage::new(hrtf_path, vlayout_name, vlayout.channels)
+                if let Ok(oj) =
+                    OpenJocBinauralStage::new(hrtf_path, vlayout_name, vlayout.channels, profile)
                 {
-                    return Self {
-                        layout: vlayout,
-                        binaural: Some(BinauralBackend::OpenJoc(oj)),
-                        controls,
-                        prev_gains: Vec::new(),
-                        initialized: false,
-                        scratch: Vec::new(),
-                        last_scene: None,
-                        last_scene_meta: None,
-                        non_finite_samples: 0,
-                        lim_gain: 1.0,
-                    };
+                    return Self::build(vlayout, Some(BinauralBackend::OpenJoc(oj)), controls);
                 }
             }
             if let Some(bin) = BinauralStage::new(hrtf_path, profile) {
                 let v714 =
                     SpeakerLayout::parse("7.1.4").unwrap_or_else(|_| SpeakerLayout::default_20());
-                return Self {
-                    layout: v714,
-                    binaural: Some(BinauralBackend::Legacy(bin)),
-                    controls,
-                    prev_gains: Vec::new(),
-                    initialized: false,
-                    scratch: Vec::new(),
-                    last_scene: None,
-                    last_scene_meta: None,
-                    non_finite_samples: 0,
-                    lim_gain: 1.0,
-                };
+                return Self::build(v714, Some(BinauralBackend::Legacy(bin)), controls);
             }
-            return Self {
-                layout: SpeakerLayout::default_20(),
-                binaural: None,
-                controls,
-                prev_gains: Vec::new(),
-                initialized: false,
-                scratch: Vec::new(),
-                last_scene: None,
-                last_scene_meta: None,
-                non_finite_samples: 0,
-                lim_gain: 1.0,
-            };
+            return Self::build(SpeakerLayout::default_20(), None, controls);
         }
         let trimmed = layout_name.trim();
         let target = if trimmed.is_empty() { "5.1" } else { trimmed };
         let layout = SpeakerLayout::parse(target)
             .or_else(|_| SpeakerLayout::parse("5.1"))
             .unwrap_or_else(|_| SpeakerLayout::default_20());
-        Self {
-            layout,
-            binaural: None,
-            controls,
-            prev_gains: Vec::new(),
-            initialized: false,
-            scratch: Vec::new(),
-            last_scene: None,
-            last_scene_meta: None,
-            non_finite_samples: 0,
-            lim_gain: 1.0,
-        }
+        Self::build(layout, None, controls)
     }
 
     fn output_channels(&self) -> usize {
@@ -1092,6 +1245,10 @@ impl Ac4SpatialRenderer {
         self.initialized = false;
         self.last_scene = None;
         self.last_scene_meta = None;
+        self.slot_centroids = [[0.0; 3]; 15];
+        self.slot_occupied = [false; 15];
+        self.cur_spk_gains = self.controls.gains;
+        self.master_gain_init = false;
         self.non_finite_samples = 0;
         self.lim_gain = 1.0;
         if let Some(bin) = self.binaural.as_mut() {
@@ -1158,6 +1315,84 @@ impl Ac4SpatialRenderer {
         }
     }
 
+    fn apply_master_gain_and_limiter(
+        &mut self,
+        out_pcm: &mut [f32],
+        out_start: usize,
+        gain_linear: f32,
+    ) {
+        let out_ch = self.output_channels();
+        if out_ch == 0 || out_pcm.len() <= out_start {
+            return;
+        }
+        let target_gain = if gain_linear.is_finite() {
+            f64::from(gain_linear)
+        } else {
+            1.0
+        };
+        if !self.master_gain_init {
+            self.cur_master_gain = target_gain;
+            self.master_gain_init = true;
+        }
+        let frames = (out_pcm.len() - out_start) / out_ch;
+        let ramp_len = frames.min(256);
+        let start_gain = self.cur_master_gain;
+        let gain_delta = target_gain - start_gain;
+        let do_gain_ramp = ramp_len > 0 && gain_delta.abs() > 1.0e-6;
+        let inv_ramp = if ramp_len > 0 {
+            1.0 / (ramp_len as f64)
+        } else {
+            1.0
+        };
+
+        const KNEE: f64 = 0.88;
+        const CEIL: f64 = 0.985;
+        const SPAN: f64 = CEIL - KNEE;
+        const ATTACK: f64 = 0.15;
+        const RELEASE: f64 = 0.0004;
+
+        for (idx, frame) in out_pcm[out_start..].chunks_exact_mut(out_ch).enumerate() {
+            let mg = if do_gain_ramp && idx < ramp_len {
+                start_gain + gain_delta * ((idx + 1) as f64 * inv_ramp)
+            } else {
+                target_gain
+            };
+            let mut peak = 0.0f64;
+            for s in frame.iter_mut() {
+                let v = f64::from(*s) * mg;
+                let fv = if v.is_finite() { v } else { 0.0 };
+                *s = fv as f32;
+                let a = fv.abs();
+                if a > peak {
+                    peak = a;
+                }
+            }
+            let target_lim = if peak > KNEE {
+                let soft_peak = KNEE + SPAN * ((peak - KNEE) / SPAN).tanh();
+                soft_peak / peak
+            } else {
+                1.0
+            };
+            if target_lim < self.lim_gain {
+                self.lim_gain += (target_lim - self.lim_gain) * ATTACK;
+            } else {
+                self.lim_gain += (target_lim - self.lim_gain) * RELEASE;
+            }
+            if self.lim_gain < 0.999999 {
+                let g = self.lim_gain;
+                for s in frame.iter_mut() {
+                    let mut v = f64::from(*s) * g;
+                    let a = v.abs();
+                    if a > CEIL {
+                        v = v.signum() * (KNEE + SPAN * ((a - KNEE) / SPAN).tanh());
+                    }
+                    *s = v as f32;
+                }
+            }
+        }
+        self.cur_master_gain = target_gain;
+    }
+
     fn render_scene(&mut self, scene: &AjocSceneFrame, gain_linear: f32, out_pcm: &mut Vec<f32>) {
         let samples = scene.samples;
         if samples == 0 {
@@ -1176,19 +1411,17 @@ impl Ac4SpatialRenderer {
             self.prev_gains = vec![[0.0; MAX_SPEAKER_CHANNELS]; n_obj];
             self.initialized = false;
         }
-        let ramp_len = samples.min(256);
-        let inv_ramp = 1.0 / (ramp_len as f64);
 
         let mut scene_out = [0.0f32; SCENE_FLOATS];
         let is_openjoc_binaural = matches!(self.binaural, Some(BinauralBackend::OpenJoc(_)));
 
-        let mut obj_params: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(n_obj);
+        let mut viz_objs: Vec<([f64; 3], f64)> = Vec::with_capacity(n_obj);
         for o in 0..n_obj {
-            let (u, v, w, base_gain) = if let Some(m) = scene.meta.get(o) {
+            let (u, v, z_signed, base_gain) = if let Some(m) = scene.meta.get(o) {
                 (
                     (f64::from(m.x) / 62.0).clamp(0.0, 1.0),
                     (f64::from(m.y) / 62.0).clamp(0.0, 1.0),
-                    (f64::from(m.z.max(0)) / 15.0).clamp(0.0, 1.0),
+                    (f64::from(m.z) / 15.0).clamp(-1.0, 1.0),
                     if m.active { f64::from(m.gain) } else { 0.0 },
                 )
             } else {
@@ -1207,7 +1440,7 @@ impl Ac4SpatialRenderer {
             }
             let raw_rms = if n > 0 { (sum_sq / n as f64).sqrt() } else { 0.0 };
             let eff_rms = raw_rms * base_gain.abs();
-            obj_params.push((u, v, w, base_gain, eff_rms));
+            viz_objs.push(([u * 2.0 - 1.0, 1.0 - v * 2.0, z_signed], eff_rms));
         }
 
         struct VizGroup {
@@ -1217,8 +1450,7 @@ impl Ac4SpatialRenderer {
         }
 
         let mut groups: Vec<VizGroup> = Vec::with_capacity(n_obj);
-        for (o, &(u, v, w, _, eff_rms)) in obj_params.iter().enumerate() {
-            let pos = [u * 2.0 - 1.0, 1.0 - v * 2.0, w.clamp(-1.0, 1.0)];
+        for (o, &(pos, eff_rms)) in viz_objs.iter().enumerate() {
             let e = eff_rms * eff_rms;
             if let Some(g) = groups.iter_mut().find(|g| {
                 let dx = g.pos[0] - pos[0];
@@ -1277,62 +1509,165 @@ impl Ac4SpatialRenderer {
             target_g.members.extend_from_slice(&removed.members);
         }
 
+        let mut assigned_slot = vec![0usize; groups.len()];
+        let mut used_group = vec![false; groups.len()];
+        let mut used_slot = [false; 15];
+        if self.slot_occupied.iter().any(|&b| b) {
+            let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(groups.len() * 15);
+            for (gi, g) in groups.iter().enumerate() {
+                for s in 0..15 {
+                    if !self.slot_occupied[s] {
+                        continue;
+                    }
+                    let dx = g.pos[0] - self.slot_centroids[s][0];
+                    let dy = g.pos[1] - self.slot_centroids[s][1];
+                    let dz = g.pos[2] - self.slot_centroids[s][2];
+                    pairs.push((dx * dx + dy * dy + dz * dz, gi, s));
+                }
+            }
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, gi, s) in pairs {
+                if used_group[gi] || used_slot[s] {
+                    continue;
+                }
+                used_group[gi] = true;
+                used_slot[s] = true;
+                assigned_slot[gi] = s;
+            }
+        }
+        for gi in 0..groups.len() {
+            if used_group[gi] {
+                continue;
+            }
+            let chosen = (0..15)
+                .find(|&s| !used_slot[s] && !self.slot_occupied[s])
+                .or_else(|| (0..15).find(|&s| !used_slot[s]))
+                .unwrap_or(gi.min(14));
+            used_group[gi] = true;
+            used_slot[chosen] = true;
+            assigned_slot[gi] = chosen;
+        }
         let mut slot_of_obj = vec![0usize; n_obj];
-        for (slot, g) in groups.iter().enumerate() {
+        for (gi, g) in groups.iter().enumerate() {
+            let slot = assigned_slot[gi];
+            self.slot_centroids[slot] = g.pos;
+            self.slot_occupied[slot] = true;
             for &o in &g.members {
                 slot_of_obj[o] = slot;
             }
         }
 
-        for o in 0..n_obj {
-            let (u, v, w, base_gain, _) = obj_params[o];
-            let slot = slot_of_obj[o];
-            let ctrl_gain = if self.binaural.is_some() && slot + 1 < OUTPUT_CHANNELS {
-                self.controls.gains[slot + 1]
-            } else {
-                1.0
-            };
-            let obj_gain = base_gain * ctrl_gain;
-            let w_render = if is_openjoc_binaural {
-                (w * self.controls.height).clamp(0.0, 1.0)
-            } else {
-                w
-            };
-            let target = compute_object_gains(self.layout, u, v, w_render, obj_gain);
-            let prev = if self.initialized {
-                self.prev_gains[o]
-            } else {
-                target
-            };
-            let src = &scene.objects[o];
-            let n = samples.min(src.len());
-            for i in 0..n {
-                let s = f64::from(src[i]);
-                if !s.is_finite() || s == 0.0 {
-                    continue;
-                }
-                let row = i * ch_count;
-                if i < ramp_len {
-                    let t = (i + 1) as f64 * inv_ramp;
-                    let omt = 1.0 - t;
-                    for c in 0..ch_count {
-                        let g = prev[c] * omt + target[c] * t;
-                        if g != 0.0 {
-                            mix[row + c] += s * g;
-                        }
-                    }
-                } else {
-                    for c in 0..ch_count {
-                        let g = target[c];
-                        if g != 0.0 {
-                            mix[row + c] += s * g;
-                        }
-                    }
-                }
+        let n_subblocks = if scene.subblocks.is_empty() {
+            1
+        } else {
+            scene.subblocks.len()
+        };
+        for b_idx in 0..n_subblocks {
+            let s_start = (b_idx * samples) / n_subblocks;
+            let s_end = ((b_idx + 1) * samples) / n_subblocks;
+            if s_end <= s_start {
+                continue;
             }
-            self.prev_gains[o] = target;
+            let sub_len = s_end - s_start;
+            let inv_sub = 1.0 / (sub_len as f64);
+            let sub_meta: &[AjocObjectState] = if scene.subblocks.is_empty() {
+                &scene.meta
+            } else {
+                &scene.subblocks[b_idx]
+            };
+            for o in 0..n_obj {
+                let (u, v, w_pan, base_gain) = if let Some(m) = sub_meta.get(o) {
+                    (
+                        (f64::from(m.x) / 62.0).clamp(0.0, 1.0),
+                        (f64::from(m.y) / 62.0).clamp(0.0, 1.0),
+                        (f64::from(m.z.max(0)) / 15.0).clamp(0.0, 1.0),
+                        if m.active { f64::from(m.gain) } else { 0.0 },
+                    )
+                } else {
+                    (0.5, 0.0, 0.0, 1.0)
+                };
+                let slot = slot_of_obj[o];
+                let ctrl_gain = if self.binaural.is_some() && slot + 1 < OUTPUT_CHANNELS {
+                    self.controls.gains[slot + 1]
+                } else {
+                    1.0
+                };
+                let obj_gain = base_gain * ctrl_gain;
+                let w_render = if is_openjoc_binaural {
+                    (w_pan * self.controls.height).clamp(0.0, 1.0)
+                } else {
+                    w_pan
+                };
+                let target = compute_object_gains(self.layout, u, v, w_render, obj_gain);
+                let prev = if self.initialized {
+                    self.prev_gains[o]
+                } else {
+                    target
+                };
+                let mut prev_e = 0.0f64;
+                let mut target_e = 0.0f64;
+                let mut changed = false;
+                for c in 0..ch_count {
+                    prev_e += prev[c] * prev[c];
+                    target_e += target[c] * target[c];
+                    if (target[c] - prev[c]).abs() > 1.0e-7 {
+                        changed = true;
+                    }
+                }
+                let prev_norm = prev_e.sqrt();
+                let target_norm = target_e.sqrt();
+                let src = &scene.objects[o];
+                let n_end = s_end.min(src.len());
+                if n_end > s_start {
+                    if changed {
+                        let mut cur_g = [0.0f64; MAX_SPEAKER_CHANNELS];
+                        for i in s_start..n_end {
+                            let s = f64::from(src[i]);
+                            if !s.is_finite() || s == 0.0 {
+                                continue;
+                            }
+                            let t = (i - s_start + 1) as f64 * inv_sub;
+                            let omt = 1.0 - t;
+                            let mut lin_e = 0.0f64;
+                            for c in 0..ch_count {
+                                let g = prev[c] * omt + target[c] * t;
+                                cur_g[c] = g;
+                                lin_e += g * g;
+                            }
+                            let amp_want = prev_norm * omt + target_norm * t;
+                            let norm_scale = if lin_e > 1.0e-18 && amp_want > 1.0e-9 {
+                                (amp_want / lin_e.sqrt()).min(1.4142135623730951)
+                            } else {
+                                1.0
+                            };
+                            let row = i * ch_count;
+                            for c in 0..ch_count {
+                                let g = cur_g[c] * norm_scale;
+                                if g != 0.0 {
+                                    mix[row + c] += s * g;
+                                }
+                            }
+                        }
+                    } else {
+                        for i in s_start..n_end {
+                            let s = f64::from(src[i]);
+                            if !s.is_finite() || s == 0.0 {
+                                continue;
+                            }
+                            let row = i * ch_count;
+                            for c in 0..ch_count {
+                                let g = target[c];
+                                if g != 0.0 {
+                                    mix[row + c] += s * g;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.prev_gains[o] = target;
+            }
+            self.initialized = true;
         }
-        self.initialized = true;
 
         let mut lfe_rms = 0.0f64;
         if let Some(lfe_pcm) = scene.lfe.as_ref() {
@@ -1367,11 +1702,14 @@ impl Ac4SpatialRenderer {
         }
 
         scene_out[45] = lfe_rms as f32;
-        for (slot, g) in groups.iter().take(15).enumerate() {
-            scene_out[slot * 3] = g.pos[0] as f32;
-            scene_out[slot * 3 + 1] = g.pos[1] as f32;
-            scene_out[slot * 3 + 2] = g.pos[2] as f32;
-            scene_out[45 + 1 + slot] = g.energy.sqrt() as f32;
+        for (gi, g) in groups.iter().enumerate() {
+            let slot = assigned_slot[gi];
+            if slot < 15 {
+                scene_out[slot * 3] = g.pos[0] as f32;
+                scene_out[slot * 3 + 1] = g.pos[1] as f32;
+                scene_out[slot * 3 + 2] = g.pos[2] as f32;
+                scene_out[45 + 1 + slot] = g.energy.sqrt() as f32;
+            }
         }
         scene_out[61] = self.controls.walk[0] as f32;
         scene_out[62] = self.controls.walk[1] as f32;
@@ -1398,58 +1736,46 @@ impl Ac4SpatialRenderer {
                 mix,
                 ch_count,
                 samples,
-                gain_linear,
+                scene.sample_rate,
+                1.0,
                 &mut self.controls,
                 out_pcm,
             );
         } else {
             out_pcm.reserve(needed);
+            let spk_ramp = samples.min(256);
+            let inv_spk_ramp = 1.0 / (spk_ramp.max(1) as f64);
             for i in 0..samples {
                 let row = i * ch_count;
+                let t = if i < spk_ramp {
+                    (i + 1) as f64 * inv_spk_ramp
+                } else {
+                    1.0
+                };
                 for c in 0..ch_count {
                     let ch_gain = if c < OUTPUT_CHANNELS {
-                        self.controls.gains[c]
+                        self.cur_spk_gains[c] + (self.controls.gains[c] - self.cur_spk_gains[c]) * t
                     } else {
                         1.0
                     };
-                    let sv = (mix[row + c] * ch_gain) as f32 * gain_linear;
+                    let sv = (mix[row + c] * ch_gain) as f32;
                     out_pcm.push(if sv.is_finite() { sv } else { 0.0 });
                 }
             }
-        }
-
-        let out_ch = self.output_channels();
-        if out_ch > 0 && out_pcm.len() > out_start {
-            const CEIL: f64 = 0.98;
-            const RELEASE: f64 = 0.0005;
-            for frame in out_pcm[out_start..].chunks_exact_mut(out_ch) {
-                let mut peak = 0.0f64;
-                for &s in frame.iter() {
-                    let a = f64::from(s).abs();
-                    if a > peak {
-                        peak = a;
-                    }
-                }
-                let target = if peak > CEIL { CEIL / peak } else { 1.0 };
-                if target < self.lim_gain {
-                    self.lim_gain = target;
-                } else {
-                    self.lim_gain += (target - self.lim_gain) * RELEASE;
-                }
-                if self.lim_gain < 0.999999 {
-                    let g = self.lim_gain as f32;
-                    for s in frame.iter_mut() {
-                        *s *= g;
-                    }
-                }
+            for c in 0..ch_count.min(OUTPUT_CHANNELS) {
+                self.cur_spk_gains[c] = self.controls.gains[c];
             }
         }
+
+        self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
     }
 
     fn flush(&mut self, gain_linear: f32, out_pcm: &mut Vec<f32>) {
+        let out_start = out_pcm.len();
         if let Some(bin) = self.binaural.as_mut() {
-            bin.flush(gain_linear, &mut self.controls, out_pcm);
+            bin.flush(1.0, &mut self.controls, out_pcm);
         }
+        self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
     }
 }
 

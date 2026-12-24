@@ -379,6 +379,10 @@ else
     exit 1
 fi
 
+echo "=== 验证最高 GLIBC 符号版本（应 <= 2.36） ==="
+MAX_GLIBC=$(objdump -p "$OUT_BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -n 1 || true)
+echo "最高 GLIBC 依赖: ${MAX_GLIBC:-unknown}"
+
 echo "=== 验证 ad-joc / ad-ac4 选项 ==="
 "$OUT_BIN" --list-options | grep ad-joc
 "$OUT_BIN" --list-options | grep ad-ac4

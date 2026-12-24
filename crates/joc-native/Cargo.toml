@@ -1,0 +1,25 @@
+[package]
+name = "joc-native"
+version = "0.0.1"
+edition = "2021"
+
+[lib]
+name = "joc_native"
+crate-type = ["staticlib"]
+
+[dependencies]
+joc-core = { path = "../joc-core" }
+openjoc-api = { git = "https://github.com/sky8282/OpenJOC.git", package = "openjoc-api" }
+openjoc-render = { git = "https://github.com/sky8282/OpenJOC.git", package = "openjoc-render" }
+openjoc-scene = { git = "https://github.com/sky8282/OpenJOC.git", package = "openjoc-scene" }
+oxideav-ac4 = { path = "../oxideav-ac4" }
+oxideav-core = "0.1"
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"

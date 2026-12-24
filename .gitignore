@@ -1,0 +1,12 @@
+/subprojects/*
+!/subprojects/packagefiles
+!/subprojects/*.wrap
+crates/joc-native/target/
+
+.DS_Store
+
+crates/joc-native/target/
+dist/
+macos编译用/
+未命名.txt
+说明.txt

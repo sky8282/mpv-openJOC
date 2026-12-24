@@ -1,0 +1,401 @@
+name: Build Static mpv (All Platforms)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '发布到 GitHub Releases（勾选=编译并发布，取消=仅编译不发布）'
+        required: true
+        default: false
+        type: boolean
+      release_tag:
+        description: 'Release 标签名（如 v1.0.0；留空则自动生成日期标签）'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: '标记为 Pre-release（仅勾选发布时生效）'
+        required: false
+        default: false
+        type: boolean
+
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-static-mpv-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust (x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Setup MSYS2 (MINGW64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          path-type: minimal
+          install: >-
+            git
+            make
+            tar
+            curl
+            xz
+            diffutils
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-nasm
+            mingw-w64-x86_64-python-jinja
+
+      - name: Restore static deps cache
+        id: cache-win-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: C:/mpv-static-prefix
+          key: win64-static-deps-v2
+
+      - name: Build static mpv.exe
+        shell: msys2 {0}
+        run: bash scripts/build_static_mpv_win64.sh
+
+      - name: Save static deps cache
+        if: success() && steps.cache-win-deps.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: C:/mpv-static-prefix
+          key: win64-static-deps-v2
+
+      - name: Copy hrtf into dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "hrtf" ]; then
+            echo "错误: 项目根目录下未找到 hrtf 文件夹" >&2
+            exit 1
+          fi
+          rm -rf dist/hrtf
+          cp -RL hrtf dist/hrtf
+          find dist/hrtf -name '.DS_Store' -delete
+
+      - name: Upload mpv-windows-x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpv-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
+            artifact_name: mpv-macos-arm64
+
+          - arch: x86_64
+            runner: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            artifact_name: mpv-macos-x64
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          set -euo pipefail
+          BREW_PREFIX="$(brew --prefix)"
+
+          if [ "${{ matrix.arch }}" = "x86_64" ] && [ ! -x "$BREW_PREFIX/bin/nasm" ]; then
+            brew install nasm
+          fi
+
+          if [ ! -x "$BREW_PREFIX/bin/pkg-config" ]; then
+            if command -v pkg-config >/dev/null 2>&1; then
+              ln -sf "$(command -v pkg-config)" "$BREW_PREFIX/bin/pkg-config"
+            else
+              brew install pkgconf
+            fi
+          fi
+
+          python3 -m venv /tmp/mpv-build-tools
+          /tmp/mpv-build-tools/bin/pip install --no-cache-dir meson ninja jinja2
+
+          ln -sf /tmp/mpv-build-tools/bin/meson "$BREW_PREFIX/bin/meson"
+          ln -sf /tmp/mpv-build-tools/bin/ninja "$BREW_PREFIX/bin/ninja"
+
+          "$BREW_PREFIX/bin/meson" --version
+          "$BREW_PREFIX/bin/ninja" --version
+          "$BREW_PREFIX/bin/pkg-config" --version
+
+      - name: Restore static deps cache (${{ matrix.arch }})
+        id: cache-macos-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/mpv-static-prefix-${{ matrix.arch }}
+          key: macos-${{ matrix.arch }}-static-deps-v2
+
+      - name: Build static mpv (${{ matrix.arch }})
+        run: bash scripts/build_static_mpv_macos.sh ${{ matrix.arch }}
+
+      - name: Save static deps cache (${{ matrix.arch }})
+        if: success() && steps.cache-macos-deps.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/mpv-static-prefix-${{ matrix.arch }}
+          key: macos-${{ matrix.arch }}-static-deps-v2
+
+      - name: Copy hrtf into dist
+        run: |
+          set -euo pipefail
+          if [ ! -d "hrtf" ]; then
+            echo "错误: 项目根目录下未找到 hrtf 文件夹" >&2
+            exit 1
+          fi
+          rm -rf dist/hrtf
+          cp -RL hrtf dist/hrtf
+          find dist/hrtf -name '.DS_Store' -delete
+
+      - name: Upload ${{ matrix.artifact_name }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/
+          if-no-files-found: error
+
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            artifact_name: mpv-linux-x64
+
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            artifact_name: mpv-linux-arm64
+
+    runs-on: ${{ matrix.runner }}
+
+    container:
+      image: debian:12
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Install build dependencies (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+
+          apt-get update
+
+          EXTRA_PKGS=""
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            EXTRA_PKGS="nasm"
+          fi
+
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            build-essential \
+            pkg-config \
+            git \
+            curl \
+            xz-utils \
+            file \
+            perl \
+            python3 \
+            python3-venv \
+            python3-pip \
+            libasound2-dev \
+            libpulse-dev \
+            libpipewire-0.3-dev \
+            libx11-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxss-dev \
+            libxpresent-dev \
+            libgl-dev \
+            libegl-dev \
+            $EXTRA_PKGS
+
+          python3 -m venv /tmp/mpv-build-tools
+          /tmp/mpv-build-tools/bin/pip install --no-cache-dir meson ninja jinja2
+
+          ln -sf /tmp/mpv-build-tools/bin/meson /usr/local/bin/meson
+          ln -sf /tmp/mpv-build-tools/bin/ninja /usr/local/bin/ninja
+
+          meson --version
+          ninja --version
+          pkg-config --version
+
+      - name: Install Rust (${{ matrix.rust_target }})
+        run: |
+          set -euo pipefail
+
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+          "$HOME/.cargo/bin/rustup" target add "${{ matrix.rust_target }}"
+          "$HOME/.cargo/bin/rustc" --version
+          "$HOME/.cargo/bin/cargo" --version
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore static deps cache (${{ matrix.arch }})
+        id: cache-linux-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/mpv-static-prefix-${{ matrix.arch }}
+          key: linux-debian12-${{ matrix.arch }}-static-deps-v1
+
+      - name: Build static mpv (${{ matrix.arch }})
+        run: bash scripts/build_static_mpv_linux.sh ${{ matrix.arch }}
+
+      - name: Save static deps cache (${{ matrix.arch }})
+        if: success() && steps.cache-linux-deps.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/mpv-static-prefix-${{ matrix.arch }}
+          key: linux-debian12-${{ matrix.arch }}-static-deps-v1
+
+      - name: Copy hrtf into dist
+        run: |
+          set -euo pipefail
+          if [ ! -d "hrtf" ]; then
+            echo "错误: 项目根目录下未找到 hrtf 文件夹" >&2
+            exit 1
+          fi
+          rm -rf dist/hrtf
+          cp -RL hrtf dist/hrtf
+          find dist/hrtf -name '.DS_Store' -delete
+
+      - name: Upload ${{ matrix.artifact_name }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+
+    needs:
+      - build-windows-x64
+      - build-macos
+      - build-linux
+
+    if: ${{ github.event_name == 'push' || inputs.publish_release == true }}
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-raw
+
+      - name: Package release assets
+        run: |
+          set -euo pipefail
+
+          mkdir -p release-dist
+
+          if [ -d "release-raw/mpv-windows-x64" ]; then
+            (cd release-raw/mpv-windows-x64 && zip -9 -r ../../release-dist/mpv-windows-x64.zip .)
+          fi
+
+          for name in mpv-macos-arm64 mpv-macos-x64 mpv-linux-x64 mpv-linux-arm64; do
+            if [ -d "release-raw/$name" ]; then
+              chmod +x "release-raw/$name/mpv" 2>/dev/null || true
+              chmod +x "release-raw/$name/airpods-joc-udp" 2>/dev/null || true
+              tar -C "release-raw/$name" -czf "release-dist/${name}.tar.gz" .
+            fi
+          done
+
+          (cd release-dist && sha256sum * > SHA256SUMS.txt)
+
+          ls -lh release-dist/
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v$(date -u +\%Y.\%m.\%d)-${GITHUB_SHA::7}"
+          fi
+
+          EXTRA_ARGS=()
+
+          if [ "$INPUT_PRERELEASE" = "true" ]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖上传构建产物..."
+
+            gh release upload "$TAG" release-dist/* --clobber
+          else
+            echo "创建新 Release: $TAG"
+
+            gh release create "$TAG" release-dist/* \
+              --target "$GITHUB_SHA" \
+              --title "mpv-spatial $TAG" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi

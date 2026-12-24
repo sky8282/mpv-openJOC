@@ -417,6 +417,9 @@ struct mp_decoder_list *audio_decoder_list(void)
 {
     struct mp_decoder_list *list = talloc_zero(NULL, struct mp_decoder_list);
     ad_lavc.add_decoders(list);
+#if HAVE_AC4
+    ad_ac4.add_decoders(list);
+#endif
     return list;
 }
 
@@ -494,6 +497,22 @@ static bool reinit_decoder(struct priv *p)
                 list = joc_list;
             } else {
                 talloc_free(joc_list);
+            }
+        }
+#endif
+#if HAVE_AC4
+        if (driver == &ad_lavc && p->codec->codec &&
+            strcmp(p->codec->codec, "ac4") == 0 &&
+            !decoder_name_listed(user_list, "-ac4"))
+        {
+            struct mp_decoder_list *ac4_list =
+                talloc_zero(NULL, struct mp_decoder_list);
+            ad_ac4.add_decoders(ac4_list);
+            if (ac4_list->num_entries) {
+                driver = &ad_ac4;
+                list = ac4_list;
+            } else {
+                talloc_free(ac4_list);
             }
         }
 #endif

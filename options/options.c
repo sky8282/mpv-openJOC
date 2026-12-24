@@ -77,6 +77,7 @@ extern const struct m_sub_options demux_sbr_conf;
 extern const struct m_sub_options vd_lavc_conf;
 extern const struct m_sub_options ad_lavc_conf;
 extern const struct m_sub_options ad_joc_conf;
+extern const struct m_sub_options ad_ac4_conf;
 extern const struct m_sub_options hwdec_conf;
 extern const struct m_sub_options input_config;
 extern const struct m_sub_options encode_config;
@@ -717,6 +718,9 @@ static const m_option_t mp_opts[] = {
 #if HAVE_JOC
     {"ad-joc", OPT_SUBSTRUCT(ad_joc_params, ad_joc_conf)},
 #endif
+#if HAVE_AC4
+    {"ad-ac4", OPT_SUBSTRUCT(ad_ac4_params, ad_ac4_conf)},
+#endif
 
     {"", OPT_SUBSTRUCT(hwdec_opts, hwdec_conf)},
 
@@ -1104,9 +1108,9 @@ static const struct MPOpts mp_default_opts = {
         NULL
     },
     .audio_exts = (char *[]){
-        "aac", "ac3", "aiff", "ape", "au", "dff", "dsf", "dts", "eac3", "flac",
-        "m4a", "mka", "mp1", "mp2", "mp3", "mpc", "oga", "ogg", "ogm", "opus",
-        "tak", "thd", "tta", "wav", "wma", "wv", NULL
+        "aac", "ac3", "ac4", "aiff", "ape", "au", "dff", "dsf", "dts", "eac3",
+        "flac", "m4a", "mka", "mp1", "mp2", "mp3", "mpc", "oga", "ogg", "ogm",
+        "opus", "tak", "thd", "tta", "wav", "wma", "wv", NULL
     },
     .image_exts = (char *[]){
         "avif", "bmp", "gif", "heic", "heif", "j2k", "jp2", "jpeg", "jpg",

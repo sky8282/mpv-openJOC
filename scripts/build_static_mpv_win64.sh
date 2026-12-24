@@ -5,6 +5,7 @@ MPV_SRC="$(cd "${1:-$PWD}" && pwd)"
 MPV_SRC_WIN="$(cygpath -m "$MPV_SRC")"
 OUT_DIR="${2:-$MPV_SRC/dist}"
 OUT_BIN="$OUT_DIR/mpv.exe"
+LIBPLACEBO_REF="${LIBPLACEBO_REF:-}"
 
 WORK_DIR="/c/mpv-static-build"
 WORK_DIR_WIN="C:/mpv-static-build"
@@ -40,8 +41,13 @@ if [ ! -f "$MPV_SRC/audio/decode/joc_native.h" ]; then
         exit 1
     fi
 fi
+if [ ! -f "$MPV_SRC/audio/decode/ac4_native.h" ] || ! grep -q "ac4_open_v2" "$MPV_SRC/audio/decode/ac4_native.h"; then
+    echo "错误: 缺少新版 $MPV_SRC/audio/decode/ac4_native.h（未找到 ac4_open_v2 声明）" >&2
+    exit 1
+fi
 
 mkdir -p "$WORK_DIR/src" "$PREFIX/lib/pkgconfig" "$PREFIX/include" "$OUT_DIR"
+rm -f "$OUT_BIN" "$OUT_DIR/mpv.com"
 
 fix_pc_paths() {
     for pc in "$PREFIX/lib/pkgconfig/"*.pc; do
@@ -233,7 +239,11 @@ fi
 if [ ! -f "$PREFIX/lib/libplacebo.a" ]; then
     if [ ! -d "$WORK_DIR/src/libplacebo" ]; then
         echo "=== 克隆 libplacebo ==="
-        git clone --depth=1 --recursive https://github.com/haasn/libplacebo.git "$WORK_DIR/src/libplacebo"
+        if [ -n "$LIBPLACEBO_REF" ]; then
+            git clone --depth=1 --recursive --branch "$LIBPLACEBO_REF" https://github.com/haasn/libplacebo.git "$WORK_DIR/src/libplacebo"
+        else
+            git clone --depth=1 --recursive https://github.com/haasn/libplacebo.git "$WORK_DIR/src/libplacebo"
+        fi
     fi
     echo "=== 编译静态 libplacebo ==="
     cd "$WORK_DIR/src/libplacebo"
@@ -311,7 +321,7 @@ fi
 
 find "$PREFIX/lib" \( -name "*.dll" -o -name "*.dll.a" \) -delete
 
-# 10. 编译单文件 mpv.exe
+# 10. 编译单文件 mpv.exe (+ mpv.com)
 echo "=== 编译单文件 mpv.exe ==="
 MPV_BUILD="$WORK_DIR/mpv-build-static"
 MPV_BUILD_WIN="$WORK_DIR_WIN/mpv-build-static"
@@ -347,18 +357,21 @@ meson setup "$MPV_BUILD_WIN" "$MPV_SRC_WIN" \
 ninja -C "$MPV_BUILD_WIN" -j"$JOBS"
 
 cp "$MPV_BUILD/mpv.exe" "$OUT_BIN"
+if [ -f "$MPV_BUILD/mpv.com" ]; then
+    cp "$MPV_BUILD/mpv.com" "$OUT_DIR/mpv.com"
+fi
 
 echo ""
 echo "========================================"
 echo "单文件 mpv.exe 已生成: $OUT_BIN"
-ls -lh "$OUT_BIN"
+ls -lh "$OUT_DIR"
 
 echo "=== DLL 依赖列表 ==="
 DLL_LIST=$(objdump -p "$OUT_BIN" | grep "DLL Name:" | awk '{print $3}')
 echo "$DLL_LIST"
 
 echo "=== 外部非系统 DLL 检查 ==="
-SYS_REGEX='^(kernel32|user32|gdi32|advapi32|shell32|ole32|oleaut32|msvcrt|ws2_32|winmm|imm32|opengl32|d3d9|dwrite|bcrypt|bcryptprimitives|userenv|ntdll|crypt32|secur32|shlwapi|shcore|usp10|dwmapi|avrt|version|comctl32|comdlg32|setupapi|cfgmgr32|rpcrt4|uxtheme|ucrtbase|powrprof|netapi32|iphlpapi|dxva2|d3d11|dxgi|ksuser|api-ms-win-.*)\.dll$'
+SYS_REGEX='^(kernel32|user32|gdi32|advapi32|shell32|ole32|oleaut32|msvcrt|ws2_32|winmm|imm32|opengl32|d3d9|dwrite|bcrypt|bcryptprimitives|ncrypt|userenv|ntdll|crypt32|secur32|shlwapi|shcore|usp10|dwmapi|avrt|version|comctl32|comdlg32|setupapi|cfgmgr32|rpcrt4|uxtheme|ucrtbase|powrprof|netapi32|iphlpapi|dxva2|d3d11|dxgi|ksuser|api-ms-win-.*)\.dll$'
 BAD_DEPS=$(echo "$DLL_LIST" | grep -viE "$SYS_REGEX" || true)
 if [ -z "$BAD_DEPS" ]; then
     echo "通过：零第三方 DLL 依赖，真正的单文件 mpv.exe！"
@@ -368,5 +381,10 @@ else
     exit 1
 fi
 
-echo "=== 验证 ad-joc 选项 ==="
-"$OUT_BIN" --list-options | grep ad-joc
+echo "=== 验证 ad-joc / ad-ac4 选项 ==="
+CHECK_BIN="$OUT_BIN"
+if [ -f "$OUT_DIR/mpv.com" ]; then
+    CHECK_BIN="$OUT_DIR/mpv.com"
+fi
+"$CHECK_BIN" --list-options | grep ad-joc
+"$CHECK_BIN" --list-options | grep ad-ac4

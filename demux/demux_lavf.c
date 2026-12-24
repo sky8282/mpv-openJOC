@@ -881,6 +881,12 @@ static void handle_new_stream(demuxer_t *demuxer, int i)
         sh->ff_index = st->index;
         mp_codec_info_from_avcodecpar(codec, sh->codec);
         sh->codec->codec_tag = codec->codec_tag;
+        if (sh->type == STREAM_AUDIO && !sh->codec->codec &&
+            (codec->codec_tag == MKTAG('a', 'c', '-', '4') ||
+             codec->codec_tag == MKTAG('A', 'C', '-', '4')))
+        {
+            sh->codec->codec = "ac4";
+        }
         AVCodecParameters **lavp = talloc_ptrtype(sh->codec, lavp);
         talloc_set_destructor(lavp, avcodec_par_destructor);
         *lavp = avcodec_parameters_alloc();

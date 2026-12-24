@@ -9,6 +9,7 @@ mod embedded_hrtf {
     include!(concat!(env!("OUT_DIR"), "/embedded_hrtf.rs"));
 }
 
+mod ac4;
 mod openjoc_backend;
 use openjoc_backend::{
     should_use_openjoc, OpenJocEngine, ENGINE_LEGACY, HEAD_TRACK_FIXED,
@@ -19,11 +20,8 @@ pub enum JocStream {
     OpenJoc(Box<OpenJocEngine>),
 }
 
-/// macOS 次级 pthread 默认栈仅 512KB；joc-core 内部 QMF/Binaural 结构体
-/// 含数 MB 定长数组，初始化与重置在 16MB 临时线程栈上完成可彻底杜绝栈溢出。
 const BIG_STACK_BYTES: usize = 16 * 1024 * 1024;
 
-/// 15 个对象三维坐标 (45) + 16 路 RMS 电平 (16) + 听者位置 (3) = 64 floats
 pub const SCENE_FLOATS: usize = 15 * 3 + 16 + 3;
 
 thread_local! {

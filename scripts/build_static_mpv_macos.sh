@@ -5,6 +5,7 @@ ARCH="${1:-$(uname -m)}"
 MPV_SRC="$(cd "${2:-$PWD}" && pwd)"
 OUT_DIR="${3:-$MPV_SRC/dist}"
 OUT_BIN="$OUT_DIR/mpv"
+LIBPLACEBO_REF="${LIBPLACEBO_REF:-}"
 
 case "$ARCH" in
     arm64)
@@ -69,8 +70,13 @@ if [ ! -f "$MPV_SRC/audio/decode/joc_native.h" ]; then
         exit 1
     fi
 fi
+if [ ! -f "$MPV_SRC/audio/decode/ac4_native.h" ] \vert{}\vert{} ! grep -q "ac4_open_v2" "$MPV_SRC/audio/decode/ac4_native.h"; then
+    echo "错误: 缺少新版 $MPV_SRC/audio/decode/ac4_native.h（未找到 ac4_open_v2 声明）" >&2
+    exit 1
+fi
 
 mkdir -p "$WORK_DIR/src" "$PREFIX/lib/pkgconfig" "$OUT_DIR"
+rm -f "$OUT_BIN" "$OUT_DIR/airpods-joc-udp"
 
 # 0. 编译 Rust 静态库 joc-native
 echo "=== 编译 Rust 静态库 libjoc_native.a ($RUST_TARGET) ==="
@@ -104,7 +110,7 @@ download_and_extract() {
         done
         local ok=0
         for u in "${urls[@]}"; do
-            echo "=== 下载 $name: $u ==="
+            echo "=== 下载 $name:$u ==="
             if curl -fL --connect-timeout 20 --max-time 180 --retry 2 --retry-delay 5 "$u" -o "$archive" \
                 && tar -xf "$archive" -C "$WORK_DIR/src"; then
                 ok=1
@@ -200,7 +206,11 @@ fi
 if [ ! -f "$PREFIX/lib/libplacebo.a" ]; then
     if [ ! -d "$WORK_DIR/src/libplacebo" ]; then
         echo "=== 克隆 libplacebo ==="
-        git clone --depth=1 --recursive https://github.com/haasn/libplacebo.git "$WORK_DIR/src/libplacebo"
+        if [ -n "$LIBPLACEBO_REF" ]; then
+            git clone --depth=1 --recursive --branch "$LIBPLACEBO_REF" https://github.com/haasn/libplacebo.git "$WORK_DIR/src/libplacebo"
+        else
+            git clone --depth=1 --recursive https://github.com/haasn/libplacebo.git "$WORK_DIR/src/libplacebo"
+        fi
     fi
     echo "=== 编译静态 libplacebo ==="
     cd "$WORK_DIR/src/libplacebo"
@@ -333,10 +343,20 @@ cp "$MPV_BUILD/mpv" "$OUT_BIN"
 chmod +x "$OUT_BIN"
 codesign --force --sign - "$OUT_BIN"
 
+# 9. 可选编译 AirPods 头部追踪伴侣工具（若源码存在）
+if [ -f "$MPV_SRC/airpods_joc_udp.swift" ]; then
+    echo "=== 编译 airpods-joc-udp ($ARCH) ==="
+    swiftc -O -target "${ARCH}-apple-macos14.0" \
+        "$MPV_SRC/airpods_joc_udp.swift" \
+        -o "$OUT_DIR/airpods-joc-udp"
+    chmod +x "$OUT_DIR/airpods-joc-udp"
+    codesign --force --sign - "$OUT_DIR/airpods-joc-udp"
+fi
+
 echo ""
 echo "========================================"
 echo "单文件 mpv 已生成: $OUT_BIN"
-ls -lh "$OUT_BIN"
+ls -lh "$OUT_DIR"
 lipo -info "$OUT_BIN"
 
 echo "=== 外部非系统依赖检查（应为空） ==="
@@ -349,5 +369,6 @@ else
     exit 1
 fi
 
-echo "=== 验证 ad-joc 选项 ==="
+echo "=== 验证 ad-joc / ad-ac4 选项 ==="
 "$OUT_BIN" --list-options | grep ad-joc
+"$OUT_BIN" --list-options | grep ad-ac4

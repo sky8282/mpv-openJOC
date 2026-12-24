@@ -1783,16 +1783,19 @@ if joc_core_dir != ''
         dependencies += cc.find_library('stdc++', static: true, required: true)
         dependencies += cc.find_library('pthread', static: true, required: false)
     endif
-    sources += files('audio/decode/ad_joc.c', 'audio/decode/joc_eac3.c')
+    sources += files('audio/decode/ad_joc.c', 'audio/decode/joc_eac3.c', 'audio/decode/ad_ac4.c')
     joc_enabled = 1
+    ac4_enabled = 1
 else
     joc_enabled = 0
+    ac4_enabled = 0
 endif
-# Set config.h
+
 conf_data = configuration_data()
 conf_data.set_quoted('CONFIGURATION', meson.build_options().strip().replace('\\', '\\\\'))
 conf_data.set_quoted('DEFAULT_OPTICAL_DEVICE', optical_device)
 conf_data.set('HAVE_JOC', joc_enabled)
+conf_data.set('HAVE_AC4', ac4_enabled)
 
 # Loop over all features in the build, create a define and add them to config.h
 feature_keys = []

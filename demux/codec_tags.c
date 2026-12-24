@@ -41,7 +41,14 @@ static const char *lookup_tag(int type, uint32_t tag)
     }
 
     int id = av_codec_get_id(av_tags, tag);
-    return id == AV_CODEC_ID_NONE ? NULL : mp_codec_from_av_codec_id(id);
+    if (id != AV_CODEC_ID_NONE)
+        return mp_codec_from_av_codec_id(id);
+    if (type == STREAM_AUDIO &&
+        (tag == MKTAG('a', 'c', '-', '4') ||
+         tag == MKTAG('A', 'C', '-', '4') ||
+         tag == MKTAG('a', 'c', '4', ' ')))
+        return "ac4";
+    return NULL;
 }
 
 

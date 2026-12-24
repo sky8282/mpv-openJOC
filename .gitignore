@@ -10,3 +10,9 @@ dist/
 macos编译用/
 未命名.txt
 说明.txt
+
+target/
+
+build/
+
+*.bak

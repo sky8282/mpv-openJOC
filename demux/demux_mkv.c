@@ -1910,6 +1910,7 @@ static const char *const mkv_audio_tags[][2] = {
     { "A_MPEG/L3",              "mp3" },
     { "A_AC3",                  "ac3" },
     { "A_EAC3",                 "eac3" },
+    { "A_AC4",                  "ac4" },
     { "A_DTS",                  "dts" },
     { "A_AAC",                  "aac" },
     { "A_VORBIS",               "vorbis" },
@@ -2104,6 +2105,8 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track, int idx)
         sh_a->codec = "ac3";
     } else if (!strncmp(track->codec_id, "A_EAC3/", 7)) {
         sh_a->codec = "eac3";
+    } else if (!strncmp(track->codec_id, "A_AC4/", 6)) {
+        sh_a->codec = "ac4";
     }
 
     if (!sh_a->codec)

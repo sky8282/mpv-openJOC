@@ -2,7 +2,7 @@
 
 # mpv-spatial (E-AC-3 JOC & Dolby AC-4 Native Spatial Audio Build)
 
-> 面向 **Dolby Atmos (E-AC-3 JOC)** 与 **Dolby AC-4 (A-JOC / Immersive)** 的深度定制版 `mpv` / `libmpv`，集成原生 Rust 空间音频解码与渲染核心（`joc-core` + `oxideav-ac4` + `joc-native`），完整支持 **`.sofa` / `.jochrtf` 双耳 HRTF 房间声学渲染**、**内置与自定义 `.json` 多声道音箱布局**、**AirPods 原生头部追踪桥接**，以及统一的二进制 UDP 实时控制与 3D 声场遥测协议。
+> 面向 **Dolby Atmos (E-AC-3 JOC)** 与 **Dolby AC-4 (A-JOC / Immersive)** 的深度定制版 `mpv` / `libmpv`，集成双引擎原生 Rust 空间音频解码与渲染核心（`joc-core` + `OpenJOC` + `oxideav-ac4` + `joc-native`），完整支持极速加载 **`.sofa` / `.jochrtf` 双耳 HRTF 渲染**、**内置与最高 64 声道自定义 `.json` 音箱布局**、**AirPods 原生头部追踪桥接**、统一的扩展二进制 UDP 协议（`JOCC v1/v2` + `JOCS v1/v2` + `JOCX`），以及与 **Feishin** 的全链路深度集成。
 
 ## 目录
 
@@ -15,11 +15,12 @@
   - [3.4 多声道音箱渲染引擎与自定义音箱 JSON 布局](#34-多声道音箱渲染引擎与自定义音箱-json-布局)
   - [3.5 AirPods 原生头部追踪桥接引擎（airpods_joc_udp.swift）](#35-airpods-原生头部追踪桥接引擎airpods_joc_udpswift)
 - [4. 格式与引擎能力对照矩阵](#4-格式与引擎能力对照矩阵)
-- [5. 实时 UDP 控制与 3D 声场遥测协议（JOCC / JOCS）](#5-实时-udp-控制与-3d-声场遥测协议jocc--jocs)
-- [6. 命令行参数完整参考](#6-命令行参数完整参考)
-- [7. 典型使用示例](#7-典型使用示例)
-- [8. 编译与构建指南](#8-编译与构建指南)
-- [9. 已知特性与排错建议](#9-已知特性与排错建议)
+- [5. 实时 UDP 控制与 3D 声场遥测协议（JOCC / JOCS / JOCX）](#5-实时-udp-控制与-3d-声场遥测协议jocc--jocs--jocx)
+- [6. Feishin 深度接入与 3D 空间声场特性](#6-feishin-深度接入与-3d-空间声场特性)
+- [7. 命令行参数完整参考](#7-命令行参数完整参考)
+- [8. 典型使用示例](#8-典型使用示例)
+- [9. 编译与构建指南](#9-编译与构建指南)
+- [10. 已知特性与排错建议](#10-已知特性与排错建议)
 
 ---
 
@@ -29,12 +30,13 @@
 
 本项目通过 Meson 构建选项 `-Djoc-core-dir=...` 将统一原生库 **`libjoc_native`** 链接进 `mpv` / `libmpv`，一次性打通从**码流解析 → 核心频谱/带宽扩展/参数耦合解码 → 对象级空间重构 → 自定义多声道音箱或 `.sofa`/`.jochrtf` 双耳 HRTF 房间渲染 → 实时头部追踪与 3D 声场可视化**的完整链路：
 
-- **原生 E-AC-3 / AC-3 JOC 解码渲染（`ad_joc`）**：结合 FFmpeg 声床解码与 `joc-core`（JustOneCacophony）对象重构核心，完整还原高达 16 路空间声道/对象（LFE + 15 路空间对象）。
-- **原生 Dolby AC-4 全工具链解码（`ad_ac4` + `oxideav-ac4`）**：基于纯 Rust 实现 ETSI TS 103 190-1 / TS 103 190-2 标准，原生支持 **A-JOC 对象流**、**7.0.4 / 7.1.4 / 9.0.4 / 9.1.4 沉浸式声道元素**、**22.2** 以及传统 Mono / Stereo / 5.1 / 7.1 声道编码。
-- **全面支持 `.sofa` 与 `.jochrtf` 双耳 HRTF 引擎**：原生兼容国际标准 **AES69 `.sofa`（Spatially Oriented Format for Acoustics）** 测量头相关传输函数文件（如 KEMAR、KU100、SADIE II、HUTUBS、个人实测 HRTF）以及轻量预编译 **`.jochrtf`** 文件，同时内置嵌入式 HRTF 数据集做到开箱即用；提供 `near` / `mid` / `far` 三档声学房间距离预设、早期反射建模、视线聚焦（Focus）、高度层缩放（Height）与房间漫游（Walk）。
-- **内置预设 + 自定义音箱布局 `.json` 支持**：除标准 `2.0 / 5.1 / 7.1 / 5.1.4 / 7.1.4` 等音箱布局外，支持加载用户自定义音箱布局 `.json` 文件，灵活适配非对称房间摆位、非常规天空/环绕/宽声道阵列与自定义声道映射。
-- **原生 AirPods 头部追踪（macOS 14+）**：附带 `airpods_joc_udp.swift`，直接调用 Apple `CoreMotion`（`CMHeadphoneMotionManager`）以最高 120 Hz 频率向 `mpv` 推送头部姿态，支持 **固定声场（Fixed）** 与 **Apple 风格自适应缓慢回中（AirPods）** 模式。
-- **统一 UDP 双向接口（`JOCC` / `JOCS`）**：E-AC-3 JOC 与 AC-4 共用完全一致的二进制 UDP 控制包（116 字节）与 3D 场景遥测包（280 字节，含 15 对象实时 3D 坐标与 RMS 电平 + LFE 电平 + 听者位置），可直接驱动外部 3D 声场可视化器与空间混音控制台。
+- **双引擎 E-AC-3 JOC 全景声解码渲染（`ad_joc`，`joc_native v4`）**：同时内置 `legacy`（`joc-core` + FFmpeg 声床）与 `openjoc`（纯 Rust 解码 + 动态 3DoF HRIR 后台工作线程 + 支持至 `22.2` 与自定义 64 声道 JSON）两套后端，支持 `--ad-joc-engine=auto|legacy|openjoc` 自动或手动切换。
+- **原生 Dolby AC-4 全工具链解码（`ad_ac4` + `oxideav-ac4`，`ac4_native v5`）**：纯 Rust 实现 ETSI TS 103 190-1 / -2 标准，原生支持 **A-JOC 对象流（最高 31 路直出空间对象 + LFE、子块等功率插值摇像）**、**7.0.4 / 7.1.4 / 9.0.4 / 9.1.4 沉浸式声道元素**、**22.2** 及传统多声道，双耳渲染同时支持 `openjoc` 与 `legacy` 引擎。
+- **极速 `.sofa` 与 `.jochrtf` 双耳 HRTF 引擎**：全面支持 **AES69 `.sofa`** 数据集（KEMAR、KU100、SADIE II、SONICOM、HUTUBS、个人实测扫描），通过单次整块读取 HDF5 `Data.IR` 消除分块重复解压，将 48 kHz `.sofa` 启动耗时从 ~8.6s 优化至 **~0.4s**；外部文件损坏或不兼容时自动安全回退内置 `D2` 并通过遥测上报回退状态。
+- **内置预设 + 最高 64 声道自定义音箱 `.json` 布局**：除标准 `2.0` 至 `9.1.6` / `22.2` 布局外，支持通过 `--ad-joc-layout-file` / `--ad-ac4-layout-file` 加载自定义音箱 `.json`，并实时统计逐声道输出 `speaker_rms[16]`。
+- **原生 AirPods 头部追踪（macOS 14+）**：附带 `airpods_joc_udp.swift`，通过 Apple `CoreMotion`（`CMHeadphoneMotionManager`）最高 120 Hz 推送姿态，支持 **关闭（Off）**、**固定声场（Fixed）** 与 **基于音频时钟的自适应回中（AirPods）** 模式。
+- **统一扩展 UDP 协议（`JOCC v1/v2` + `JOCS v1/v2` + `JOCX`）**：控制接收与场景发送拆离双 Socket，支持 `seq` 防乱序回退过滤，由 Rust 统一打包场景包（`joc_pack_scene` / `ac4_pack_scene`）；在完全兼容旧版 280B/544B 基础包头的同时，尾部追加 232 字节 `JOCX` v1 扩展元数据（含帧号、`scene_epoch`、`RESET` 清场通知、真实延迟/缓冲样本数、生效/参考头部姿态、真实 `speaker_rms[16]` 与 HRTF 状态）。
+- **Feishin 深度原生集成**：开箱支持能力自动探测、3 端口无冲突动态分配、Electron 主进程 UDP↔IPC 双向桥接、3D 声场实时可视化（最高 31 对象与真实扬声器电平）、无重启切换头部追踪、精准延迟估算、Seek/切歌即时清场、后端同步的 AirPods `Master` 正前方徽章，以及 Apple Music HLS 与 MV 全景声统一播放。
 - **跨平台完整构建体系**：继承 `mpv` 全套音频/视频/硬件加速后端（macOS CoreAudio / VideoToolbox / Cocoa / Vulkan / libplacebo；Windows WASAPI / D3D11 / SMTC；Linux PipeWire / PulseAudio / ALSA / Wayland / VAAPI / Vulkan）。
 
 ---
@@ -45,21 +47,21 @@
 flowchart TB
     MPV["<b>mpv / libmpv</b><br/>Demuxer (MP4 / MKV / M2TS / HLS ...)"]
 
-    ADJOC["<b>audio/decode/ad_joc.c + joc_eac3.c</b><br/>FFmpeg 声床解码 + JOC 分帧解析<br/>UDP Hub (JOCC / JOCS)"]
-    ADAC4["<b>audio/decode/ad_ac4.c + ac4_native.h</b><br/>AC-4 解码器封装 (ac4_open_v2 / push / pull)<br/>UDP Hub (JOCC / JOCS)"]
+    ADJOC["<b>audio/decode/ad_joc.c + joc_eac3.c</b><br/>FFmpeg 声床 / OpenJOC 分帧<br/>收发分离双 Socket + seq 乱序过滤"]
+    ADAC4["<b>audio/decode/ad_ac4.c + ac4_native.h</b><br/>AC-4 解码器封装 (ac4_open_v3 / push / pull)<br/>收发分离双 Socket + seq 乱序过滤"]
 
     MPV -- "E-AC-3 / AC-3 JOC" --> ADJOC
     MPV -- "Dolby AC-4 (syncframe / raw MP4)" --> ADAC4
 
-    subgraph NATIVE["libjoc_native (Rust)"]
+    subgraph NATIVE["libjoc_native (Rust — joc_native v4 / ac4_native v5)"]
         direction TB
-        JOC["<b>joc-core (E-AC-3 JOC)</b><br/>• JOC 参数解析与 16 路对象重构<br/>• 5.1 / 7.1 声床 PCM 融合<br/>• 逐块空间元数据与电平统计"]
-        AC4["<b>oxideav-ac4 + ac4.rs (Dolby AC-4)</b><br/>• 16MB 独立栈工作线程 (ac4-decoder)<br/>• ASF / SSF / A-SPX / A-CPL / S-CPL<br/>• A-JOC 64带 QMF 重构 + OAMD 元数据<br/>• 虚拟 7.1.4 投影 + 逐样本平滑限幅"]
+        JOC["<b>joc-core + OpenJOC (E-AC-3 JOC)</b><br/>• Legacy 16 路 JOC 或纯 Rust OpenJOC<br/>• 音频时钟驱动 3DoF HRIR 后台线程<br/>• 统一 joc_pack_scene / RESET 打包"]
+        AC4["<b>oxideav-ac4 + ac4.rs (Dolby AC-4)</b><br/>• 16MB 独立栈工作线程 (ac4-decoder)<br/>• ASF / SSF / A-SPX / A-CPL / S-CPL / A-JOC<br/>• 最高 31 路对象直出 + 子块等功率摇像<br/>• 统一 ac4_pack_scene / RESET 打包"]
 
-        subgraph RENDER["共享空间渲染后端 (joc-core)"]
+        subgraph RENDER["共享空间渲染后端 (joc-core & OpenJOC)"]
             direction LR
-            BIN["<b>BinauralRenderer (双耳 HRTF)</b><br/>• 支持 .sofa (AES69) / .jochrtf / 内置 HRTF<br/>• 房间声学反射 (near / mid / far)<br/>• 头部姿态旋转 / Walk / Focus / Height"]
-            SPK["<b>SpeakerLayout (多声道音箱)</b><br/>• 内置 2.0 / 5.1 / 7.1 / 5.1.4 / 7.1.4<br/>• 支持自定义音箱 .json 布局<br/>• 顶部高度层等功率摇像 + 16路增益"]
+            BIN["<b>双耳 HRTF 渲染器</b><br/>• 极速单次加载 .sofa / .jochrtf / D1 / D2<br/>• 异常自动回退 D2 + 遥测状态上报<br/>• Near/Mid/Far + Walk / Focus / Height"]
+            SPK["<b>多声道音箱渲染器</b><br/>• 内置 2.0 .. 9.1.6 / 22.2 布局<br/>• 最高 64 声道自定义音箱 .json<br/>• 真实逐声道输出 RMS[16]"]
         end
 
         JOC --> RENDER
@@ -70,15 +72,15 @@ flowchart TB
     ADAC4 -- "C FFI" --> AC4
 
     AO["<b>mpv Audio Output</b><br/>CoreAudio / WASAPI / PipeWire / ALSA ..."]
-    VIS["<b>外部 3D 声场可视化器 / 混音控制台</b>"]
+    FEISHIN["<b>Feishin (Electron 主进程 UDP↔IPC 桥)</b><br/>atmos-udp.ts → atmos.store.ts → 3D 声场界面"]
     AIRPODS["<b>airpods_joc_udp.swift</b><br/>macOS 14+ CoreMotion 头部追踪 (60Hz)"]
 
     RENDER -- "Float32 PCM (可选 int24)" --> AO
-    RENDER -- "UDP 280B (JOCS)" --> VIS
-    VIS -. "UDP 116B (JOCC)" .-> ADJOC
-    VIS -. "UDP 116B (JOCC)" .-> ADAC4
-    AIRPODS -- "UDP 116B (JOCC)" --> ADJOC
-    AIRPODS -- "UDP 116B (JOCC)" --> ADAC4
+    RENDER -- "UDP JOCS v1+JOCX (512B) / v2+JOCX (776B)" --> FEISHIN
+    FEISHIN -. "UDP JOCC v1 (116B)" .-> ADJOC
+    FEISHIN -. "UDP JOCC v2 (180B)" .-> ADAC4
+    AIRPODS -- "UDP JOCC (116B)" --> ADJOC
+    AIRPODS -- "UDP JOCC (116B)" --> ADAC4
 ```
 
 ---
@@ -141,9 +143,10 @@ AC-4 引擎采用**独立大栈工作线程**（`ac4-decoder`，16 MB 栈空间�
 #### (4) 沉浸式声道元素（ICE）与 22.2 支持
 - 原生支持 **7.0.4 / 7.1.4 / 9.0.4 / 9.1.4**（`SCPL`、`ASPX_SCPL`、`ASPX_ACPL_1/2`、`ASPX_AJCC` 五种编码模式，支持 Full / Core 双解码模式与后置对话增强）以及 **22.2**（24 声道含双 LFE）。
 
-#### (5) 空间渲染与动态保护（`ac4.rs`）
-- **对象平滑摇像**：每帧对所有活动对象执行 256 采样点线性增益斜坡（`prev_gains → target`），消除对象快速移动时的拉链噪声。
-- **逐样本平滑峰值限幅器**：在最终输出端内置阈值 `0.98`、平滑释放系数 `0.0005` 的逐样本峰值限幅器，正常动态范围（峰值 ≤ `0.98`）完全透明直通（增益 `1.0`），仅在极端瞬态过载时无感压限防止削波。
+#### (5) 空间渲染、子块平滑摇像与动态保护（`ac4.rs`）
+- **31 对象直出与子块插值**：支持最高 **31 路空间对象 + LFE**（`JOCS v2`），按 OAMD 子块执行等功率增益平滑插值，消除快速移动对象在 42 ms 帧边界产生的阶梯感。
+- **双双耳后端与真实音箱电平**：双耳模式支持 `openjoc`（可配虚拟阵列 `5.1`..`9.1.4` + 后台异步 HRIR 线程）与 `legacy`（虚拟 `7.1.4`）；多声道模式同步计算真实逐声道输出 `speaker_rms[16]` 写入扩展遥测。
+- **软拐点峰值限幅与复位通知**：输出级内置软拐点平滑限幅器（`KNEE = 0.88`，`CEIL = 0.985`）与增益斜坡；Seek/复位时递增 `scene_epoch` 并主动发送带 `RESET` 标志的清空场景包。
 
 ---
 
@@ -161,10 +164,10 @@ AC-4 引擎采用**独立大栈工作线程**（`ac4-decoder`，16 MB 栈空间�
 | **原生预编译 HRTF 包** | `.jochrtf` 文件路径 | 面向 `joc-core` 优化的紧凑二进制 HRTF 声场格式，已预转换为渲染引擎可直接加载的频域核结构，体积小、启动解析极快 |
 | **内置嵌入式 HRTF** | 留空 `""` 或传内置预设名 | 静态编译进 `libjoc_native` 二进制文件内部（`embedded_hrtf`），无需任何外部文件即可开箱启用双耳全景声渲染 |
 
-#### (2) HRTF 加载与回退优先级（`--ad-joc-hrtf` / `--ad-ac4-hrtf`）
-1. **外部文件路径优先**：当参数指向一个存在的本地 `.sofa` 或 `.jochrtf` 文件时，按文件格式（SOFA / HDF5 魔数或 `.jochrtf` 头）直接解析并构建 HRTF 声场；
-2. **内置预设名称匹配**：若非文件路径而是名称字符串，则从内置嵌入式 HRTF 表中按名称查找；
-3. **自动安全回退**：若参数留空或外部文件解析失败，自动回退至默认内置 `.jochrtf`，保证播放不会因 HRTF 路径错误而中断。
+#### (2) HRTF 极速加载与自动回退机制（`--ad-joc-hrtf` / `--ad-ac4-hrtf`）
+1. **外部文件路径优先与 `.sofa` 极速解析**：当参数指向存在的本地 `.sofa` 或 `.jochrtf` 时直接加载。`openjoc-sofa` 对 HDF5 `Data.IR` 实行单次整块读取，避免逐行触发 zlib 重复解压，将 48 kHz `.sofa` 加载耗时从 ~8.6s 压降至 **~0.4s**。
+2. **内置预设名称匹配**：支持 `D1` / `KU100`、`D2` / `KEMAR` 及内置编译的 `.jochrtf` 预设名称。
+3. **自动安全回退与遥测上报**：若外部 `.sofa` / `.jochrtf` 缺失、损坏或不兼容，`ad_joc` 与 `ad_ac4` 均自动回退至内置 `D2`（标记 `D2 (fallback)`），在 `JOCS` 中置位 `HRTF_FALLBACK` 并在 `JOCX` 扩展区回传实际生效名称与滤波器抽头数。
 
 #### (3) 声学房间与实时交互参数
 - **虚拟 7.1.4 声场映射（AC-4 Binaural）**：AC-4 重构对象先经高精度 3D 等功率摇像映射至虚拟 `7.1.4` 空间阵列（LFE 占通道 0，其余 11 个虚拟扬声器分布在地面 7 声道与天空 4 声道），再送入 `BinauralRenderer` 进行 HRTF 卷积与房间反射渲染；E-AC-3 JOC 直接将重建后的 16 路床/对象送入双耳引擎。
@@ -196,7 +199,7 @@ AC-4 引擎采用**独立大栈工作线程**（`ac4-decoder`，16 MB 栈空间�
   - LFE 通道在含独立低音炮布局中直通 LFE 声道；在纯立体声等无 LFE 布局中自动按 `0.25` 系数混合至左右主声道。
 
 #### (2) 自定义音箱布局 `.json` 配置
-当物理听音环境存在**非标准扬声器数量、非对称摆位、非常规天空/前宽（Lw/Rw）角度、或需要定制输出声道映射（`chmap`）**时，可将 `--ad-joc-layout` / `--ad-ac4-layout` 指定为一个本地 `.json` 文件路径：
+当物理听音环境存在**非标准扬声器数量（最高支持 64 声道）、非对称摆位、非常规天空/前宽（Lw/Rw）角度、或需要定制输出声道映射（`chmap`）**时，可通过 `--ad-joc-layout-file` / `--ad-ac4-layout-file`（或直接向 `--ad-joc-layout`）指定本地 `.json` 文件路径：
 
 - **核心可配置维度**：
   - **总输出声道数与 mpv 声道映射（`chmap`）**：精确匹配功放 / 声卡 / CoreAudio / WASAPI / PipeWire 的物理声道顺序。
@@ -245,35 +248,37 @@ AC-4 引擎采用**独立大栈工作线程**（`ac4-decoder`，16 MB 栈空间�
 
 ## 4. 格式与引擎能力对照矩阵
 
-| 特性 / 能力 | E-AC-3 / AC-3 JOC (`ad_joc`) | Dolby AC-4 (`ad_ac4` / `oxideav-ac4`) |
+| 特性 / 能力 | E-AC-3 / AC-3 JOC (`ad_joc`，`joc_native v4`) | Dolby AC-4 (`ad_ac4` / `oxideav-ac4`，`ac4_native v5`) |
 | :--- | :--- | :--- |
-| **底层解码核心** | `joc-core` (JustOneCacophony) + FFmpeg Bed | 纯 Rust `oxideav-ac4` (TS 103 190-1 / -2) |
-| **容器/封装支持** | MP4 / MKV / M2TS / EAC3 裸流 | MP4 (`raw_ac4_frame`) / `0xAC40` & `0xAC41` 同步帧 |
-| **空间音频技术** | Joint Object Coding (JOC) 最多 16 路 | A-JOC 动态/静态对象、ICE 7.1.4/9.1.4、22.2、传统多声道 |
-| **核心频谱工具** | FFmpeg E-AC-3 5.1/7.1 声床 + JOC 矩阵重构 | ASF (长短块切换 + SNF)、SSF、A-SPX (18 码表+TNS+同步压扩)、A-CPL |
-| **双耳 HRTF 支持** | **`.sofa` (AES69)** / **`.jochrtf`** / 内置嵌入式 HRTF | **`.sofa` (AES69)** / **`.jochrtf`** / 内置嵌入式 HRTF（经虚拟 7.1.4 投影） |
+| **底层解码核心** | 双引擎：`legacy` (`joc-core` + FFmpeg) / `openjoc` | 纯 Rust `oxideav-ac4` + `openjoc` / `legacy` 双耳后端 |
+| **容器/封装支持** | MP4 / MKV / M2TS / HLS / EAC3 裸流 | MP4 (`raw_ac4_frame`) / `0xAC40` & `0xAC41` 同步帧 / HLS |
+| **空间音频技术** | Joint Object Coding（LFE + 15 路对象） | A-JOC（LFE + 最高 31 路直出对象）、ICE 7.1.4/9.1.4、22.2、5.1/7.1 |
+| **核心频谱工具** | FFmpeg 5.1/7.1 声床 + JOC / OpenJOC 重构 | ASF (长短块切换 + SNF)、SSF、A-SPX (18 码表+TNS+同步压扩)、A-CPL |
+| **双耳 HRTF 支持** | 极速 **`.sofa` (AES69)** / **`.jochrtf`** / 内置 D1 & D2 + 自动回退 | 极速 **`.sofa` (AES69)** / **`.jochrtf`** / 内置 D1 & D2 + 自动回退 |
 | **房间距离预设** | `near` / `mid` / `far` | `near` / `mid` / `far` |
-| **音箱输出与自定义** | 内置多声道布局 + **自定义音箱 `.json`** | 内置多声道布局 + **自定义音箱 `.json`** |
+| **音箱输出与自定义** | 内置 `2.0`..`22.2` + **自定义 `.json`（最高 64 声道）** | 内置 `2.0`..`9.1.6` + **自定义 `.json`** + 真实 `speaker_rms[16]` |
 | **对话增强 (DE)** | — | 支持（`0–12 dB`，Full 与 Core 模式均支持） |
-| **头部追踪** | 支持（`off` / `fixed` / `airpods` + 自动回中） | 支持（`off` / `fixed` / `airpods` + 自动回中） |
-| **空间交互控制** | Walk / Focus / Height / 16 路增益 / Gain dB | Walk / Focus / Height / 16 路增益 / Gain dB |
-| **UDP 协议兼容** | `JOCC` (116B) / `JOCS` (280B) | 与 `ad_joc` 100% 二进制兼容 |
+| **头部追踪** | `off` / `fixed` / `airpods`（音频时钟回中 + `ref_pose` 回传） | `off` / `fixed` / `airpods`（音频时钟回中 + `ref_pose` 回传） |
+| **空间交互控制** | Walk / Focus / Height / 16 路增益 / Gain dB | Walk / Focus / Height / 32 路增益 / Gain dB |
+| **UDP 协议兼容** | `JOCC v1` (116B) / `JOCS v1 + JOCX` (512B，兼容 280B 前缀) | `JOCC v1/v2` (116B/180B) / `JOCS v2 + JOCX` (776B，兼容 544B 前缀) |
 | **24-bit 量化输出** | 支持 (`--ad-joc-int24`) | 支持 (`--ad-ac4-int24`) |
 
 ---
 
-## 5. 实时 UDP 控制与 3D 声场遥测协议（JOCC / JOCS）
+## 5. 实时 UDP 控制与 3D 声场遥测协议（JOCC / JOCS / JOCX）
 
-`ad_joc` 与 `ad_ac4` 共用完全相同的本地环回（`127.0.0.1`）二进制小端序（Little-Endian）UDP 协议，版本均为 `1`。
+`ad_joc` 与 `ad_ac4` 统一采用本地环回（`127.0.0.1`）小端序二进制 UDP 协议，并在 C 层实现**控制接收（`bind`）与场景发送（`connect`）双 Socket 分离**；所有场景遥测包均由 Rust 层统一打包（`joc_pack_scene` / `ac4_pack_scene`），在保持旧版基础包头完全兼容的前提下追加带版本的 **`JOCX`** 扩展区。
 
-### 5.1 控制包 `JOCC`（外部 → mpv `--ctrl-port`，固定 116 字节）
+### 5.1 控制包 `JOCC`（外部 → mpv `--ctrl-port`，116B v1 / 180B v2）
+
+- **序号防乱序回退**：对 `seq != 0` 的非复位包使用有符号回绕差 `(int32_t)(seq - last_seq)` 校验，自动丢弃落在 `(-1024, 0]` 区间的旧包或重复包；带 `FLAG_RESET` 的控制包始终立即生效。
 
 | 偏移 (Bytes) | 类型 | 字段名 | 说明 |
 | :---: | :--- | :--- | :--- |
 | `0` | `uint32` | `magic` | 固定魔数 `0x43434F4A`（ASCII `"JOCC"`） |
-| `4` | `uint32` | `version` | 协议版本号，固定 `1` |
+| `4` | `uint32` | `version` | `1`（116 字节，16 路增益）或 `2`（180 字节，AC-4 32 路增益） |
 | `8` | `uint32` | `flags` | 控制位掩码（见下表） |
-| `12` | `uint32` | `seq` | 递增包序号 |
+| `12` | `uint32` | `seq` | 单调递增包序号（`0` 不参与乱序过滤） |
 | `16` | `float32` | `yaw` | 偏航角（弧度） |
 | `20` | `float32` | `pitch` | 俯仰角（弧度） |
 | `24` | `float32` | `roll` | 滚转角（弧度） |
@@ -283,13 +288,13 @@ AC-4 引擎采用**独立大栈工作线程**（`ac4-decoder`，16 MB 栈空间�
 | `40` | `float32` | `focus` | 视线聚焦强度（`0.0` ~ `1.0`） |
 | `44` | `float32` | `height` | 高度层缩放倍率（`0.0` ~ `3.0`，默认 `1.0`） |
 | `48` | `float32` | `gain_db` | 总输出增益（`-60.0` ~ `12.0` dB，需置位 `FLAG_GAIN_DB`） |
-| `52` | `float32[16]` | `gains[16]` | 16 路独立线性增益（`0.0` ~ `4.0`，需置位 `FLAG_GAINS`） |
+| `52` | `float32[16]` / `float32[32]` | `gains` | 独立通道线性增益（`0.0` ~ `4.0`，需置位 `FLAG_GAINS`） |
 
 **`flags` 位掩码定义：**
 
 | 位掩码 | 常量名 | 作用 |
 | :---: | :--- | :--- |
-| `1 << 0` (`0x01`) | `FLAG_GAINS` | 应用数据包中的 `gains[16]` 通道增益数组 |
+| `1 << 0` (`0x01`) | `FLAG_GAINS` | 应用数据包中的通道增益数组 |
 | `1 << 1` (`0x02`) | `FLAG_GAIN_DB` | 应用数据包中的 `gain_db` 总增益 |
 | `1 << 2` (`0x04`) | `FLAG_RESET` | 重置所有姿态/位置/聚焦/高度/增益至默认值并触发回中 |
 | `1 << 3` (`0x08`) | `FLAG_AIRPODS` | 切换头部追踪为 `airpods`（自适应缓慢回中）模式 |
@@ -297,35 +302,97 @@ AC-4 引擎采用**独立大栈工作线程**（`ac4-decoder`，16 MB 栈空间�
 | `1 << 5` (`0x20`) | `FLAG_RECENTER` | 立即将当前头部姿态设为正前方中心 |
 | `1 << 6` (`0x40`) | `FLAG_OFF` | 关闭头部追踪（`off`） |
 
-### 5.2 3D 场景遥测包 `JOCS`（mpv → 外部 `--scene-port`，固定 280 字节）
+### 5.2 3D 场景遥测包 `JOCS`（mpv → 外部 `--scene-port`）
 
-| 偏移 (Bytes) | 类型 | 字段名 | 说明 |
+| 协议版本 | 基础区长度 | 含 `JOCX` 总长度 | 发送端 | 对象容量 |
+| :--- | :---: | :---: | :--- | :--- |
+| **`JOCS v1`** | `280` 字节 | `512` 字节 | `ad_joc`（E-AC-3 JOC） | LFE + 15 对象（`scene[64]`） |
+| **`JOCS v2`** | `544` 字节 | `776` 字节 | `ad_ac4`（Dolby AC-4） | LFE + 最高 31 对象直出（`scene[128]`） |
+
+**通用包头与基础区布局：**
+- `0..23`：`magic`（`0x53434F4A`，`"JOCS"`）、`version`（`1` 或 `2`）、`flags`、`profile`（`0=near` / `1=mid` / `2=far`）、`pts`（`float64`，秒）。
+- **`flags` 位掩码**：
+  - `1 << 0`（`0x01`）：`BINAURAL` — 双耳 HRTF 模式激活。
+  - `1 << 1`（`0x02`）：`CONFIRMED` — 已确认存在真实 JOC / A-JOC 空间元数据。
+  - `1 << 2`（`0x04`）：`RESET` — Seek / Flush / 复位时立即下发并递增 `scene_epoch`，通知前端瞬时清场。
+  - `1 << 3`（`0x08`）：`HAS_EXT` — 基础区之后紧跟 232 字节 `JOCX` v1 扩展元数据。
+  - `1 << 4`（`0x10`）：`HRTF_FALLBACK` — 外部 `.sofa`/`.jochrtf` 加载失败并已自动回退至内置 HRTF。
+- **v1 基础负载（偏移 `24`，`float32[64]`）**：`scene[0..44]` 为 15 对象 `(x, y, z)`；`scene[45]` 为 LFE RMS；`scene[46..60]` 为 15 对象 RMS；`scene[61..63]` 为听者漫游偏移 `(x, y, z)`。
+- **v2 基础负载（偏移 `24`）**：`object_count`（`uint32`）、`reserved`（`uint32`），偏移 `32` 起为 `float32[128]`：`scene[0..92]` 为最高 31 对象 `(x, y, z)`；`scene[93]` 为 LFE RMS；`scene[94..124]` 为 31 对象 RMS；`scene[125..127]` 为听者漫游偏移 `(x, y, z)`。
+
+### 5.3 扩展元数据区 `JOCX`（版本 1，固定 232 字节）
+
+当 `FLAG_HAS_EXT` 置位时追加在字节偏移 `280`（`v1`）或 `544`（`v2`）之后，旧版只读取基础区的客户端无需修改即可继续兼容：
+
+| 相对偏移 | 类型 | 字段名 | 说明 |
 | :---: | :--- | :--- | :--- |
-| `0` | `uint32` | `magic` | 固定魔数 `0x53434F4A`（ASCII `"JOCS"`） |
-| `4` | `uint32` | `version` | 协议版本号，固定 `1` |
-| `8` | `uint32` | `flags` | `1<<0`: 双耳模式激活 (`BINAURAL`)；`1<<1`: 流已确认 (`CONFIRMED`) |
-| `12` | `uint32` | `profile` | 房间距离档位：`0`=`near`，`1`=`mid`，`2`=`far` |
-| `16` | `float64` | `pts` | 当前音频帧时间戳（秒） |
-| `24` | `float32[64]` | `scene[64]` | 64 个浮点数组成的实时 3D 声场快照（见下表） |
-
-**`scene[64]` 数组布局：**
-- `scene[0 .. 44]`：15 个空间对象的 3D 归一化坐标，第 `i` 个对象（`0 ≤ i < 15`）为 `(x = scene[3i], y = scene[3i+1], z = scene[3i+2])`，范围 `[-1.0, 1.0]`。
-- `scene[45]`：LFE 低频通道实时 RMS 能量。
-- `scene[46 .. 60]`：对应 15 个空间对象的实时 RMS 能量（`scene[46 + i]`）。
-- `scene[61 .. 63]`：当前听者在房间内的漫游偏移坐标 `(walk_x, walk_y, walk_z)`。
+| `0` | `uint32` | `ext_magic` | 固定魔数 `0x58434F4A`（ASCII `"JOCX"`） |
+| `4` | `uint16` | `ext_version` | 扩展区版本号（`1`） |
+| `6` | `uint16` | `ext_size` | 扩展区字节长度（`232`） |
+| `8` | `uint64` | `frame_id` | 单调递增的场景帧编号 |
+| `16` | `uint32` | `scene_epoch` | 每次 Seek / Reset 递增的场景纪元号 |
+| `20` | `uint32` | `control_seq` | mpv 最近实际生效的 `JOCC` 控制包 `seq` |
+| `24` | `int32` | `presentation_id` | 当前生效的 AC-4 Presentation ID（E-AC-3 JOC 为 `-1`） |
+| `28` | `uint32` | `substream_id` | 当前子流索引 |
+| `32` | `uint32` | `sequence` | 码流帧序列号 |
+| `36` | `uint32` | `source_object_count` | 解码出的原始对象数 |
+| `40` | `uint32` | `visible_object_count` | 场景包中可见对象数 |
+| `44` | `uint32` | `delay_samples` | 解码与双耳/QMF 算法总延迟（样本数） |
+| `48` | `uint32` | `buffered_samples` | 当前内部缓冲的待输出 PCM 样本数 |
+| `52` | `uint32` | `sample_rate` | 当前输出采样率（Hz） |
+| `56` | `uint32` | `block_samples` | 本帧渲染块样本数 |
+| `60` | `uint32` | `non_finite_samples` | 累计清理的 NaN/Inf 异常样本数 |
+| `64` | `uint32` | `dropped_or_concealed` | 累计隐藏/丢弃帧数 |
+| `68` | `uint32` | `head_mode` | 实际生效的头部追踪模式（`0=off`、`1=fixed`、`2=airpods`） |
+| `72` | `uint32` | `recenter_seq` | 手动回中完成次数序号 |
+| `76` | `uint32` | `hrtf_sample_rate` | 生效 HRTF 采样率（Hz，音箱模式为 `0`） |
+| `80` | `uint32` | `hrtf_taps` | 生效 HRIR 滤波器抽头长度 |
+| `84` | `uint32` | `speaker_count` | 生效扬声器声道数（上限 `16`） |
+| `88` | `float32[3]` | `effective_pose` | 经头部追踪与回中计算后的真实生效 `(yaw, pitch, roll)` |
+| `100` | `float32[3]` | `requested_pose` | 最近一次收到的原始请求 `(yaw, pitch, roll)` |
+| `112` | `float32[3]` | `ref_pose` | 自适应回中当前的参考零点 `(ref_yaw, ref_pitch, ref_roll)` |
+| `124` | `float32` | `focus` | 生效视线聚焦强度（`0.0..1.0`） |
+| `128` | `float32` | `height` | 生效高度层缩放倍率（`0.0..3.0`） |
+| `132` | `float32` | `gain_db` | 生效主增益（dB） |
+| `136` | `float32[16]` | `speaker_rms[16]` | 真实混音/输出后的逐扬声器 RMS 电平 |
+| `200` | `char[32]` | `hrtf_name` | 实际生效的 HRTF 文件名或预设名（UTF-8，零填充） |
 
 ---
 
-## 6. 命令行参数完整参考
+## 6. Feishin 深度接入与 3D 空间声场特性
 
-### 6.1 Dolby AC-4 解码器选项（`--ad-ac4-*`）
+本构建作为魔改版 **Feishin** 桌面客户端的原生空间音频后端，与 Electron 主进程、预加载桥、Zustand 状态库及全屏 3D 声场界面深度协同，形成完整的播放与交互闭环：
+
+- **启动自动探测与零配置资源扫描（`index.ts`）**：
+  - 启动前通过 `--list-options` 自动探测 `mpv` 对 E-AC-3 JOC、OpenJOC、多声道输出及 AC-4（`--ad-joc-*`、`--ad-ac4-*`）的支持情况。
+  - 自动扫描 `mpv` 同级及资源目录下的 `hrtf/`、`HRTF/`、`joc-hrtf/`，收集 `.sofa`、`.jochrtf` 与自定义音箱 `.json`（含 `layout_64ch.json`）并直接呈现在设置菜单中。
+  - 动态探测并分配 3 个无冲突本地回环端口（`ctrlPort`、`scenePort`、`ac4CtrlPort`，默认 `17650/17651/17652`），避免多实例端口占用。
+  - 统一接管 **本地/流媒体全景声曲目（含 Apple Music HLS 代理）** 与 **全景声 MV 音轨** 播放，退出 MV 时自动恢复主播放器音量与静音状态。
+- **Electron 主进程 UDP↔IPC 双向桥（`atmos-udp.ts` / `atmos.ts` / `atmos.store.ts`）**：
+  - 使用统一递增 `seq` 同步向 E-AC-3（`JOCC v1`）与 AC-4（`JOCC v2`，32 通道增益）发送控制指令。
+  - 兼容解析纯基础包与带 `JOCX` 扩展区的 `JOCS v1/v2` 遥测，将 `RESET` 与 `sceneEpoch` 变化绕过 33 ms 节流立即广播至主窗口与独立 **Atmos 悬浮弹窗**。
+  - 结合 `pts` 播放时间差与后端真实 `(delaySamples + bufferedSamples) / sampleRate` 计算实时管线延迟，取代固定块时长估算。
+  - 检测到已确认的 Atmos 空间流时自动切换至全景声标签页，切回普通立体声曲目时自动恢复歌词/评论视图。
+- **实时 3D 声场可视化与空间控制台（`full-screen-player-atmos.tsx`）**：
+  - **双模式 3D 舞台**：双耳模式下支持实时渲染最高 **31 个动态空间对象光球 + 拖尾 + LFE 声波环**；多声道模式下渲染对应布局的 3D 物理音箱模型（支持内置 `2.0`..`22.2` 与最高 64 声道自定义 `.json`），并直接由后端真实 **`speaker_rms[16]`** 驱动音箱发光与底部电平表。
+  - **实时引擎、HRTF 与头部追踪切换**：界面内置引擎（`自动 / Legacy / OpenJOC`）、输出模式（双耳 / 多声道）、虚拟双耳阵列（`2.0`..`22.2`）、`.sofa`/`.jochrtf` 切换以及头部追踪（`固定声场 / AirPods 跟随 / 关闭` + 回正速度 + 一键对齐正面）；在 OpenJOC 下切换头部追踪模式通过 UDP 实时热生效，无需重启播放。
+  - **后端同步的 AirPods 正前方徽章与 Seek 即时清场**：AirPods 跟随模式下，3D 场景中的 `Master` 正前方徽章直接跟随 `JOCX` 回传的真实 `refPose[0]` 零点，与听感回正完全一致；拖动进度条或切歌收到 `RESET` / 新 `sceneEpoch` 后瞬间清空旧光球、拖尾与电平残留。
+  - **HRTF 回退提示**：当外部 `.sofa`/`.jochrtf` 加载失败自动回退至内置 D2 时，右上角状态栏会在延迟数值的下方换行展示 `HRTF回退:<名称>`。
+  - **丰富交互体验**：支持俯瞰 / 第一人称视角、鼠标指针锁定转头、WASD 房间漫步、可调参数自动巡游（水平速度 / 俯仰角度 / 俯仰速度）、视线聚焦与高度拉伸滑块、逐对象/音箱独奏（S）与静音（M）、3D 透视专辑封面贴合及第一人称双手应援棒互动。
+
+---
+
+## 7. 命令行参数完整参考
+
+### 7.1 Dolby AC-4 解码器选项（`--ad-ac4-*`）
 
 | 参数 | 类型 / 可选值 | 默认值 | 说明 |
 | :--- | :--- | :---: | :--- |
 | `--ad-ac4-output` | `auto` / `speaker` / `binaural` | `auto` | 输出模式；`auto` 时由 `--ad-ac4-binaural` 决定 |
+| `--ad-ac4-engine` | `auto` / `legacy` / `openjoc` | `auto` | 双耳渲染引擎（`auto` 优先使用 `openjoc`） |
 | `--ad-ac4-binaural` | `yes` / `no` | `no` | 当 `output=auto` 时快捷启用双耳 HRTF 渲染 |
-| `--ad-ac4-layout` | 预设名（`stereo`/`5.1`/`7.1`/`5.1.4`/`7.1.4`）或 **`.json` 路径** | `5.1` | 音箱输出模式下的目标声道布局，支持自定义音箱 JSON 文件 |
-| `--ad-ac4-hrtf` | **`.sofa`** / **`.jochrtf`** 文件路径或内置预设名 | `""` | 双耳 HRTF 数据源，留空自动使用内置嵌入式 HRTF |
+| `--ad-ac4-layout` | 预设名（`2.0`/`5.1`/`7.1`/`5.1.4`/`7.1.4`/`9.1.4`/`9.1.6`）或 **`.json` 路径** | `5.1` | 音箱输出或双耳虚拟阵列布局 |
+| `--ad-ac4-hrtf` | **`.sofa`** / **`.jochrtf`** 文件路径或预设名（`D1`/`D2`） | `""` | 双耳 HRTF 数据源，留空或失效时自动回退内置 HRTF |
 | `--ad-ac4-mode` | `near` / `mid` / `far` | `mid` | 双耳房间距离与反射档位 |
 | `--ad-ac4-head-track` | `off` / `fixed` / `airpods` | `fixed` | 头部追踪模式 |
 | `--ad-ac4-recenter-sec` | `0.5` ~ `30.0` | `4.0` | `airpods` 模式下静止后自动回中的平滑时间常数（秒） |
@@ -334,12 +401,12 @@ AC-4 引擎采用**独立大栈工作线程**（`ac4-decoder`，16 MB 栈空间�
 | `--ad-ac4-drc` | `off` / `normal` / `heavy` | `off` | 动态范围控制预设 |
 | `--ad-ac4-gain-db` | `-60.0` ~ `12.0` | `0.0` | 输出主增益（dB） |
 | `--ad-ac4-int24` | `yes` / `no` | `no` | 启用 24-bit 精度量化输出 |
-| `--ad-ac4-ctrl-port` | `0` ~ `65535` | `0` | 本地 UDP 控制监听端口（`JOCC`，`0` 为关闭） |
-| `--ad-ac4-scene-port` | `0` ~ `65535` | `0` | 本地 UDP 3D 场景遥测目标端口（`JOCS`，`0` 为关闭） |
+| `--ad-ac4-ctrl-port` | `0` ~ `65535` | `0` | 本地 UDP 控制监听端口（`JOCC v1/v2`，`0` 为关闭） |
+| `--ad-ac4-scene-port` | `0` ~ `65535` | `0` | 本地 UDP 3D 场景遥测目标端口（`JOCS v2 + JOCX`，`0` 为关闭） |
 
-> **提示**：E-AC-3 JOC 解码器（`--ad-joc-*`）提供完全对齐的选项命名，包括 `--ad-joc-hrtf`（支持 `.sofa` / `.jochrtf` / 内置预设）、`--ad-joc-layout`（支持内置布局名与自定义音箱 `.json`）、`--ad-joc-mode`、`--ad-joc-head-track`、`--ad-joc-recenter-sec`、`--ad-joc-gain-db`、`--ad-joc-int24`、`--ad-joc-ctrl-port` 与 `--ad-joc-scene-port`。
+> **提示**：E-AC-3 JOC 解码器（`--ad-joc-*`）提供完全对齐的参数，并额外支持 `--ad-joc-output=auto|speaker|binaural|objects16`、`--ad-joc-engine=auto|legacy|openjoc` 以及 `--ad-joc-layout-file=<path.json>`（最高 64 声道自定义音箱阵列）。
 
-### 6.2 AirPods 头部追踪桥接工具选项（`airpods-joc-udp`）
+### 7.2 AirPods 头部追踪桥接工具选项（`airpods-joc-udp`）
 
 | 参数 | 默认值 | 说明 |
 | :--- | :---: | :--- |
@@ -352,7 +419,7 @@ AC-4 引擎采用**独立大栈工作线程**（`ac4-decoder`，16 MB 栈空间�
 
 ---
 
-## 7. 典型使用示例
+## 8. 典型使用示例
 
 ### 1) 加载外部 `.sofa`（AES69）HRTF 文件进行双耳渲染
 
@@ -428,7 +495,7 @@ ad-ac4-scene-port=17651
 
 ---
 
-## 8. 编译与构建指南
+## 9. 编译与构建指南
 
 ### 环境要求
 
@@ -440,10 +507,11 @@ ad-ac4-scene-port=17651
   - `libplacebo >= 7.360.1`、`libass >= 0.12.2`
 - **macOS 可选**：Xcode Command Line Tools（Swift >= 4.1，macOS SDK >= 10.15；编译 `airpods_joc_udp.swift` 需 macOS 14.0+ SDK）
 
-### 第一步：编译 Rust 原生空间音频库 (`libjoc_native`)
+### 第一步：运行测试并编译 Rust 原生空间音频库 (`libjoc_native`)
 
 ```bash
-cargo build --release --manifest-path crates/joc-native/Cargo.toml
+cargo test --manifest-path crates/joc-native/Cargo.toml
+RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path crates/joc-native/Cargo.toml
 ```
 
 编译产物位于 `crates/joc-native/target/release/`（macOS/Linux 为 `libjoc_native.a` / `.dylib`，Windows 为 `joc_native.lib`）。
@@ -476,10 +544,10 @@ swiftc -O airpods_joc_udp.swift -o airpods-joc-udp
 
 ---
 
-## 9. 已知特性与排错建议
+## 10. 已知特性与排错建议
 
-- **验证解码器是否生效**：运行时附加 `--msg-level=ad=v`，在日志中看到 `Selected decoder: ac4 - Dolby AC-4 decoder (ac4_native)` 或 `ad_joc` 字样即表示原生空间引擎已接管解码。
-- **`.sofa` 文件兼容性建议**：推荐使用符合 **AES69 `SimpleFreeFieldHRIR`** 规范且采样率为 **48 kHz** 的 `.sofa` 文件；若文件头损坏、路径不存在或规范不匹配，引擎会自动回退至内置默认 HRTF 并在 verbose 日志中给出提示。
+- **验证解码器是否生效**：运行时附加 `--msg-level=ad=v`，在日志中看到 `ac4_native v5`（`Selected decoder: ac4 - Dolby AC-4 decoder (ac4_native)`）或 `joc_native v4`（`ad_joc`）即表示新版原生空间引擎已接管解码。
+- **`.sofa` 文件兼容性与自动回退**：推荐使用符合 **AES69 `SimpleFreeFieldHRIR`** 规范且采样率为 **48 kHz** 的 `.sofa` 文件以获得 ~0.4s 极速加载；若文件损坏、路径不存在或规范不匹配，引擎会自动回退至内置 `D2` 并通过 `JOCS` 上报 `HRTF_FALLBACK`，Feishin 状态栏会在延迟行下方显示回退提示。
 - **自定义音箱 `.json` 校验**：确保 JSON 中定义的声道总数与 `chmap` 一致且不超过 `mpv` 音频后端及声卡支持的物理声道上限；Windows WASAPI / macOS CoreAudio 多声道直通时建议在系统音频 MIDI 设置中预先匹配目标声道数。
 - **快进 / 拖拽进度条短暂静音**：AC-4 流通常每约 24 帧出现一个 I-Frame；快进落点在 P 帧时，容错机制会等待下一个 I-Frame 同步后恢复，通常延迟不超过 0.5 秒且不会爆音。
 - **端口冲突排查**：若 `mpv` 提示 `ac4 udp bind 127.0.0.1:<port> failed`，请检查是否有残留实例或另一解码器正在占用相同 `--ctrl-port`。

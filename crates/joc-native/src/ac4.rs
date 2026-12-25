@@ -25,10 +25,19 @@ use oxideav_ac4::decoder::{
 };
 use oxideav_core::{AudioFrame, CodecId, CodecParameters, Decoder, Error, Frame, Packet, TimeBase};
 
+use crate::{
+    pack_scene_v2_ext, JocSceneMeta, SceneExtPayload, JOC_SCENE_FLAG_BINAURAL,
+    JOC_SCENE_FLAG_CONFIRMED, JOC_SCENE_FLAG_HRTF_FALLBACK, JOC_SCENE_FLAG_RESET,
+    JOC_SCENE_V2_EXT_BYTES,
+};
+
 const ATTENUATION_DB: f64 = -4.5;
 const HEIGHT_FOLDDOWN_DB: f64 = -3.0;
 const AC4_STACK_BYTES: usize = 16 * 1024 * 1024;
 const SCENE_FLOATS: usize = 64;
+const AC4_MAX_CHANNELS: usize = 32;
+const AC4_MAX_OBJECTS: usize = 31;
+const AC4_SCENE_V3_FLOATS: usize = 128;
 const HEAD_TRACK_OFF: u32 = 0;
 const HEAD_TRACK_AIRPODS: u32 = 2;
 const ENGINE_AUTO: u32 = 0;
@@ -77,13 +86,25 @@ struct Ac4SceneMeta {
     source_object_count: u32,
     visible_group_count: u32,
     delay_samples: u32,
+    sample_rate: u32,
+    block_samples: u32,
+    speaker_count: u32,
+    speaker_rms: [f32; 16],
+    head_mode: u32,
+    recenter_seq: u32,
+    effective_pose: [f32; 3],
+    requested_pose: [f32; 3],
+    ref_pose: [f32; 3],
+    focus: f32,
+    height: f32,
+    gain_db: f32,
 }
 
 #[derive(Clone, Copy)]
 struct Ac4SceneEntry {
     start_frame: u64,
     frame_id: u64,
-    scene: [f32; SCENE_FLOATS],
+    scene: [f32; AC4_SCENE_V3_FLOATS],
     meta: Ac4SceneMeta,
 }
 
@@ -252,12 +273,16 @@ struct SpatialControls {
     walk: [f64; 3],
     focus: f64,
     height: f64,
-    gains: [f64; OUTPUT_CHANNELS],
+    gains: [f64; AC4_MAX_CHANNELS],
     head_track_mode: u32,
     recenter_sec: f64,
+    recenter_seq: u32,
     ref_yaw: f64,
     ref_pitch: f64,
     ref_roll: f64,
+    eff_yaw: f64,
+    eff_pitch: f64,
+    eff_roll: f64,
     last_pose_yaw: f64,
     last_pose_pitch: f64,
     last_pose_roll: f64,
@@ -274,12 +299,16 @@ impl Default for SpatialControls {
             walk: [0.0; 3],
             focus: 0.0,
             height: 1.0,
-            gains: [1.0; OUTPUT_CHANNELS],
+            gains: [1.0; AC4_MAX_CHANNELS],
             head_track_mode: 1,
             recenter_sec: 4.0,
+            recenter_seq: 0,
             ref_yaw: 0.0,
             ref_pitch: 0.0,
             ref_roll: 0.0,
+            eff_yaw: 0.0,
+            eff_pitch: 0.0,
+            eff_roll: 0.0,
             last_pose_yaw: 0.0,
             last_pose_pitch: 0.0,
             last_pose_roll: 0.0,
@@ -298,6 +327,9 @@ impl SpatialControls {
         };
         self.audio_time_sec += dt;
         if self.head_track_mode == HEAD_TRACK_OFF {
+            self.eff_yaw = 0.0;
+            self.eff_pitch = 0.0;
+            self.eff_roll = 0.0;
             return (0.0, 0.0, 0.0);
         }
         if self.head_track_mode == HEAD_TRACK_AIRPODS {
@@ -319,12 +351,14 @@ impl SpatialControls {
                 self.ref_roll =
                     wrap_angle(self.ref_roll + wrap_angle(self.roll - self.ref_roll) * alpha);
             }
-            return (
-                wrap_angle(self.yaw - self.ref_yaw),
-                self.pitch - self.ref_pitch,
-                wrap_angle(self.roll - self.ref_roll),
-            );
+            self.eff_yaw = wrap_angle(self.yaw - self.ref_yaw);
+            self.eff_pitch = self.pitch - self.ref_pitch;
+            self.eff_roll = wrap_angle(self.roll - self.ref_roll);
+            return (self.eff_yaw, self.eff_pitch, self.eff_roll);
         }
+        self.eff_yaw = self.yaw;
+        self.eff_pitch = self.pitch;
+        self.eff_roll = self.roll;
         (self.yaw, self.pitch, self.roll)
     }
 
@@ -332,41 +366,66 @@ impl SpatialControls {
         self.ref_yaw = wrap_angle(self.yaw);
         self.ref_pitch = self.pitch;
         self.ref_roll = wrap_angle(self.roll);
+        self.eff_yaw = 0.0;
+        self.eff_pitch = 0.0;
+        self.eff_roll = 0.0;
         self.last_pose_yaw = self.yaw;
         self.last_pose_pitch = self.pitch;
         self.last_pose_roll = self.roll;
         self.still_since_sec = self.audio_time_sec;
+        self.recenter_seq = self.recenter_seq.wrapping_add(1);
+    }
+
+    fn pose_snapshot(&self) -> (u32, u32, [f32; 3], [f32; 3], [f32; 3]) {
+        (
+            self.head_track_mode,
+            self.recenter_seq,
+            [self.eff_yaw as f32, self.eff_pitch as f32, self.eff_roll as f32],
+            [self.yaw as f32, self.pitch as f32, self.roll as f32],
+            [self.ref_yaw as f32, self.ref_pitch as f32, self.ref_roll as f32],
+        )
     }
 }
 
 struct BinauralStage {
     renderer: Box<BinauralRenderer>,
     profile: u32,
+    hrtf_name: String,
+    hrtf_fallback: bool,
     staging: Vec<f64>,
     staged: usize,
     block_out: Vec<f64>,
 }
 
 impl BinauralStage {
-    fn load_hrtf_bytes(hrtf_path: &str) -> Option<Vec<u8>> {
-        let q = hrtf_path.trim();
-        if !q.is_empty() && Path::new(q).is_file() {
-            if let Ok(bytes) = std::fs::read(q) {
-                return Some(bytes);
-            }
-        }
-        crate::embedded_hrtf::lookup_embedded_hrtf(if q.is_empty() { None } else { Some(q) })
-            .or_else(|| crate::embedded_hrtf::lookup_embedded_hrtf(None))
-            .map(|(_, b)| b.to_vec())
-    }
-
     fn new(hrtf_path: &str, profile: u32) -> Option<Self> {
-        let field = Self::load_hrtf_bytes(hrtf_path)
-            .and_then(|bytes| load_jochrtf(&bytes).ok())
-            .or_else(|| {
-                crate::embedded_hrtf::lookup_embedded_hrtf(None)
-                    .and_then(|(_, b)| load_jochrtf(b).ok())
-            })?;
+        let q = hrtf_path.trim();
+        let (field, hrtf_name, hrtf_fallback) = if !q.is_empty() && Path::new(q).is_file() {
+            let file_label = Path::new(q)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(q)
+                .to_string();
+            match std::fs::read(q).ok().and_then(|b| load_jochrtf(&b).ok()) {
+                Some(f) => (f, file_label, false),
+                None => {
+                    let (fb_name, fb_bytes) = crate::embedded_hrtf::lookup_embedded_hrtf(None)?;
+                    (
+                        load_jochrtf(fb_bytes).ok()?,
+                        format!("{fb_name} (fallback)"),
+                        true,
+                    )
+                }
+            }
+        } else {
+            let (name, bytes) = crate::embedded_hrtf::lookup_embedded_hrtf(if q.is_empty() {
+                None
+            } else {
+                Some(q)
+            })
+            .or_else(|| crate::embedded_hrtf::lookup_embedded_hrtf(None))?;
+            (load_jochrtf(bytes).ok()?, name.to_string(), false)
+        };
         let kernels = builtin_kernels();
         let mut renderer = Box::new(BinauralRenderer::new());
         renderer.configure_kernels(&kernels).ok()?;
@@ -375,6 +434,8 @@ impl BinauralStage {
         let mut stage = Self {
             renderer,
             profile: profile.min(2),
+            hrtf_name,
+            hrtf_fallback,
             staging: vec![0.0; BINAURAL_BLOCK_SAMPLES * OUTPUT_CHANNELS],
             staged: 0,
             block_out: vec![0.0; BINAURAL_BLOCK_SAMPLES * 2],
@@ -751,6 +812,9 @@ struct OpenJocBinauralStage {
     lfe_delay_samples: usize,
     lfe_delay: SampleDelay,
     profile: u32,
+    hrtf_name: String,
+    hrtf_fallback: bool,
+    hrtf_taps: u32,
     ch_positions: Vec<Option<[f64; 3]>>,
     prev_ch_weights: Vec<f64>,
     prev_lfe_gain: f64,
@@ -766,34 +830,15 @@ struct OpenJocBinauralStage {
 }
 
 impl OpenJocBinauralStage {
-    fn new(
-        hrtf_path: &str,
+    fn build_from_bcfg(
+        bcfg: &BinauralConfig,
         vlayout: &str,
         ch_count: usize,
         profile: u32,
+        hrtf_name: String,
+        hrtf_fallback: bool,
     ) -> Result<Self, String> {
-        let hq = hrtf_path.trim();
-        let lower = hq.to_ascii_lowercase();
-        let mut bcfg = if !hq.is_empty() && lower.ends_with(".sofa") && Path::new(hq).is_file() {
-            let sofa_bytes = std::fs::read(hq).map_err(|e| e.to_string())?;
-            BinauralConfig::from_sofa_bytes(
-                sofa_bytes,
-                vlayout.to_string(),
-                BinauralLfePolicy::EqualPowerDualMono,
-            )
-        } else {
-            let builtin = if lower == "d2" || lower == "kemar" || lower.ends_with("d2.jochrtf") {
-                BuiltinHrtf::SadieD2Kemar
-            } else {
-                BuiltinHrtf::SadieD1Ku100
-            };
-            let mut cfg = BinauralConfig::builtin(builtin, vlayout.to_string());
-            cfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
-            cfg
-        };
-        bcfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
-
-        let preparer = ListenerOrientationPreparer::new(&bcfg).map_err(|e| e.to_string())?;
+        let preparer = ListenerOrientationPreparer::new(bcfg).map_err(|e| e.to_string())?;
         let initial = preparer
             .prepare(ListenerOrientation::IDENTITY, 0, 0)
             .map_err(|e| e.to_string())?;
@@ -812,6 +857,7 @@ impl OpenJocBinauralStage {
         }
         let lfe_index = preparer.lfe_channel_index().filter(|&idx| idx < ch_count);
         let lfe_delay_samples = preparer.lfe_alignment_delay_samples();
+        let hrtf_taps = preparer.max_filter_taps() as u32;
         let max_block = MAX_DYNAMIC_BINAURAL_BLOCK_SAMPLES.min(256);
         let engine = DynamicBinauralRenderer::new(
             48_000,
@@ -834,6 +880,9 @@ impl OpenJocBinauralStage {
             lfe_delay_samples,
             lfe_delay: SampleDelay::new(lfe_delay_samples),
             profile: profile.min(2),
+            hrtf_name,
+            hrtf_fallback,
+            hrtf_taps,
             ch_positions,
             prev_ch_weights: vec![1.0; ch_count],
             prev_lfe_gain: FRAC_1_SQRT_2,
@@ -847,6 +896,65 @@ impl OpenJocBinauralStage {
             last_request_sec: -1.0,
             force_update: false,
         })
+    }
+
+    fn new(
+        hrtf_path: &str,
+        vlayout: &str,
+        ch_count: usize,
+        profile: u32,
+    ) -> Result<Self, String> {
+        let hq = hrtf_path.trim();
+        let lower = hq.to_ascii_lowercase();
+        if !hq.is_empty() && lower.ends_with(".sofa") {
+            let sofa_try = if Path::new(hq).is_file() {
+                std::fs::read(hq)
+                    .map_err(|e| e.to_string())
+                    .and_then(|sofa_bytes| {
+                        let bcfg = BinauralConfig::from_sofa_bytes(
+                            sofa_bytes,
+                            vlayout.to_string(),
+                            BinauralLfePolicy::EqualPowerDualMono,
+                        );
+                        let name = Path::new(hq)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(hq)
+                            .to_string();
+                        Self::build_from_bcfg(&bcfg, vlayout, ch_count, profile, name, false)
+                    })
+            } else {
+                Err(format!("SOFA file '{hq}' not found"))
+            };
+            match sofa_try {
+                Ok(stage) => return Ok(stage),
+                Err(err) => {
+                    eprintln!(
+                        "[ac4-openjoc] custom SOFA '{hq}' failed ({err}), falling back to builtin D2"
+                    );
+                    let mut fb =
+                        BinauralConfig::builtin(BuiltinHrtf::SadieD2Kemar, vlayout.to_string());
+                    fb.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
+                    return Self::build_from_bcfg(
+                        &fb,
+                        vlayout,
+                        ch_count,
+                        profile,
+                        "D2 (fallback)".to_string(),
+                        true,
+                    );
+                }
+            }
+        }
+        let (builtin, name) = if lower == "d2" || lower == "kemar" || lower.ends_with("d2.jochrtf")
+        {
+            (BuiltinHrtf::SadieD2Kemar, "D2")
+        } else {
+            (BuiltinHrtf::SadieD1Ku100, "D1")
+        };
+        let mut bcfg = BinauralConfig::builtin(builtin, vlayout.to_string());
+        bcfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
+        Self::build_from_bcfg(&bcfg, vlayout, ch_count, profile, name.to_string(), false)
     }
 
     fn channel_interaction_weight(
@@ -1089,6 +1197,18 @@ impl BinauralBackend {
         }
     }
 
+    fn hrtf_info(&self) -> (&str, bool, u32, u32) {
+        match self {
+            Self::Legacy(stage) => (&stage.hrtf_name, stage.hrtf_fallback, 48_000, 0),
+            Self::OpenJoc(stage) => (
+                &stage.hrtf_name,
+                stage.hrtf_fallback,
+                48_000,
+                stage.hrtf_taps,
+            ),
+        }
+    }
+
     fn reset(&mut self, controls: &mut SpatialControls) {
         match self {
             Self::Legacy(stage) => stage.reset(controls),
@@ -1145,11 +1265,9 @@ struct Ac4SpatialRenderer {
     prev_gains: Vec<[f64; MAX_SPEAKER_CHANNELS]>,
     initialized: bool,
     scratch: Vec<f64>,
-    last_scene: Option<[f32; SCENE_FLOATS]>,
+    last_scene: Option<[f32; AC4_SCENE_V3_FLOATS]>,
     last_scene_meta: Option<Ac4SceneMeta>,
-    slot_centroids: [[f64; 3]; 15],
-    slot_occupied: [bool; 15],
-    cur_spk_gains: [f64; OUTPUT_CHANNELS],
+    cur_spk_gains: [f64; AC4_MAX_CHANNELS],
     cur_master_gain: f64,
     master_gain_init: bool,
     non_finite_samples: u64,
@@ -1172,8 +1290,6 @@ impl Ac4SpatialRenderer {
             scratch: Vec::new(),
             last_scene: None,
             last_scene_meta: None,
-            slot_centroids: [[0.0; 3]; 15],
-            slot_occupied: [false; 15],
             cur_master_gain: 1.0,
             master_gain_init: false,
             non_finite_samples: 0,
@@ -1240,13 +1356,60 @@ impl Ac4SpatialRenderer {
         }
     }
 
+    fn hrtf_info(&self) -> (&str, bool, u32, u32) {
+        match self.binaural.as_ref() {
+            Some(bin) => bin.hrtf_info(),
+            None => ("", false, 0, 0),
+        }
+    }
+
+    fn base_delay_samples(&self) -> u32 {
+        self.binaural
+            .as_ref()
+            .map_or(0, BinauralBackend::delay_samples)
+    }
+
+    fn make_empty_decoded(
+        &self,
+        sample_rate: u32,
+        channels: usize,
+        chmap: &str,
+        concealed_frames: u64,
+        gain_db: f32,
+    ) -> Ac4Decoded {
+        let (hrtf_name, hrtf_fallback, hrtf_sample_rate, hrtf_taps) = self.hrtf_info();
+        let (head_mode, recenter_seq, effective_pose, requested_pose, ref_pose) =
+            self.controls.pose_snapshot();
+        Ac4Decoded {
+            sample_rate,
+            channels,
+            chmap: chmap.to_string(),
+            pcm: Vec::new(),
+            scenes: Vec::new(),
+            non_finite_samples: self.non_finite_samples,
+            concealed_frames,
+            hrtf_name: hrtf_name.to_string(),
+            hrtf_fallback,
+            hrtf_sample_rate,
+            hrtf_taps,
+            base_delay_samples: self.base_delay_samples(),
+            head_mode,
+            recenter_seq,
+            effective_pose,
+            requested_pose,
+            ref_pose,
+            focus: self.controls.focus as f32,
+            height: self.controls.height as f32,
+            gain_db,
+            speaker_count: self.layout.channels.min(16) as u32,
+        }
+    }
+
     fn reset(&mut self) {
         self.prev_gains.clear();
         self.initialized = false;
         self.last_scene = None;
         self.last_scene_meta = None;
-        self.slot_centroids = [[0.0; 3]; 15];
-        self.slot_occupied = [false; 15];
         self.cur_spk_gains = self.controls.gains;
         self.master_gain_init = false;
         self.non_finite_samples = 0;
@@ -1266,7 +1429,7 @@ impl Ac4SpatialRenderer {
         z: f64,
         focus: f64,
         height: f64,
-        gains: Option<[f32; OUTPUT_CHANNELS]>,
+        gains: Option<([f32; AC4_MAX_CHANNELS], usize)>,
     ) {
         if yaw.is_finite() {
             self.controls.yaw = yaw;
@@ -1292,12 +1455,16 @@ impl Ac4SpatialRenderer {
         if height.is_finite() {
             self.controls.height = height.clamp(0.0, 3.0);
         }
-        if let Some(g) = gains {
-            for i in 0..OUTPUT_CHANNELS {
+        if let Some((g, count)) = gains {
+            let n = count.min(AC4_MAX_CHANNELS);
+            for i in 0..n {
                 let v = f64::from(g[i]);
                 if v.is_finite() {
                     self.controls.gains[i] = v.clamp(0.0, 4.0);
                 }
+            }
+            for i in n..AC4_MAX_CHANNELS {
+                self.controls.gains[i] = 1.0;
             }
         }
     }
@@ -1393,7 +1560,13 @@ impl Ac4SpatialRenderer {
         self.cur_master_gain = target_gain;
     }
 
-    fn render_scene(&mut self, scene: &AjocSceneFrame, gain_linear: f32, out_pcm: &mut Vec<f32>) {
+    fn render_scene(
+        &mut self,
+        scene: &AjocSceneFrame,
+        gain_linear: f32,
+        gain_db: f32,
+        out_pcm: &mut Vec<f32>,
+    ) {
         let samples = scene.samples;
         if samples == 0 {
             return;
@@ -1412,10 +1585,10 @@ impl Ac4SpatialRenderer {
             self.initialized = false;
         }
 
-        let mut scene_out = [0.0f32; SCENE_FLOATS];
+        let mut scene_out = [0.0f32; AC4_SCENE_V3_FLOATS];
         let is_openjoc_binaural = matches!(self.binaural, Some(BinauralBackend::OpenJoc(_)));
+        let visible_count = n_obj.min(AC4_MAX_OBJECTS);
 
-        let mut viz_objs: Vec<([f64; 3], f64)> = Vec::with_capacity(n_obj);
         for o in 0..n_obj {
             let (u, v, z_signed, base_gain) = if let Some(m) = scene.meta.get(o) {
                 (
@@ -1440,120 +1613,11 @@ impl Ac4SpatialRenderer {
             }
             let raw_rms = if n > 0 { (sum_sq / n as f64).sqrt() } else { 0.0 };
             let eff_rms = raw_rms * base_gain.abs();
-            viz_objs.push(([u * 2.0 - 1.0, 1.0 - v * 2.0, z_signed], eff_rms));
-        }
-
-        struct VizGroup {
-            members: Vec<usize>,
-            pos: [f64; 3],
-            energy: f64,
-        }
-
-        let mut groups: Vec<VizGroup> = Vec::with_capacity(n_obj);
-        for (o, &(pos, eff_rms)) in viz_objs.iter().enumerate() {
-            let e = eff_rms * eff_rms;
-            if let Some(g) = groups.iter_mut().find(|g| {
-                let dx = g.pos[0] - pos[0];
-                let dy = g.pos[1] - pos[1];
-                let dz = g.pos[2] - pos[2];
-                dx * dx + dy * dy + dz * dz < 1.0e-6
-            }) {
-                g.members.push(o);
-                g.energy += e;
-            } else {
-                groups.push(VizGroup {
-                    members: vec![o],
-                    pos,
-                    energy: e,
-                });
-            }
-        }
-
-        while groups.len() > 15 {
-            let mut best_i = 0usize;
-            let mut best_j = 1usize;
-            let mut best_dist = f64::INFINITY;
-            let mut best_energy = f64::INFINITY;
-            for i in 0..groups.len() {
-                for j in (i + 1)..groups.len() {
-                    let dx = groups[i].pos[0] - groups[j].pos[0];
-                    let dy = groups[i].pos[1] - groups[j].pos[1];
-                    let dz = groups[i].pos[2] - groups[j].pos[2];
-                    let d = dx * dx + dy * dy + dz * dz;
-                    let pe = groups[i].energy + groups[j].energy;
-                    if d < best_dist - 1.0e-9
-                        || ((d - best_dist).abs() <= 1.0e-9 && pe < best_energy)
-                    {
-                        best_dist = d;
-                        best_energy = pe;
-                        best_i = i;
-                        best_j = j;
-                    }
-                }
-            }
-            let removed = groups.remove(best_j);
-            let target_g = &mut groups[best_i];
-            let total_e = target_g.energy + removed.energy;
-            if total_e > 1.0e-18 {
-                let wi = target_g.energy / total_e;
-                let wj = removed.energy / total_e;
-                target_g.pos[0] = target_g.pos[0] * wi + removed.pos[0] * wj;
-                target_g.pos[1] = target_g.pos[1] * wi + removed.pos[1] * wj;
-                target_g.pos[2] = target_g.pos[2] * wi + removed.pos[2] * wj;
-            } else {
-                target_g.pos[0] = 0.5 * (target_g.pos[0] + removed.pos[0]);
-                target_g.pos[1] = 0.5 * (target_g.pos[1] + removed.pos[1]);
-                target_g.pos[2] = 0.5 * (target_g.pos[2] + removed.pos[2]);
-            }
-            target_g.energy = total_e;
-            target_g.members.extend_from_slice(&removed.members);
-        }
-
-        let mut assigned_slot = vec![0usize; groups.len()];
-        let mut used_group = vec![false; groups.len()];
-        let mut used_slot = [false; 15];
-        if self.slot_occupied.iter().any(|&b| b) {
-            let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(groups.len() * 15);
-            for (gi, g) in groups.iter().enumerate() {
-                for s in 0..15 {
-                    if !self.slot_occupied[s] {
-                        continue;
-                    }
-                    let dx = g.pos[0] - self.slot_centroids[s][0];
-                    let dy = g.pos[1] - self.slot_centroids[s][1];
-                    let dz = g.pos[2] - self.slot_centroids[s][2];
-                    pairs.push((dx * dx + dy * dy + dz * dz, gi, s));
-                }
-            }
-            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (_, gi, s) in pairs {
-                if used_group[gi] || used_slot[s] {
-                    continue;
-                }
-                used_group[gi] = true;
-                used_slot[s] = true;
-                assigned_slot[gi] = s;
-            }
-        }
-        for gi in 0..groups.len() {
-            if used_group[gi] {
-                continue;
-            }
-            let chosen = (0..15)
-                .find(|&s| !used_slot[s] && !self.slot_occupied[s])
-                .or_else(|| (0..15).find(|&s| !used_slot[s]))
-                .unwrap_or(gi.min(14));
-            used_group[gi] = true;
-            used_slot[chosen] = true;
-            assigned_slot[gi] = chosen;
-        }
-        let mut slot_of_obj = vec![0usize; n_obj];
-        for (gi, g) in groups.iter().enumerate() {
-            let slot = assigned_slot[gi];
-            self.slot_centroids[slot] = g.pos;
-            self.slot_occupied[slot] = true;
-            for &o in &g.members {
-                slot_of_obj[o] = slot;
+            if o < AC4_MAX_OBJECTS {
+                scene_out[o * 3] = (u * 2.0 - 1.0) as f32;
+                scene_out[o * 3 + 1] = (1.0 - v * 2.0) as f32;
+                scene_out[o * 3 + 2] = z_signed as f32;
+                scene_out[AC4_MAX_OBJECTS * 3 + 1 + o] = eff_rms as f32;
             }
         }
 
@@ -1586,9 +1650,8 @@ impl Ac4SpatialRenderer {
                 } else {
                     (0.5, 0.0, 0.0, 1.0)
                 };
-                let slot = slot_of_obj[o];
-                let ctrl_gain = if self.binaural.is_some() && slot + 1 < OUTPUT_CHANNELS {
-                    self.controls.gains[slot + 1]
+                let ctrl_gain = if self.binaural.is_some() && o + 1 < AC4_MAX_CHANNELS {
+                    self.controls.gains[o + 1]
                 } else {
                     1.0
                 };
@@ -1701,46 +1764,48 @@ impl Ac4SpatialRenderer {
             }
         }
 
-        scene_out[45] = lfe_rms as f32;
-        for (gi, g) in groups.iter().enumerate() {
-            let slot = assigned_slot[gi];
-            if slot < 15 {
-                scene_out[slot * 3] = g.pos[0] as f32;
-                scene_out[slot * 3 + 1] = g.pos[1] as f32;
-                scene_out[slot * 3 + 2] = g.pos[2] as f32;
-                scene_out[45 + 1 + slot] = g.energy.sqrt() as f32;
-            }
-        }
-        scene_out[61] = self.controls.walk[0] as f32;
-        scene_out[62] = self.controls.walk[1] as f32;
-        scene_out[63] = self.controls.walk[2] as f32;
-        self.last_scene = Some(scene_out);
-        let renderer_delay = self
-            .binaural
-            .as_ref()
-            .map_or(0, BinauralBackend::delay_samples);
-        self.last_scene_meta = Some(Ac4SceneMeta {
-            confirmed: scene.confirmed && n_obj > 0 && !groups.is_empty(),
-            presentation_id: scene.presentation_id,
-            substream_id: scene.substream_index,
-            sequence: scene.sequence,
-            source_object_count: n_obj as u32,
-            visible_group_count: groups.len().min(15) as u32,
-            delay_samples: scene.delay_samples.saturating_add(renderer_delay),
-        });
+        scene_out[AC4_MAX_OBJECTS * 3] = lfe_rms as f32;
+        scene_out[125] = self.controls.walk[0] as f32;
+        scene_out[126] = self.controls.walk[1] as f32;
+        scene_out[127] = self.controls.walk[2] as f32;
 
         let out_start = out_pcm.len();
+        let spk_n = ch_count.min(16);
+        let mut speaker_rms = [0.0f32; 16];
+        let is_binaural = self.binaural.is_some();
 
-        if let Some(bin) = self.binaural.as_mut() {
-            bin.push_virtual(
-                mix,
-                ch_count,
-                samples,
-                scene.sample_rate,
-                1.0,
-                &mut self.controls,
-                out_pcm,
-            );
+        if is_binaural {
+            let mut spk_sq = [0.0f64; 16];
+            let mg = if gain_linear.is_finite() {
+                f64::from(gain_linear).abs()
+            } else {
+                1.0
+            };
+            for i in 0..samples {
+                let row = i * ch_count;
+                for c in 0..spk_n {
+                    let v = mix[row + c] * mg;
+                    if v.is_finite() {
+                        spk_sq[c] += v * v;
+                    }
+                }
+            }
+            let inv_s = 1.0 / (samples as f64);
+            for c in 0..spk_n {
+                speaker_rms[c] = (spk_sq[c] * inv_s).sqrt() as f32;
+            }
+            if let Some(bin) = self.binaural.as_mut() {
+                bin.push_virtual(
+                    mix,
+                    ch_count,
+                    samples,
+                    scene.sample_rate,
+                    1.0,
+                    &mut self.controls,
+                    out_pcm,
+                );
+            }
+            self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
         } else {
             out_pcm.reserve(needed);
             let spk_ramp = samples.min(256);
@@ -1753,7 +1818,7 @@ impl Ac4SpatialRenderer {
                     1.0
                 };
                 for c in 0..ch_count {
-                    let ch_gain = if c < OUTPUT_CHANNELS {
+                    let ch_gain = if c < AC4_MAX_CHANNELS {
                         self.cur_spk_gains[c] + (self.controls.gains[c] - self.cur_spk_gains[c]) * t
                     } else {
                         1.0
@@ -1762,12 +1827,53 @@ impl Ac4SpatialRenderer {
                     out_pcm.push(if sv.is_finite() { sv } else { 0.0 });
                 }
             }
-            for c in 0..ch_count.min(OUTPUT_CHANNELS) {
+            for c in 0..ch_count.min(AC4_MAX_CHANNELS) {
                 self.cur_spk_gains[c] = self.controls.gains[c];
+            }
+            self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
+            let out_frames = (out_pcm.len() - out_start) / ch_count.max(1);
+            if out_frames > 0 {
+                let mut spk_sq = [0.0f64; 16];
+                for frame in out_pcm[out_start..].chunks_exact(ch_count) {
+                    for c in 0..spk_n {
+                        let v = f64::from(frame[c]);
+                        if v.is_finite() {
+                            spk_sq[c] += v * v;
+                        }
+                    }
+                }
+                let inv_f = 1.0 / (out_frames as f64);
+                for c in 0..spk_n {
+                    speaker_rms[c] = (spk_sq[c] * inv_f).sqrt() as f32;
+                }
             }
         }
 
-        self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
+        let renderer_delay = self.base_delay_samples();
+        let (head_mode, recenter_seq, effective_pose, requested_pose, ref_pose) =
+            self.controls.pose_snapshot();
+        self.last_scene = Some(scene_out);
+        self.last_scene_meta = Some(Ac4SceneMeta {
+            confirmed: scene.confirmed && n_obj > 0,
+            presentation_id: scene.presentation_id,
+            substream_id: scene.substream_index,
+            sequence: scene.sequence,
+            source_object_count: n_obj as u32,
+            visible_group_count: visible_count as u32,
+            delay_samples: scene.delay_samples.saturating_add(renderer_delay),
+            sample_rate: scene.sample_rate.max(1),
+            block_samples: samples as u32,
+            speaker_count: spk_n as u32,
+            speaker_rms,
+            head_mode,
+            recenter_seq,
+            effective_pose,
+            requested_pose,
+            ref_pose,
+            focus: self.controls.focus as f32,
+            height: self.controls.height as f32,
+            gain_db,
+        });
     }
 
     fn flush(&mut self, gain_linear: f32, out_pcm: &mut Vec<f32>) {
@@ -1817,7 +1923,7 @@ enum Ac4Cmd {
         z: f64,
         focus: f64,
         height: f64,
-        gains: Option<[f32; OUTPUT_CHANNELS]>,
+        gains: Option<([f32; AC4_MAX_CHANNELS], usize)>,
     },
     SetHeadTracking {
         mode: u32,
@@ -1832,9 +1938,23 @@ struct Ac4Decoded {
     channels: usize,
     chmap: String,
     pcm: Vec<f32>,
-    scenes: Vec<(usize, [f32; SCENE_FLOATS], Ac4SceneMeta)>,
+    scenes: Vec<(usize, [f32; AC4_SCENE_V3_FLOATS], Ac4SceneMeta)>,
     non_finite_samples: u64,
     concealed_frames: u64,
+    hrtf_name: String,
+    hrtf_fallback: bool,
+    hrtf_sample_rate: u32,
+    hrtf_taps: u32,
+    base_delay_samples: u32,
+    head_mode: u32,
+    recenter_seq: u32,
+    effective_pose: [f32; 3],
+    requested_pose: [f32; 3],
+    ref_pose: [f32; 3],
+    focus: f32,
+    height: f32,
+    gain_db: f32,
+    speaker_count: u32,
 }
 
 fn ingest_frame(
@@ -1842,11 +1962,12 @@ fn ingest_frame(
     renderer: &mut Ac4SpatialRenderer,
     af: AudioFrame,
     gain_linear: f32,
+    gain_db: f32,
     sample_rate: &mut u32,
     channels: &mut usize,
     chmap: &mut String,
     pcm: &mut Vec<f32>,
-    scenes: &mut Vec<(usize, [f32; SCENE_FLOATS], Ac4SceneMeta)>,
+    scenes: &mut Vec<(usize, [f32; AC4_SCENE_V3_FLOATS], Ac4SceneMeta)>,
 ) {
     if let Some(info) = dec.last_info.as_ref() {
         if info.sample_rate > 0 {
@@ -1870,7 +1991,7 @@ fn ingest_frame(
         } else {
             0
         };
-        renderer.render_scene(&scene, gain_linear, pcm);
+        renderer.render_scene(&scene, gain_linear, gain_db, pcm);
         if let (Some(sc), Some(meta)) = (renderer.last_scene.take(), renderer.last_scene_meta.take())
         {
             scenes.push((frame_offset, sc, meta));
@@ -1913,6 +2034,7 @@ fn drain_worker(
     dec: &mut Ac4Decoder,
     renderer: &mut Ac4SpatialRenderer,
     gain_linear: f32,
+    gain_db: f32,
     sample_rate: &mut u32,
     channels: &mut usize,
     chmap: &mut String,
@@ -1928,6 +2050,7 @@ fn drain_worker(
                     renderer,
                     af,
                     gain_linear,
+                    gain_db,
                     sample_rate,
                     channels,
                     chmap,
@@ -1940,15 +2063,16 @@ fn drain_worker(
                 if flush_tail {
                     renderer.flush(gain_linear, &mut pcm);
                 }
-                return Ok(Ac4Decoded {
-                    sample_rate: *sample_rate,
-                    channels: *channels,
-                    chmap: chmap.clone(),
-                    pcm,
-                    scenes,
-                    non_finite_samples: renderer.non_finite_samples,
-                    concealed_frames: dec.concealed_frames(),
-                });
+                let mut decoded = renderer.make_empty_decoded(
+                    *sample_rate,
+                    *channels,
+                    chmap,
+                    dec.concealed_frames(),
+                    gain_db,
+                );
+                decoded.pcm = pcm;
+                decoded.scenes = scenes;
+                return Ok(decoded);
             }
             Err(err) => return Err(err.to_string()),
         }
@@ -1967,10 +2091,25 @@ pub struct Ac4Stream {
     produced_frames: u64,
     pulled_frames: u64,
     next_frame_id: u64,
+    scene_epoch: u32,
     scene_queue: VecDeque<Ac4SceneEntry>,
     ready_scene: Option<Ac4SceneEntry>,
     non_finite_samples: u64,
     concealed_frames: u64,
+    hrtf_name: String,
+    hrtf_fallback: bool,
+    hrtf_sample_rate: u32,
+    hrtf_taps: u32,
+    base_delay_samples: u32,
+    last_head_mode: u32,
+    last_recenter_seq: u32,
+    last_effective_pose: [f32; 3],
+    last_requested_pose: [f32; 3],
+    last_ref_pose: [f32; 3],
+    last_focus: f32,
+    last_height: f32,
+    last_gain_db: f32,
+    last_speaker_count: u32,
 }
 
 impl Ac4Stream {
@@ -1987,7 +2126,12 @@ impl Ac4Stream {
         recenter_sec: f64,
         gain_db: f64,
     ) -> Result<Self, String> {
-        let mut gain_linear = gain_db_to_linear(gain_db);
+        let mut cur_gain_db = if gain_db.is_finite() {
+            gain_db.clamp(-60.0, 12.0) as f32
+        } else {
+            0.0
+        };
+        let mut gain_linear = gain_db_to_linear(f64::from(cur_gain_db));
         let (cmd_tx, cmd_rx) = mpsc::channel::<Ac4Cmd>();
         let (resp_tx, resp_rx) = mpsc::channel::<Result<Ac4Decoded, String>>();
 
@@ -2008,15 +2152,13 @@ impl Ac4Stream {
                 let mut sample_rate: u32 = 48_000;
                 let mut channels: usize = renderer.output_channels();
                 let mut chmap: String = renderer.chmap().to_string();
-                let _ = resp_tx.send(Ok(Ac4Decoded {
+                let _ = resp_tx.send(Ok(renderer.make_empty_decoded(
                     sample_rate,
                     channels,
-                    chmap: chmap.clone(),
-                    pcm: Vec::new(),
-                    scenes: Vec::new(),
-                    non_finite_samples: 0,
-                    concealed_frames: 0,
-                }));
+                    &chmap,
+                    0,
+                    cur_gain_db,
+                )));
                 while let Ok(cmd) = cmd_rx.recv() {
                     let res = match cmd {
                         Ac4Cmd::Push(data) => {
@@ -2030,6 +2172,7 @@ impl Ac4Stream {
                                     &mut dec,
                                     &mut renderer,
                                     gain_linear,
+                                    cur_gain_db,
                                     &mut sample_rate,
                                     &mut channels,
                                     &mut chmap,
@@ -2043,6 +2186,7 @@ impl Ac4Stream {
                                 &mut dec,
                                 &mut renderer,
                                 gain_linear,
+                                cur_gain_db,
                                 &mut sample_rate,
                                 &mut channels,
                                 &mut chmap,
@@ -2056,27 +2200,26 @@ impl Ac4Stream {
                             renderer.reset();
                             channels = renderer.output_channels();
                             chmap = renderer.chmap().to_string();
-                            Ok(Ac4Decoded {
+                            Ok(renderer.make_empty_decoded(
                                 sample_rate,
                                 channels,
-                                chmap: chmap.clone(),
-                                pcm: Vec::new(),
-                                scenes: Vec::new(),
-                                non_finite_samples: 0,
-                                concealed_frames: 0,
-                            })
+                                &chmap,
+                                0,
+                                cur_gain_db,
+                            ))
                         }
                         Ac4Cmd::SetGain(db) => {
-                            gain_linear = gain_db_to_linear(db);
-                            Ok(Ac4Decoded {
+                            if db.is_finite() {
+                                cur_gain_db = db.clamp(-60.0, 12.0) as f32;
+                            }
+                            gain_linear = gain_db_to_linear(f64::from(cur_gain_db));
+                            Ok(renderer.make_empty_decoded(
                                 sample_rate,
                                 channels,
-                                chmap: chmap.clone(),
-                                pcm: Vec::new(),
-                                scenes: Vec::new(),
-                                non_finite_samples: renderer.non_finite_samples,
-                                concealed_frames: dec.concealed_frames(),
-                            })
+                                &chmap,
+                                dec.concealed_frames(),
+                                cur_gain_db,
+                            ))
                         }
                         Ac4Cmd::SetControls {
                             yaw,
@@ -2090,15 +2233,13 @@ impl Ac4Stream {
                             gains,
                         } => {
                             renderer.set_controls(yaw, pitch, roll, x, y, z, focus, height, gains);
-                            Ok(Ac4Decoded {
+                            Ok(renderer.make_empty_decoded(
                                 sample_rate,
                                 channels,
-                                chmap: chmap.clone(),
-                                pcm: Vec::new(),
-                                scenes: Vec::new(),
-                                non_finite_samples: renderer.non_finite_samples,
-                                concealed_frames: dec.concealed_frames(),
-                            })
+                                &chmap,
+                                dec.concealed_frames(),
+                                cur_gain_db,
+                            ))
                         }
                         Ac4Cmd::SetHeadTracking {
                             mode,
@@ -2106,15 +2247,13 @@ impl Ac4Stream {
                             recenter_now,
                         } => {
                             renderer.set_head_tracking(mode, recenter_sec, recenter_now);
-                            Ok(Ac4Decoded {
+                            Ok(renderer.make_empty_decoded(
                                 sample_rate,
                                 channels,
-                                chmap: chmap.clone(),
-                                pcm: Vec::new(),
-                                scenes: Vec::new(),
-                                non_finite_samples: renderer.non_finite_samples,
-                                concealed_frames: dec.concealed_frames(),
-                            })
+                                &chmap,
+                                dec.concealed_frames(),
+                                cur_gain_db,
+                            ))
                         }
                         Ac4Cmd::Shutdown => break,
                     };
@@ -2141,10 +2280,25 @@ impl Ac4Stream {
                     produced_frames: 0,
                     pulled_frames: 0,
                     next_frame_id: 0,
+                    scene_epoch: 1,
                     scene_queue: VecDeque::with_capacity(16),
                     ready_scene: None,
                     non_finite_samples: 0,
                     concealed_frames: 0,
+                    hrtf_name: init.hrtf_name,
+                    hrtf_fallback: init.hrtf_fallback,
+                    hrtf_sample_rate: init.hrtf_sample_rate,
+                    hrtf_taps: init.hrtf_taps,
+                    base_delay_samples: init.base_delay_samples,
+                    last_head_mode: init.head_mode,
+                    last_recenter_seq: init.recenter_seq,
+                    last_effective_pose: init.effective_pose,
+                    last_requested_pose: init.requested_pose,
+                    last_ref_pose: init.ref_pose,
+                    last_focus: init.focus,
+                    last_height: init.height,
+                    last_gain_db: init.gain_db,
+                    last_speaker_count: init.speaker_count,
                 })
             }
             Ok(Err(e)) => Err(e),
@@ -2158,6 +2312,16 @@ impl Ac4Stream {
         }
         self.non_finite_samples = decoded.non_finite_samples;
         self.concealed_frames = decoded.concealed_frames;
+        self.base_delay_samples = decoded.base_delay_samples;
+        self.last_head_mode = decoded.head_mode;
+        self.last_recenter_seq = decoded.recenter_seq;
+        self.last_effective_pose = decoded.effective_pose;
+        self.last_requested_pose = decoded.requested_pose;
+        self.last_ref_pose = decoded.ref_pose;
+        self.last_focus = decoded.focus;
+        self.last_height = decoded.height;
+        self.last_gain_db = decoded.gain_db;
+        self.last_speaker_count = decoded.speaker_count;
         let next_map = CString::new(decoded.chmap.as_str())
             .unwrap_or_else(|_| chmap_for_channels(decoded.channels));
         if decoded.channels > 0
@@ -2220,7 +2384,10 @@ impl Ac4Stream {
     }
 
     fn reset(&mut self) {
-        let _ = self.send_cmd(Ac4Cmd::Reset);
+        self.scene_epoch = self.scene_epoch.wrapping_add(1).max(1);
+        if let Ok(decoded) = self.send_cmd(Ac4Cmd::Reset) {
+            self.apply_decoded(decoded);
+        }
         self.pcm_buf.clear();
         self.pcm_offset = 0;
         self.produced_frames = 0;
@@ -2268,7 +2435,7 @@ impl Ac4Stream {
         frames
     }
 
-    fn take_scene(&mut self) -> Option<([f32; SCENE_FLOATS], Ac4SceneInfo)> {
+    fn take_scene(&mut self) -> Option<([f32; AC4_SCENE_V3_FLOATS], Ac4SceneInfo)> {
         let entry = self.ready_scene.take()?;
         let info = Ac4SceneInfo {
             frame_id: entry.frame_id,
@@ -2300,7 +2467,7 @@ impl Drop for Ac4Stream {
 
 #[no_mangle]
 pub extern "C" fn ac4_version() -> u32 {
-    3
+    5
 }
 
 #[no_mangle]
@@ -2510,7 +2677,54 @@ pub unsafe extern "C" fn ac4_set_gain(stream: *mut Ac4Stream, gain_db: f64) -> i
         return report_ac4("null stream");
     };
     match stream.send_cmd(Ac4Cmd::SetGain(gain_db)) {
-        Ok(_) => 0,
+        Ok(decoded) => {
+            stream.apply_decoded(decoded);
+            0
+        }
+        Err(err) => report_ac4(err),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ac4_set_controls_v2(
+    stream: *mut Ac4Stream,
+    yaw: f64,
+    pitch: f64,
+    roll: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+    focus: f64,
+    height: f64,
+    gains: *const f32,
+    gains_len: u32,
+) -> i32 {
+    let Some(stream) = stream.as_mut() else {
+        return report_ac4("null stream");
+    };
+    let gains_arr = if gains.is_null() || gains_len == 0 {
+        None
+    } else {
+        let mut arr = [1.0f32; AC4_MAX_CHANNELS];
+        let n = (gains_len as usize).min(AC4_MAX_CHANNELS);
+        arr[..n].copy_from_slice(std::slice::from_raw_parts(gains, n));
+        Some((arr, n))
+    };
+    match stream.send_cmd(Ac4Cmd::SetControls {
+        yaw,
+        pitch,
+        roll,
+        x,
+        y,
+        z,
+        focus,
+        height,
+        gains: gains_arr,
+    }) {
+        Ok(decoded) => {
+            stream.apply_decoded(decoded);
+            0
+        }
         Err(err) => report_ac4(err),
     }
 }
@@ -2528,17 +2742,8 @@ pub unsafe extern "C" fn ac4_set_controls(
     height: f64,
     gains: *const f32,
 ) -> i32 {
-    let Some(stream) = stream.as_mut() else {
-        return report_ac4("null stream");
-    };
-    let gains_arr = if gains.is_null() {
-        None
-    } else {
-        let mut arr = [1.0f32; OUTPUT_CHANNELS];
-        arr.copy_from_slice(std::slice::from_raw_parts(gains, OUTPUT_CHANNELS));
-        Some(arr)
-    };
-    match stream.send_cmd(Ac4Cmd::SetControls {
+    ac4_set_controls_v2(
+        stream,
         yaw,
         pitch,
         roll,
@@ -2547,11 +2752,9 @@ pub unsafe extern "C" fn ac4_set_controls(
         z,
         focus,
         height,
-        gains: gains_arr,
-    }) {
-        Ok(_) => 0,
-        Err(err) => report_ac4(err),
-    }
+        gains,
+        OUTPUT_CHANNELS as u32,
+    )
 }
 
 #[no_mangle]
@@ -2569,9 +2772,34 @@ pub unsafe extern "C" fn ac4_set_head_tracking(
         recenter_sec,
         recenter_now: recenter_now != 0,
     }) {
-        Ok(_) => 0,
+        Ok(decoded) => {
+            stream.apply_decoded(decoded);
+            0
+        }
         Err(err) => report_ac4(err),
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ac4_scene_v3(
+    stream: *mut Ac4Stream,
+    out: *mut f32,
+    info: *mut Ac4SceneInfo,
+) -> i32 {
+    let Some(stream) = stream.as_mut() else {
+        return 0;
+    };
+    if out.is_null() {
+        return 0;
+    }
+    let Some((scene, meta)) = stream.take_scene() else {
+        return 0;
+    };
+    std::slice::from_raw_parts_mut(out, AC4_SCENE_V3_FLOATS).copy_from_slice(&scene);
+    if !info.is_null() {
+        *info = meta;
+    }
+    1
 }
 
 #[no_mangle]
@@ -2589,7 +2817,12 @@ pub unsafe extern "C" fn ac4_scene_v2(
     let Some((scene, meta)) = stream.take_scene() else {
         return 0;
     };
-    std::slice::from_raw_parts_mut(out, SCENE_FLOATS).copy_from_slice(&scene);
+    let dst = std::slice::from_raw_parts_mut(out, SCENE_FLOATS);
+    dst.fill(0.0);
+    dst[..45].copy_from_slice(&scene[..45]);
+    dst[45] = scene[AC4_MAX_OBJECTS * 3];
+    dst[46..61].copy_from_slice(&scene[AC4_MAX_OBJECTS * 3 + 1..AC4_MAX_OBJECTS * 3 + 16]);
+    dst[61..64].copy_from_slice(&scene[125..128]);
     if !info.is_null() {
         *info = meta;
     }
@@ -2626,9 +2859,287 @@ pub unsafe extern "C" fn ac4_output_channels(stream: *mut Ac4Stream) -> u32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ac4_pack_scene(
+    stream: *mut Ac4Stream,
+    pts: f64,
+    profile: u32,
+    binaural: u32,
+    control_seq: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_meta: *mut JocSceneMeta,
+) -> i32 {
+    let Some(stream) = stream.as_mut() else {
+        return report_ac4("null stream");
+    };
+    if out_buf.is_null() || out_cap < JOC_SCENE_V2_EXT_BYTES {
+        return report_ac4("scene output buffer too small");
+    }
+    let Some(entry) = stream.ready_scene.take() else {
+        return 0;
+    };
+    let dst = std::slice::from_raw_parts_mut(out_buf, out_cap);
+    let buffered = stream.buffered_frames() as u32;
+    let non_finite = stream.non_finite_samples.min(u64::from(u32::MAX)) as u32;
+    let concealed = stream.concealed_frames.min(u64::from(u32::MAX)) as u32;
+    let ext = SceneExtPayload {
+        frame_id: entry.frame_id,
+        scene_epoch: stream.scene_epoch,
+        control_seq,
+        presentation_id: entry.meta.presentation_id,
+        substream_id: entry.meta.substream_id,
+        sequence: entry.meta.sequence,
+        source_object_count: entry.meta.source_object_count,
+        visible_object_count: entry.meta.visible_group_count,
+        delay_samples: entry.meta.delay_samples,
+        buffered_samples: buffered,
+        sample_rate: entry.meta.sample_rate,
+        block_samples: entry.meta.block_samples,
+        non_finite_samples: non_finite,
+        dropped_or_concealed: concealed,
+        head_mode: entry.meta.head_mode,
+        recenter_seq: entry.meta.recenter_seq,
+        hrtf_sample_rate: stream.hrtf_sample_rate,
+        hrtf_taps: stream.hrtf_taps,
+        speaker_count: entry.meta.speaker_count,
+        effective_pose: entry.meta.effective_pose,
+        requested_pose: entry.meta.requested_pose,
+        ref_pose: entry.meta.ref_pose,
+        focus: entry.meta.focus,
+        height: entry.meta.height,
+        gain_db: entry.meta.gain_db,
+        speaker_rms: entry.meta.speaker_rms,
+        hrtf_name: &stream.hrtf_name,
+    };
+    let mut flags = if binaural != 0 {
+        JOC_SCENE_FLAG_BINAURAL
+    } else {
+        0
+    };
+    if entry.meta.confirmed {
+        flags |= JOC_SCENE_FLAG_CONFIRMED;
+    }
+    if stream.hrtf_fallback {
+        flags |= JOC_SCENE_FLAG_HRTF_FALLBACK;
+    }
+    let Some(written) = pack_scene_v2_ext(
+        dst,
+        flags,
+        profile,
+        pts,
+        entry.meta.visible_group_count,
+        &entry.scene,
+        &ext,
+    ) else {
+        return report_ac4("scene pack failed");
+    };
+    if !out_meta.is_null() {
+        *out_meta = JocSceneMeta {
+            frame_id: ext.frame_id,
+            scene_epoch: ext.scene_epoch,
+            confirmed: u32::from(entry.meta.confirmed),
+            presentation_id: ext.presentation_id,
+            substream_id: ext.substream_id,
+            sequence: ext.sequence,
+            source_object_count: ext.source_object_count,
+            visible_object_count: ext.visible_object_count,
+            delay_samples: ext.delay_samples,
+            buffered_samples: ext.buffered_samples,
+            sample_rate: ext.sample_rate,
+            block_samples: ext.block_samples,
+            non_finite_samples: ext.non_finite_samples,
+            dropped_or_concealed: ext.dropped_or_concealed,
+            hrtf_fallback: u32::from(stream.hrtf_fallback),
+            speaker_count: ext.speaker_count,
+        };
+    }
+    written as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ac4_pack_reset_scene(
+    stream: *mut Ac4Stream,
+    pts: f64,
+    profile: u32,
+    binaural: u32,
+    control_seq: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_meta: *mut JocSceneMeta,
+) -> i32 {
+    let Some(stream) = stream.as_ref() else {
+        return report_ac4("null stream");
+    };
+    if out_buf.is_null() || out_cap < JOC_SCENE_V2_EXT_BYTES {
+        return report_ac4("scene output buffer too small");
+    }
+    let dst = std::slice::from_raw_parts_mut(out_buf, out_cap);
+    let scene = [0.0f32; AC4_SCENE_V3_FLOATS];
+    let ext = SceneExtPayload {
+        frame_id: 0,
+        scene_epoch: stream.scene_epoch,
+        control_seq,
+        presentation_id: -1,
+        substream_id: 0,
+        sequence: 0,
+        source_object_count: 0,
+        visible_object_count: 0,
+        delay_samples: stream.base_delay_samples,
+        buffered_samples: 0,
+        sample_rate: stream.sample_rate,
+        block_samples: 0,
+        non_finite_samples: 0,
+        dropped_or_concealed: 0,
+        head_mode: stream.last_head_mode,
+        recenter_seq: stream.last_recenter_seq,
+        hrtf_sample_rate: stream.hrtf_sample_rate,
+        hrtf_taps: stream.hrtf_taps,
+        speaker_count: stream.last_speaker_count,
+        effective_pose: stream.last_effective_pose,
+        requested_pose: stream.last_requested_pose,
+        ref_pose: stream.last_ref_pose,
+        focus: stream.last_focus,
+        height: stream.last_height,
+        gain_db: stream.last_gain_db,
+        speaker_rms: [0.0; 16],
+        hrtf_name: &stream.hrtf_name,
+    };
+    let mut flags = JOC_SCENE_FLAG_RESET
+        | if binaural != 0 {
+            JOC_SCENE_FLAG_BINAURAL
+        } else {
+            0
+        };
+    if stream.hrtf_fallback {
+        flags |= JOC_SCENE_FLAG_HRTF_FALLBACK;
+    }
+    let Some(written) = pack_scene_v2_ext(dst, flags, profile, pts, 0, &scene, &ext) else {
+        return report_ac4("scene pack failed");
+    };
+    if !out_meta.is_null() {
+        *out_meta = JocSceneMeta {
+            frame_id: 0,
+            scene_epoch: ext.scene_epoch,
+            confirmed: 0,
+            presentation_id: -1,
+            substream_id: 0,
+            sequence: 0,
+            source_object_count: 0,
+            visible_object_count: 0,
+            delay_samples: ext.delay_samples,
+            buffered_samples: 0,
+            sample_rate: ext.sample_rate,
+            block_samples: 0,
+            non_finite_samples: 0,
+            dropped_or_concealed: 0,
+            hrtf_fallback: u32::from(stream.hrtf_fallback),
+            speaker_count: ext.speaker_count,
+        };
+    }
+    written as i32
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ac4_chmap_cstr(stream: *mut Ac4Stream) -> *const c_char {
     match stream.as_ref() {
         Some(stream) => stream.chmap_cstr.as_ptr(),
         None => b"\0".as_ptr() as *const c_char,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_scene(n_obj: usize, samples: usize, inject_nan: bool) -> AjocSceneFrame {
+        let mut objects = Vec::with_capacity(n_obj);
+        let mut meta = Vec::with_capacity(n_obj);
+        for o in 0..n_obj {
+            let mut pcm = vec![0.25f32; samples];
+            if inject_nan && o == 0 && samples > 4 {
+                pcm[2] = f32::NAN;
+                pcm[3] = f32::INFINITY;
+            }
+            objects.push(pcm);
+            meta.push(AjocObjectState {
+                active: true,
+                x: if o % 2 == 0 { 0 } else { 62 },
+                y: 0,
+                z: 0,
+                gain: 1.0,
+            });
+        }
+        let subblocks = vec![meta.clone(), meta.clone()];
+        AjocSceneFrame {
+            sample_rate: 48_000,
+            samples,
+            lfe: Some(vec![0.1f32; samples]),
+            objects,
+            meta,
+            subblocks,
+            confirmed: true,
+            presentation_id: 0,
+            substream_index: 0,
+            sequence: 11,
+            delay_samples: 320,
+        }
+    }
+
+    #[test]
+    fn speaker_render_tracks_rms_and_sanitizes_non_finite() {
+        let mut renderer = Ac4SpatialRenderer::new(1, ENGINE_AUTO, "5.1", "", 1, 1, 4.0);
+        let scene = make_test_scene(20, 512, true);
+        let mut out = Vec::new();
+        renderer.render_scene(&scene, 1.0, 0.0, &mut out);
+        assert_eq!(out.len(), 512 * 6);
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert_eq!(renderer.non_finite_samples, 2);
+        let meta = renderer.last_scene_meta.expect("meta missing");
+        assert!(meta.confirmed);
+        assert_eq!(meta.source_object_count, 20);
+        assert_eq!(meta.visible_group_count, 20);
+        assert_eq!(meta.speaker_count, 6);
+        assert!(meta.speaker_rms[0] > 0.01);
+        assert!(meta.speaker_rms[1] > 0.01);
+        assert!(meta.speaker_rms[3] > 0.01);
+
+        renderer.reset();
+        assert_eq!(renderer.non_finite_samples, 0);
+        assert!(renderer.last_scene.is_none());
+        assert!(renderer.last_scene_meta.is_none());
+    }
+
+    #[test]
+    fn spatial_controls_audio_clock_recenter_and_off_mode() {
+        let mut ctrl = SpatialControls::default();
+        ctrl.head_track_mode = HEAD_TRACK_AIRPODS;
+        ctrl.recenter_sec = 2.0;
+        ctrl.yaw = 0.8;
+        let (y0, _, _) = ctrl.effective_angles(0.0);
+        assert!((y0 - 0.8).abs() < 1e-6);
+        for _ in 0..40 {
+            ctrl.effective_angles(0.1);
+        }
+        assert!(ctrl.eff_yaw.abs() < 0.25);
+        ctrl.recenter_now();
+        assert_eq!(ctrl.recenter_seq, 1);
+        assert!(ctrl.eff_yaw.abs() < 1e-6);
+        ctrl.head_track_mode = HEAD_TRACK_OFF;
+        let (y_off, _, _) = ctrl.effective_angles(0.05);
+        assert_eq!(y_off, 0.0);
+    }
+
+    #[test]
+    fn openjoc_sofa_missing_file_falls_back_to_builtin_d2() {
+        let stage = OpenJocBinauralStage::new(
+            "/nonexistent/path/missing.sofa",
+            "7.1.4",
+            12,
+            1,
+        )
+        .expect("fallback should succeed");
+        assert!(stage.hrtf_fallback);
+        assert_eq!(stage.hrtf_name, "D2 (fallback)");
+        assert!(stage.hrtf_taps > 0);
     }
 }

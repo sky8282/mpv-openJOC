@@ -161,11 +161,15 @@ impl Drop for OrientationWorker {
 struct HeadTrackState {
     mode: u32,
     recenter_sec: f64,
+    recenter_seq: u32,
     raw_yaw: f64,
     raw_pitch: f64,
     raw_roll: f64,
     ref_yaw: f64,
     ref_pitch: f64,
+    eff_yaw: f64,
+    eff_pitch: f64,
+    eff_roll: f64,
     last_raw_yaw: f64,
     last_raw_pitch: f64,
     audio_time_sec: f64,
@@ -183,11 +187,15 @@ impl HeadTrackState {
         Self {
             mode,
             recenter_sec: recenter_sec.clamp(0.5, 30.0),
+            recenter_seq: 0,
             raw_yaw: 0.0,
             raw_pitch: 0.0,
             raw_roll: 0.0,
             ref_yaw: 0.0,
             ref_pitch: 0.0,
+            eff_yaw: 0.0,
+            eff_pitch: 0.0,
+            eff_roll: 0.0,
             last_raw_yaw: 0.0,
             last_raw_pitch: 0.0,
             audio_time_sec: 0.0,
@@ -212,6 +220,12 @@ impl HeadTrackState {
             self.last_raw_yaw = self.raw_yaw;
             self.last_raw_pitch = self.raw_pitch;
             self.still_since_sec = self.audio_time_sec;
+            self.recenter_seq = self.recenter_seq.wrapping_add(1);
+        }
+        if self.mode == HEAD_TRACK_OFF {
+            self.eff_yaw = 0.0;
+            self.eff_pitch = 0.0;
+            self.eff_roll = 0.0;
         }
         self.force_send = true;
     }
@@ -245,6 +259,9 @@ impl HeadTrackState {
         self.audio_time_sec += dt;
 
         if self.mode == HEAD_TRACK_OFF {
+            self.eff_yaw = 0.0;
+            self.eff_pitch = 0.0;
+            self.eff_roll = 0.0;
             if !self.force_send
                 && self.last_sent_yaw.abs() <= 1e-6
                 && self.last_sent_pitch.abs() <= 1e-6
@@ -304,6 +321,10 @@ impl HeadTrackState {
             }
         };
 
+        self.eff_yaw = eff_yaw;
+        self.eff_pitch = eff_pitch;
+        self.eff_roll = eff_roll;
+
         let delta = wrap_pi(eff_yaw - self.last_sent_yaw)
             .abs()
             .max((eff_pitch - self.last_sent_pitch).abs())
@@ -329,6 +350,9 @@ impl HeadTrackState {
     fn reset(&mut self) {
         self.ref_yaw = self.raw_yaw;
         self.ref_pitch = self.raw_pitch;
+        self.eff_yaw = 0.0;
+        self.eff_pitch = 0.0;
+        self.eff_roll = 0.0;
         self.audio_time_sec = 0.0;
         self.still_since_sec = 0.0;
         self.last_request_sec = -1.0;
@@ -337,6 +361,16 @@ impl HeadTrackState {
         self.last_sent_roll = 0.0;
         self.force_send = false;
         self.pose_dirty = false;
+    }
+
+    fn state_snapshot(&self) -> (u32, u32, [f32; 3], [f32; 3], [f32; 3]) {
+        (
+            self.mode,
+            self.recenter_seq,
+            [self.eff_yaw as f32, self.eff_pitch as f32, self.eff_roll as f32],
+            [self.raw_yaw as f32, self.raw_pitch as f32, self.raw_roll as f32],
+            [self.ref_yaw as f32, self.ref_pitch as f32, 0.0],
+        )
     }
 }
 
@@ -614,6 +648,61 @@ pub fn should_use_openjoc(
     }
 }
 
+pub struct OpenJocSceneSnapshot {
+    pub frame_id: u64,
+    pub positions: [[f32; 3]; 15],
+    pub levels: [f32; 16],
+    pub walk: [f32; 3],
+    pub object_count: u32,
+    pub source_object_count: u32,
+    pub confirmed: bool,
+    pub delay_samples: u32,
+    pub buffered_samples: u32,
+    pub sample_rate: u32,
+    pub block_samples: u32,
+    pub non_finite_samples: u32,
+    pub head_mode: u32,
+    pub recenter_seq: u32,
+    pub effective_pose: [f32; 3],
+    pub requested_pose: [f32; 3],
+    pub ref_pose: [f32; 3],
+    pub focus: f32,
+    pub height: f32,
+    pub gain_db: f32,
+    pub hrtf_sample_rate: u32,
+    pub hrtf_taps: u32,
+    pub hrtf_fallback: bool,
+    pub hrtf_name: String,
+    pub speaker_count: u32,
+    pub speaker_rms: [f32; 16],
+}
+
+fn make_base_openjoc_config() -> OpenJocConfig {
+    OpenJocConfig {
+        downmix: DownmixPolicy::Auto,
+        drc: DrcPolicy::Disabled,
+        dialnorm: DialnormMode::Default,
+        validation_profile: ValidationProfile::Auto,
+        ..OpenJocConfig::default()
+    }
+}
+
+fn open_binaural_session(
+    vlayout: &str,
+    bcfg: BinauralConfig,
+    is_dynamic_binaural: bool,
+) -> Result<OpenJocSession, String> {
+    let mut config = make_base_openjoc_config();
+    config.render_mode = RenderMode::Binaural;
+    config.speaker_layout = vlayout.to_string();
+    config.binaural = Some(bcfg);
+    if is_dynamic_binaural {
+        OpenJocSession::new_with_listener_orientation(config).map_err(|e| e.to_string())
+    } else {
+        OpenJocSession::new(config).map_err(|e| e.to_string())
+    }
+}
+
 pub struct OpenJocEngine {
     session: OpenJocSession,
     worker: Option<OrientationWorker>,
@@ -621,8 +710,19 @@ pub struct OpenJocEngine {
     is_dynamic_binaural: bool,
     output_channels: usize,
     chmap_cstr: CString,
+    gain_db: f64,
     gain_linear: f32,
     cur_gain_linear: f32,
+    walk: [f64; 3],
+    focus: f64,
+    height: f64,
+    sample_rate: u32,
+    last_block_samples: u32,
+    hrtf_name: String,
+    hrtf_fallback: bool,
+    hrtf_sample_rate: u32,
+    hrtf_taps: u32,
+    delay_samples: u32,
     pcm_buf: Vec<f32>,
     pcm_offset: usize,
     frames_in: u64,
@@ -639,7 +739,10 @@ pub struct OpenJocEngine {
     scene_active: [bool; 15],
     scene_levels: [f32; 16],
     scene_dirty: bool,
+    scene_frame_id: u64,
     last_rms: f32,
+    speaker_rms: [f32; 16],
+    speaker_count: u32,
     profiler: StageProfiler,
 }
 
@@ -668,17 +771,13 @@ impl OpenJocEngine {
                 }
             });
 
-        let mut config = OpenJocConfig {
-            downmix: DownmixPolicy::Auto,
-            drc: DrcPolicy::Disabled,
-            dialnorm: DialnormMode::Default,
-            validation_profile: ValidationProfile::Auto,
-            ..OpenJocConfig::default()
-        };
-
         let is_binaural = mode == MODE_BINAURAL;
         let is_dynamic_binaural = is_binaural && head_track_mode != HEAD_TRACK_OFF;
-        if is_binaural {
+        let mut hrtf_name = String::new();
+        let mut hrtf_fallback = false;
+        let mut hrtf_sample_rate = 0u32;
+
+        let mut session = if is_binaural {
             let vlayout = if layout_trimmed.is_empty() || layout_trimmed == "2.0" {
                 "7.1.4".to_string()
             } else if layout_trimmed.eq_ignore_ascii_case("stereo") {
@@ -687,31 +786,55 @@ impl OpenJocEngine {
                 layout_trimmed.to_string()
             };
             let hq = hrtf_query.trim();
-            let mut bcfg = if !hq.is_empty()
-                && hq.to_ascii_lowercase().ends_with(".sofa")
-                && Path::new(hq).is_file()
-            {
-                let sofa_bytes = std::fs::read(hq)
-                    .map_err(|e| format!("failed to read SOFA file '{hq}': {e}"))?;
-                BinauralConfig::from_sofa_bytes(
-                    sofa_bytes,
-                    vlayout.clone(),
-                    BinauralLfePolicy::EqualPowerDualMono,
-                )
-            } else {
-                let builtin = match hq.to_ascii_lowercase().as_str() {
-                    "d2" | "kemar" | "d2.jochrtf" => BuiltinHrtf::SadieD2Kemar,
-                    _ => BuiltinHrtf::SadieD1Ku100,
+            let lower_hq = hq.to_ascii_lowercase();
+            let wants_sofa = !hq.is_empty() && lower_hq.ends_with(".sofa");
+            hrtf_sample_rate = 48_000;
+            if wants_sofa {
+                let sofa_try = if Path::new(hq).is_file() {
+                    std::fs::read(hq)
+                        .map_err(|e| format!("failed to read SOFA file '{hq}': {e}"))
+                        .and_then(|sofa_bytes| {
+                            let bcfg = BinauralConfig::from_sofa_bytes(
+                                sofa_bytes,
+                                vlayout.clone(),
+                                BinauralLfePolicy::EqualPowerDualMono,
+                            );
+                            open_binaural_session(&vlayout, bcfg, is_dynamic_binaural)
+                        })
+                } else {
+                    Err(format!("SOFA file '{hq}' not found"))
                 };
-                let mut cfg = BinauralConfig::builtin(builtin, vlayout.clone());
-                cfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
-                cfg
-            };
-            bcfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
-            config.render_mode = RenderMode::Binaural;
-            config.speaker_layout = vlayout;
-            config.binaural = Some(bcfg);
+                match sofa_try {
+                    Ok(s) => {
+                        hrtf_name = Path::new(hq)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(hq)
+                            .to_string();
+                        s
+                    }
+                    Err(err) => {
+                        eprintln!("[openjoc] custom SOFA '{hq}' failed ({err}), falling back to builtin D2");
+                        let mut fb_cfg =
+                            BinauralConfig::builtin(BuiltinHrtf::SadieD2Kemar, vlayout.clone());
+                        fb_cfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
+                        hrtf_fallback = true;
+                        hrtf_name = "D2 (fallback)".to_string();
+                        open_binaural_session(&vlayout, fb_cfg, is_dynamic_binaural)?
+                    }
+                }
+            } else {
+                let (builtin, name) = match lower_hq.as_str() {
+                    "d2" | "kemar" | "d2.jochrtf" => (BuiltinHrtf::SadieD2Kemar, "D2"),
+                    _ => (BuiltinHrtf::SadieD1Ku100, "D1"),
+                };
+                let mut bcfg = BinauralConfig::builtin(builtin, vlayout.clone());
+                bcfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
+                hrtf_name = name.to_string();
+                open_binaural_session(&vlayout, bcfg, is_dynamic_binaural)?
+            }
         } else {
+            let mut config = make_base_openjoc_config();
             config.render_mode = RenderMode::Speaker;
             config.binaural = None;
             if let Some(path) = json_path {
@@ -726,13 +849,9 @@ impl OpenJocEngine {
                     layout_trimmed.to_string()
                 };
             }
-        }
-
-        let mut session = if is_dynamic_binaural {
-            OpenJocSession::new_with_listener_orientation(config).map_err(|e| e.to_string())?
-        } else {
             OpenJocSession::new(config).map_err(|e| e.to_string())?
         };
+
         session.enable_object_positions();
         let profiler = StageProfiler::from_env();
         if profiler.enabled {
@@ -740,10 +859,14 @@ impl OpenJocEngine {
             session.enable_render_stage_timing();
         }
 
+        let mut hrtf_taps = 0u32;
+        let mut delay_samples = 0u32;
         let worker = if is_dynamic_binaural {
             let preparer = session
                 .listener_orientation_preparer()
                 .ok_or_else(|| "OpenJOC orientation preparer unavailable".to_string())?;
+            hrtf_taps = preparer.max_filter_taps() as u32;
+            delay_samples = preparer.lfe_alignment_delay_samples() as u32;
             let epoch = session.listener_orientation_stream_epoch().unwrap_or(0);
             Some(OrientationWorker::new(preparer, epoch))
         } else {
@@ -753,7 +876,12 @@ impl OpenJocEngine {
         let out_info = session.output_info();
         let output_channels = out_info.channel_count.max(2);
         let chmap_cstr = build_mpv_chmap(out_info.render_mode, &out_info.channel_labels);
-        let gain_linear = 10.0_f64.powf(gain_db.clamp(-60.0, 12.0) / 20.0) as f32;
+        let clamped_gain_db = if gain_db.is_finite() {
+            gain_db.clamp(-60.0, 12.0)
+        } else {
+            0.0
+        };
+        let gain_linear = 10.0_f64.powf(clamped_gain_db / 20.0) as f32;
 
         Ok(Self {
             session,
@@ -762,8 +890,19 @@ impl OpenJocEngine {
             is_dynamic_binaural,
             output_channels,
             chmap_cstr,
+            gain_db: clamped_gain_db,
             gain_linear,
             cur_gain_linear: gain_linear,
+            walk: [0.0; 3],
+            focus: 0.0,
+            height: 1.0,
+            sample_rate: 48_000,
+            last_block_samples: 1536,
+            hrtf_name,
+            hrtf_fallback,
+            hrtf_sample_rate,
+            hrtf_taps,
+            delay_samples,
             pcm_buf: Vec::with_capacity(4096 * output_channels),
             pcm_offset: 0,
             frames_in: 0,
@@ -780,7 +919,10 @@ impl OpenJocEngine {
             scene_active: [false; 15],
             scene_levels: [0.0; 16],
             scene_dirty: false,
+            scene_frame_id: 0,
             last_rms: 0.0,
+            speaker_rms: [0.0; 16],
+            speaker_count: output_channels.min(16) as u32,
             profiler,
         })
     }
@@ -795,7 +937,8 @@ impl OpenJocEngine {
 
     pub fn set_gain_db(&mut self, gain_db: f64) {
         if gain_db.is_finite() {
-            self.gain_linear = 10.0_f64.powf(gain_db.clamp(-60.0, 12.0) / 20.0) as f32;
+            self.gain_db = gain_db.clamp(-60.0, 12.0);
+            self.gain_linear = 10.0_f64.powf(self.gain_db / 20.0) as f32;
         }
     }
 
@@ -808,6 +951,31 @@ impl OpenJocEngine {
     pub fn set_controls(&mut self, yaw: f64, pitch: f64, roll: f64) {
         self.head_track.set_pose(yaw, pitch, roll);
         self.sync_head_tracking(0.0);
+    }
+
+    pub fn set_full_controls(
+        &mut self,
+        yaw: f64,
+        pitch: f64,
+        roll: f64,
+        x: f64,
+        y: f64,
+        z: f64,
+        focus: f64,
+        height: f64,
+    ) {
+        self.walk = [x, y, z];
+        self.focus = if focus.is_finite() {
+            focus.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.height = if height.is_finite() {
+            height.clamp(0.0, 3.0)
+        } else {
+            1.0
+        };
+        self.set_controls(yaw, pitch, roll);
     }
 
     fn sync_head_tracking(&mut self, dt_sec: f64) {
@@ -836,8 +1004,10 @@ impl OpenJocEngine {
             self.pcm_offset = 0;
         }
         let mut sum_sq = 0.0_f64;
+        let mut ch_sq = [0.0_f64; 16];
         let count = frame.interleaved_f32.len();
         let ch = self.output_channels.max(1);
+        let spk_n = ch.min(16);
         let frames = count / ch;
         let ramp_len = frames.min(256);
         let start_g = self.cur_gain_linear;
@@ -855,7 +1025,7 @@ impl OpenJocEngine {
             } else {
                 self.gain_linear
             };
-            for &raw in chunk {
+            for (c_idx, &raw) in chunk.iter().enumerate() {
                 let v = raw * g;
                 if !v.is_finite() {
                     self.non_finite = self.non_finite.saturating_add(1);
@@ -870,10 +1040,25 @@ impl OpenJocEngine {
                     self.over_unity = self.over_unity.saturating_add(1);
                 }
                 sum_sq += av * av;
+                if c_idx < 16 {
+                    ch_sq[c_idx] += av * av;
+                }
                 self.pcm_buf.push(v);
             }
         }
         self.cur_gain_linear = self.gain_linear;
+        if frames > 0 {
+            self.last_block_samples = frames as u32;
+            self.speaker_count = spk_n as u32;
+            let inv_f = 1.0 / (frames as f64);
+            for c_idx in 0..spk_n {
+                self.speaker_rms[c_idx] = (ch_sq[c_idx] * inv_f).sqrt() as f32;
+            }
+            for c_idx in spk_n..16 {
+                self.speaker_rms[c_idx] = 0.0;
+            }
+            self.sync_head_tracking(frames as f64 / f64::from(self.sample_rate.max(1)));
+        }
         if count > 0 {
             let rms = (sum_sq / count as f64).sqrt() as f32;
             self.last_rms = self.last_rms * 0.6 + rms * 0.4;
@@ -895,7 +1080,7 @@ impl OpenJocEngine {
             return Ok(());
         }
         self.frames_in = self.frames_in.saturating_add(1);
-        self.samples_in = self.samples_in.saturating_add(1536);
+        self.samples_in = self.samples_in.saturating_add(u64::from(self.last_block_samples.max(1)));
 
         if self.oamd_payloads == 0 {
             match inspect_complete_access_unit(bytes, AdmissionPolicy::StrictOrObservedVendor) {
@@ -912,7 +1097,7 @@ impl OpenJocEngine {
         }
 
         self.drain_output_frames();
-        self.sync_head_tracking(1536.0 / 48_000.0);
+        self.sync_head_tracking(0.0);
         let packet = OpenJocPacket {
             data: bytes,
             pts_samples: None,
@@ -924,6 +1109,9 @@ impl OpenJocEngine {
             .push_packet(packet)
             .map_err(|e| e.to_string())?;
         self.profiler.record_push(&mut self.session);
+        if self.profiler.sample_rate > 0 {
+            self.sample_rate = self.profiler.sample_rate;
+        }
         self.oamd_payloads = self.oamd_payloads.saturating_add(1);
         self.drain_output_frames();
         self.update_scene_positions();
@@ -991,6 +1179,86 @@ impl OpenJocEngine {
         1
     }
 
+    pub fn take_scene_snapshot(&mut self) -> Option<OpenJocSceneSnapshot> {
+        let mut flat = [0.0f32; 64];
+        if self.take_scene(&mut flat) != 1 {
+            return None;
+        }
+        self.scene_frame_id = self.scene_frame_id.saturating_add(1);
+        let mut positions = [[0.0f32; 3]; 15];
+        for i in 0..15 {
+            positions[i] = [flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2]];
+        }
+        let mut levels = [0.0f32; 16];
+        levels.copy_from_slice(&flat[45..61]);
+        let active_count = self.scene_active.iter().filter(|&&a| a).count() as u32;
+        let (head_mode, recenter_seq, effective_pose, requested_pose, ref_pose) =
+            self.head_track.state_snapshot();
+        Some(OpenJocSceneSnapshot {
+            frame_id: self.scene_frame_id,
+            positions,
+            levels,
+            walk: [self.walk[0] as f32, self.walk[1] as f32, self.walk[2] as f32],
+            object_count: 15,
+            source_object_count: active_count.max(15),
+            confirmed: self.frames_out > 0
+                && self.oamd_payloads > 0
+                && self.frames_in > u64::from(self.missing_joc_frames),
+            delay_samples: self.delay_samples,
+            buffered_samples: self.buffered_frames() as u32,
+            sample_rate: self.sample_rate,
+            block_samples: self.last_block_samples,
+            non_finite_samples: self.non_finite.min(u64::from(u32::MAX)) as u32,
+            head_mode,
+            recenter_seq,
+            effective_pose,
+            requested_pose,
+            ref_pose,
+            focus: self.focus as f32,
+            height: self.height as f32,
+            gain_db: self.gain_db as f32,
+            hrtf_sample_rate: self.hrtf_sample_rate,
+            hrtf_taps: self.hrtf_taps,
+            hrtf_fallback: self.hrtf_fallback,
+            hrtf_name: self.hrtf_name.clone(),
+            speaker_count: self.speaker_count,
+            speaker_rms: self.speaker_rms,
+        })
+    }
+
+    pub fn current_state_snapshot(&self) -> OpenJocSceneSnapshot {
+        let (head_mode, recenter_seq, effective_pose, requested_pose, ref_pose) =
+            self.head_track.state_snapshot();
+        OpenJocSceneSnapshot {
+            frame_id: self.scene_frame_id,
+            positions: [[0.0; 3]; 15],
+            levels: [0.0; 16],
+            walk: [self.walk[0] as f32, self.walk[1] as f32, self.walk[2] as f32],
+            object_count: 0,
+            source_object_count: 0,
+            confirmed: false,
+            delay_samples: self.delay_samples,
+            buffered_samples: self.buffered_frames() as u32,
+            sample_rate: self.sample_rate,
+            block_samples: self.last_block_samples,
+            non_finite_samples: self.non_finite.min(u64::from(u32::MAX)) as u32,
+            head_mode,
+            recenter_seq,
+            effective_pose,
+            requested_pose,
+            ref_pose,
+            focus: self.focus as f32,
+            height: self.height as f32,
+            gain_db: self.gain_db as f32,
+            hrtf_sample_rate: self.hrtf_sample_rate,
+            hrtf_taps: self.hrtf_taps,
+            hrtf_fallback: self.hrtf_fallback,
+            hrtf_name: self.hrtf_name.clone(),
+            speaker_count: self.speaker_count,
+            speaker_rms: [0.0; 16],
+        }
+    }
+
     pub fn buffered_frames(&self) -> usize {
         self.pcm_buf.len().saturating_sub(self.pcm_offset) / self.output_channels
     }
@@ -1051,7 +1319,10 @@ impl OpenJocEngine {
         self.scene_active = [false; 15];
         self.scene_levels = [0.0; 16];
         self.scene_dirty = false;
+        self.scene_frame_id = 0;
         self.last_rms = 0.0;
+        self.speaker_rms = [0.0; 16];
+        self.last_block_samples = 1536;
         self.profiler.reset();
         Ok(())
     }

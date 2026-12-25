@@ -9,6 +9,28 @@ extern "C" {
 
 typedef struct Ac4Stream Ac4Stream;
 
+#ifndef JOC_SCENE_META_DEFINED
+#define JOC_SCENE_META_DEFINED
+typedef struct JocSceneMeta {
+    uint64_t frame_id;
+    uint32_t scene_epoch;
+    uint32_t confirmed;
+    int32_t presentation_id;
+    uint32_t substream_id;
+    uint32_t sequence;
+    uint32_t source_object_count;
+    uint32_t visible_object_count;
+    uint32_t delay_samples;
+    uint32_t buffered_samples;
+    uint32_t sample_rate;
+    uint32_t block_samples;
+    uint32_t non_finite_samples;
+    uint32_t dropped_or_concealed;
+    uint32_t hrtf_fallback;
+    uint32_t speaker_count;
+} JocSceneMeta;
+#endif
+
 typedef struct Ac4SceneInfo {
     uint64_t frame_id;
     uint32_t confirmed;
@@ -23,8 +45,12 @@ typedef struct Ac4SceneInfo {
     uint32_t dropped_or_concealed;
 } Ac4SceneInfo;
 
-#define AC4_SCENE_FLOATS  64
-#define AC4_MODE_AUTO     0u
+#define AC4_SCENE_FLOATS       64
+#define AC4_MAX_CHANNELS       32
+#define AC4_MAX_OBJECTS        31
+#define AC4_SCENE_V3_FLOATS    128
+#define AC4_SCENE_V2_EXT_BYTES 776
+#define AC4_MODE_AUTO          0u
 #define AC4_MODE_SPEAKER  1u
 #define AC4_MODE_BINAURAL 2u
 
@@ -92,12 +118,40 @@ int32_t ac4_set_controls(Ac4Stream *stream,
                          double focus,
                          double height,
                          const float *gains);
+int32_t ac4_set_controls_v2(Ac4Stream *stream,
+                            double yaw,
+                            double pitch,
+                            double roll,
+                            double x,
+                            double y,
+                            double z,
+                            double focus,
+                            double height,
+                            const float *gains,
+                            uint32_t gains_len);
 int32_t ac4_set_head_tracking(Ac4Stream *stream,
                               uint32_t mode,
                               double recenter_sec,
                               uint32_t recenter_now);
 int32_t ac4_scene(Ac4Stream *stream, float *out);
 int32_t ac4_scene_v2(Ac4Stream *stream, float *out, Ac4SceneInfo *info);
+int32_t ac4_scene_v3(Ac4Stream *stream, float *out, Ac4SceneInfo *info);
+int32_t ac4_pack_scene(Ac4Stream *stream,
+                       double pts,
+                       uint32_t profile,
+                       uint32_t binaural,
+                       uint32_t control_seq,
+                       uint8_t *out_buf,
+                       size_t out_cap,
+                       JocSceneMeta *out_meta);
+int32_t ac4_pack_reset_scene(Ac4Stream *stream,
+                             double pts,
+                             uint32_t profile,
+                             uint32_t binaural,
+                             uint32_t control_seq,
+                             uint8_t *out_buf,
+                             size_t out_cap,
+                             JocSceneMeta *out_meta);
 int32_t ac4_buffered(Ac4Stream *stream);
 uint32_t ac4_sample_rate(Ac4Stream *stream);
 uint32_t ac4_output_channels(Ac4Stream *stream);

@@ -8,8 +8,10 @@
 extern "C" {
 #endif
 
-#define JOC_SCENE_FLOATS 64
-#define JOC_MODE_SPEAKER   0u
+#define JOC_SCENE_FLOATS       64
+#define JOC_SCENE_V1_EXT_BYTES 512
+#define JOC_SCENE_V2_EXT_BYTES 776
+#define JOC_MODE_SPEAKER       0u
 #define JOC_MODE_BINAURAL  1u
 #define JOC_MODE_OBJECTS16 2u
 #define JOC_ENGINE_AUTO    0u
@@ -20,6 +22,28 @@ extern "C" {
 #define JOC_HEAD_TRACK_AIRPODS 2u
 
 typedef struct JocStream JocStream;
+
+#ifndef JOC_SCENE_META_DEFINED
+#define JOC_SCENE_META_DEFINED
+typedef struct JocSceneMeta {
+    uint64_t frame_id;
+    uint32_t scene_epoch;
+    uint32_t confirmed;
+    int32_t presentation_id;
+    uint32_t substream_id;
+    uint32_t sequence;
+    uint32_t source_object_count;
+    uint32_t visible_object_count;
+    uint32_t delay_samples;
+    uint32_t buffered_samples;
+    uint32_t sample_rate;
+    uint32_t block_samples;
+    uint32_t non_finite_samples;
+    uint32_t dropped_or_concealed;
+    uint32_t hrtf_fallback;
+    uint32_t speaker_count;
+} JocSceneMeta;
+#endif
 
 typedef struct JocStatus {
     uint64_t frames_in;
@@ -115,6 +139,22 @@ int32_t joc_set_head_tracking(JocStream *stream,
                               double recenter_sec,
                               uint32_t recenter_now);
 int32_t joc_scene(JocStream *stream, float *out);
+int32_t joc_pack_scene(JocStream *stream,
+                       double pts,
+                       uint32_t profile,
+                       uint32_t binaural,
+                       uint32_t control_seq,
+                       uint8_t *out_buf,
+                       size_t out_cap,
+                       JocSceneMeta *out_meta);
+int32_t joc_pack_reset_scene(JocStream *stream,
+                             double pts,
+                             uint32_t profile,
+                             uint32_t binaural,
+                             uint32_t control_seq,
+                             uint8_t *out_buf,
+                             size_t out_cap,
+                             JocSceneMeta *out_meta);
 int32_t joc_flush_pending(JocStream *stream);
 int32_t joc_buffered(JocStream *stream);
 int32_t joc_flush(JocStream *stream);

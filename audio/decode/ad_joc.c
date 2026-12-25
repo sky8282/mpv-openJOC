@@ -104,9 +104,7 @@ const struct m_sub_options ad_joc_conf = {
 #define JOC_FRAME_SAMPLES 1536
 #define PULL_BLOCK 512
 
-/* Binary UDP protocol (little-endian, naturally aligned, no padding) */
-#define JOC_CTRL_MAGIC  0x43434F4Au /* "JOCC" */
-#define JOC_SCENE_MAGIC 0x53434F4Au /* "JOCS" */
+#define JOC_CTRL_MAGIC  0x43434F4Au
 #define JOC_UDP_VERSION 1u
 
 #define JOC_CTRL_FLAG_GAINS    (1u << 0)
@@ -116,9 +114,6 @@ const struct m_sub_options ad_joc_conf = {
 #define JOC_CTRL_FLAG_FIXED    (1u << 4)
 #define JOC_CTRL_FLAG_RECENTER (1u << 5)
 #define JOC_CTRL_FLAG_OFF      (1u << 6)
-
-#define JOC_SCENE_FLAG_BINAURAL  (1u << 0)
-#define JOC_SCENE_FLAG_CONFIRMED (1u << 1)
 
 struct joc_ctrl_packet {
     uint32_t magic;
@@ -137,17 +132,7 @@ struct joc_ctrl_packet {
     float gains[16];
 };
 
-struct joc_scene_packet {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t flags;
-    uint32_t profile;
-    double pts;
-    float scene[JOC_SCENE_FLOATS];
-};
-
 _Static_assert(sizeof(struct joc_ctrl_packet) == 116, "joc_ctrl_packet size mismatch");
-_Static_assert(sizeof(struct joc_scene_packet) == 280, "joc_scene_packet size mismatch");
 
 #ifdef _WIN32
 typedef SOCKET joc_sock_t;
@@ -174,12 +159,16 @@ typedef pthread_mutex_t joc_mutex_t;
 
 struct joc_udp_hub {
     joc_mutex_t lock;
-    joc_sock_t fd;
+    joc_sock_t ctrl_fd;
+    joc_sock_t scene_fd;
 #ifdef _WIN32
     bool wsa_started;
 #endif
     int bound_ctrl_port;
+    int connected_scene_port;
     bool initialized;
+    bool have_ctrl_seq;
+    uint32_t last_ctrl_seq;
     uint64_t ctrl_gen;
     uint64_t gain_gen;
     uint64_t ht_gen;
@@ -200,8 +189,10 @@ struct joc_udp_hub {
 
 static struct joc_udp_hub g_udp = {
     .lock = JOC_MUTEX_INIT,
-    .fd = JOC_INVALID_SOCK,
+    .ctrl_fd = JOC_INVALID_SOCK,
+    .scene_fd = JOC_INVALID_SOCK,
     .bound_ctrl_port = -1,
+    .connected_scene_port = -1,
     .height = 1.0,
     .gains = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
 };
@@ -218,6 +209,22 @@ static void udp_reset_state_locked(void)
     g_udp.height = 1.0;
     for (int i = 0; i < 16; i++)
         g_udp.gains[i] = 1.0f;
+}
+
+static void udp_configure_nonblock(joc_sock_t sock)
+{
+#ifdef _WIN32
+    u_long nb = 1;
+    ioctlsocket(sock, FIONBIO, &nb);
+    BOOL connreset = FALSE;
+    DWORD bytes_ret = 0;
+    WSAIoctl(sock, SIO_UDP_CONNRESET, &connreset, sizeof(connreset),
+             NULL, 0, &bytes_ret, NULL, NULL);
+#else
+    int fl = fcntl(sock, F_GETFL, 0);
+    if (fl >= 0)
+        fcntl(sock, F_SETFL, fl | O_NONBLOCK);
+#endif
 }
 
 static void udp_ensure_socket(struct mp_filter *log_f, int ctrl_port, int scene_port)
@@ -238,41 +245,26 @@ static void udp_ensure_socket(struct mp_filter *log_f, int ctrl_port, int scene_
         g_udp.wsa_started = true;
     }
 #endif
-    bool need_reopen = (g_udp.fd == JOC_INVALID_SOCK) ||
-                       (ctrl_port > 0 && g_udp.bound_ctrl_port != ctrl_port);
-    if (need_reopen) {
-        if (g_udp.fd != JOC_INVALID_SOCK) {
-            joc_close_sock(g_udp.fd);
-            g_udp.fd = JOC_INVALID_SOCK;
+    if (ctrl_port > 0 &&
+        (g_udp.ctrl_fd == JOC_INVALID_SOCK || g_udp.bound_ctrl_port != ctrl_port))
+    {
+        if (g_udp.ctrl_fd != JOC_INVALID_SOCK) {
+            joc_close_sock(g_udp.ctrl_fd);
+            g_udp.ctrl_fd = JOC_INVALID_SOCK;
             g_udp.bound_ctrl_port = -1;
         }
         joc_sock_t sock = socket(AF_INET, SOCK_DGRAM, 0);
         if (sock == JOC_INVALID_SOCK) {
 #ifdef _WIN32
-            MP_WARN(log_f, "joc udp socket() failed: %d\n", WSAGetLastError());
+            MP_WARN(log_f, "joc udp ctrl socket() failed: %d\n", WSAGetLastError());
 #else
-            MP_WARN(log_f, "joc udp socket() failed: %s\n", strerror(errno));
+            MP_WARN(log_f, "joc udp ctrl socket() failed: %s\n", strerror(errno));
 #endif
-            joc_mutex_unlock(&g_udp.lock);
-            return;
-        }
-#ifdef _WIN32
-        u_long nb = 1;
-        ioctlsocket(sock, FIONBIO, &nb);
-        BOOL connreset = FALSE;
-        DWORD bytes_ret = 0;
-        WSAIoctl(sock, SIO_UDP_CONNRESET, &connreset, sizeof(connreset),
-                 NULL, 0, &bytes_ret, NULL, NULL);
-#else
-        int fl = fcntl(sock, F_GETFL, 0);
-        if (fl >= 0)
-            fcntl(sock, F_SETFL, fl | O_NONBLOCK);
-#endif
-        int reuse = 1;
-        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
-                   (const char *)&reuse, sizeof(reuse));
-
-        if (ctrl_port > 0) {
+        } else {
+            udp_configure_nonblock(sock);
+            int reuse = 1;
+            setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
+                       (const char *)&reuse, sizeof(reuse));
             struct sockaddr_in addr;
             memset(&addr, 0, sizeof(addr));
             addr.sin_family = AF_INET;
@@ -287,31 +279,69 @@ static void udp_ensure_socket(struct mp_filter *log_f, int ctrl_port, int scene_
                         ctrl_port, strerror(errno));
 #endif
                 joc_close_sock(sock);
-                joc_mutex_unlock(&g_udp.lock);
-                return;
+            } else {
+                g_udp.ctrl_fd = sock;
+                g_udp.bound_ctrl_port = ctrl_port;
+                g_udp.have_ctrl_seq = false;
+                g_udp.last_ctrl_seq = 0;
+                MP_VERBOSE(log_f, "joc udp control listening on 127.0.0.1:%d\n", ctrl_port);
             }
-            g_udp.bound_ctrl_port = ctrl_port;
-            MP_VERBOSE(log_f, "joc udp control listening on 127.0.0.1:%d\n", ctrl_port);
+        }
+    }
+
+    if (scene_port > 0 &&
+        (g_udp.scene_fd == JOC_INVALID_SOCK || g_udp.connected_scene_port != scene_port))
+    {
+        if (g_udp.scene_fd != JOC_INVALID_SOCK) {
+            joc_close_sock(g_udp.scene_fd);
+            g_udp.scene_fd = JOC_INVALID_SOCK;
+            g_udp.connected_scene_port = -1;
+        }
+        joc_sock_t sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock == JOC_INVALID_SOCK) {
+#ifdef _WIN32
+            MP_WARN(log_f, "joc udp scene socket() failed: %d\n", WSAGetLastError());
+#else
+            MP_WARN(log_f, "joc udp scene socket() failed: %s\n", strerror(errno));
+#endif
         } else {
-            g_udp.bound_ctrl_port = 0;
+            udp_configure_nonblock(sock);
+            struct sockaddr_in dst;
+            memset(&dst, 0, sizeof(dst));
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            dst.sin_port = htons((uint16_t)scene_port);
+            if (connect(sock, (struct sockaddr *)&dst, sizeof(dst)) != 0) {
+#ifdef _WIN32
+                MP_WARN(log_f, "joc udp connect(127.0.0.1:%d) failed: %d\n",
+                        scene_port, WSAGetLastError());
+#else
+                MP_WARN(log_f, "joc udp connect(127.0.0.1:%d) failed: %s\n",
+                        scene_port, strerror(errno));
+#endif
+                joc_close_sock(sock);
+            } else {
+                g_udp.scene_fd = sock;
+                g_udp.connected_scene_port = scene_port;
+            }
         }
-        g_udp.fd = sock;
-        if (!g_udp.initialized) {
-            udp_reset_state_locked();
-            g_udp.initialized = true;
-        }
+    }
+
+    if (!g_udp.initialized) {
+        udp_reset_state_locked();
+        g_udp.initialized = true;
     }
     joc_mutex_unlock(&g_udp.lock);
 }
 
 static void udp_drain_controls_locked(void)
 {
-    if (g_udp.fd == JOC_INVALID_SOCK || g_udp.bound_ctrl_port <= 0)
+    if (g_udp.ctrl_fd == JOC_INVALID_SOCK || g_udp.bound_ctrl_port <= 0)
         return;
 
     struct joc_ctrl_packet pkt;
     for (;;) {
-        int n = (int)recvfrom(g_udp.fd, (char *)&pkt, (int)sizeof(pkt),
+        int n = (int)recvfrom(g_udp.ctrl_fd, (char *)&pkt, (int)sizeof(pkt),
                               JOC_UDP_MSG_FLAGS, NULL, NULL);
         if (n < 0) {
 #ifdef _WIN32
@@ -329,7 +359,18 @@ static void udp_drain_controls_locked(void)
         if (pkt.magic != JOC_CTRL_MAGIC || pkt.version != JOC_UDP_VERSION)
             continue;
 
-        if (pkt.flags & JOC_CTRL_FLAG_RESET) {
+        bool is_reset = (pkt.flags & JOC_CTRL_FLAG_RESET) != 0;
+        if (!is_reset && pkt.seq != 0 && g_udp.have_ctrl_seq) {
+            int32_t diff = (int32_t)(pkt.seq - g_udp.last_ctrl_seq);
+            if (diff <= 0 && diff > -1024)
+                continue;
+        }
+        if (pkt.seq != 0) {
+            g_udp.last_ctrl_seq = pkt.seq;
+            g_udp.have_ctrl_seq = true;
+        }
+
+        if (is_reset) {
             udp_reset_state_locked();
             g_udp.ht_recenter_seq++;
             g_udp.ht_gen++;
@@ -414,6 +455,8 @@ struct priv {
     uint64_t applied_gain_gen;
     uint64_t applied_ht_gen;
     uint32_t applied_recenter_seq;
+    uint32_t applied_ctrl_seq;
+    bool logged_hrtf_fallback;
     enum { PATH_UNDECIDED, PATH_JOC, PATH_NATIVE } path;
     struct mp_decoder *native;
     struct mp_codec_params *codec;
@@ -451,6 +494,7 @@ static void poll_and_apply_controls(struct priv *p)
 
     joc_mutex_lock(&g_udp.lock);
     udp_drain_controls_locked();
+    p->applied_ctrl_seq = g_udp.last_ctrl_seq;
     if (g_udp.ctrl_gen != p->applied_ctrl_gen) {
         p->applied_ctrl_gen = g_udp.ctrl_gen;
         yaw = g_udp.yaw;
@@ -509,39 +553,51 @@ static void poll_and_apply_controls(struct priv *p)
     }
 }
 
-static bool classify_has_joc(struct priv *p);
+static void send_scene_bytes(const uint8_t *buf, int len)
+{
+    if (len <= 0)
+        return;
+    joc_sock_t fd = JOC_INVALID_SOCK;
+    joc_mutex_lock(&g_udp.lock);
+    fd = g_udp.scene_fd;
+    joc_mutex_unlock(&g_udp.lock);
+    if (fd == JOC_INVALID_SOCK)
+        return;
+    (void)send(fd, (const char *)buf, len, JOC_UDP_MSG_FLAGS);
+}
 
-static void emit_scene_udp(struct priv *p, double frame_pts)
+static void emit_scene_udp(struct mp_filter *f, struct priv *p, double frame_pts)
 {
     if (!p->stream || p->out_mode == JOC_MODE_OBJECTS16 || p->scene_port <= 0 || p->path != PATH_JOC)
         return;
 
-    struct joc_scene_packet pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    if (joc_scene(p->stream, pkt.scene) != 1)
+    uint8_t buf[JOC_SCENE_V1_EXT_BYTES];
+    JocSceneMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    double pts = (frame_pts != MP_NOPTS_VALUE) ? frame_pts : 0.0;
+    int32_t n = joc_pack_scene(p->stream, pts, p->profile, p->binaural ? 1u : 0u,
+                               p->applied_ctrl_seq, buf, sizeof(buf), &meta);
+    if (n <= 0)
+        return;
+    if (meta.hrtf_fallback && !p->logged_hrtf_fallback) {
+        p->logged_hrtf_fallback = true;
+        MP_WARN(f, "joc hrtf fallback active (epoch=%u)\n", meta.scene_epoch);
+    }
+    send_scene_bytes(buf, (int)n);
+}
+
+static void emit_reset_scene_udp(struct priv *p)
+{
+    if (!p->stream || p->out_mode == JOC_MODE_OBJECTS16 || p->scene_port <= 0 || p->path != PATH_JOC)
         return;
 
-    pkt.magic = JOC_SCENE_MAGIC;
-    pkt.version = JOC_UDP_VERSION;
-    pkt.flags = (p->binaural ? JOC_SCENE_FLAG_BINAURAL : 0u) |
-                (classify_has_joc(p) ? JOC_SCENE_FLAG_CONFIRMED : 0u);
-    pkt.profile = p->profile;
-    pkt.pts = (frame_pts != MP_NOPTS_VALUE) ? frame_pts : 0.0;
-
-    joc_sock_t fd = JOC_INVALID_SOCK;
-    joc_mutex_lock(&g_udp.lock);
-    fd = g_udp.fd;
-    joc_mutex_unlock(&g_udp.lock);
-    if (fd == JOC_INVALID_SOCK)
-        return;
-
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    dst.sin_port = htons((uint16_t)p->scene_port);
-    (void)sendto(fd, (const char *)&pkt, (int)sizeof(pkt), JOC_UDP_MSG_FLAGS,
-                 (const struct sockaddr *)&dst, (int)sizeof(dst));
+    uint8_t buf[JOC_SCENE_V1_EXT_BYTES];
+    JocSceneMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    int32_t n = joc_pack_reset_scene(p->stream, 0.0, p->profile, p->binaural ? 1u : 0u,
+                                     p->applied_ctrl_seq, buf, sizeof(buf), &meta);
+    if (n > 0)
+        send_scene_bytes(buf, (int)n);
 }
 
 static int append(struct priv *p, const uint8_t *data, int len)
@@ -727,7 +783,7 @@ static bool emit(struct mp_filter *f)
                    st.peak);
     }
     mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, frame));
-    emit_scene_udp(p, frame_pts);
+    emit_scene_udp(f, p, frame_pts);
     return true;
 }
 
@@ -931,6 +987,7 @@ static void ad_joc_reset(struct mp_filter *f)
         p->applied_ctrl_gen = 0;
         p->applied_gain_gen = 0;
         poll_and_apply_controls(p);
+        emit_reset_scene_udp(p);
     }
     p->frames_in = 0;
     p->samples_out = 0;

@@ -189,7 +189,7 @@ dependencies = [
 [[package]]
 name = "openjoc-api"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "openjoc-eac3",
  "openjoc-emdf",
@@ -204,12 +204,12 @@ dependencies = [
 [[package]]
 name = "openjoc-bitio"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 
 [[package]]
 name = "openjoc-eac3"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "openjoc-bitio",
  "openjoc-emdf",
@@ -219,7 +219,7 @@ dependencies = [
 [[package]]
 name = "openjoc-emdf"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "openjoc-bitio",
 ]
@@ -227,7 +227,7 @@ dependencies = [
 [[package]]
 name = "openjoc-hrtf-distribution"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "sha2",
 ]
@@ -235,7 +235,7 @@ dependencies = [
 [[package]]
 name = "openjoc-hrtf-sadie-ii-d1-ku100"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "openjoc-hrtf-distribution",
 ]
@@ -243,7 +243,7 @@ dependencies = [
 [[package]]
 name = "openjoc-hrtf-sadie-ii-d2-kemar"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "openjoc-hrtf-distribution",
 ]
@@ -251,7 +251,7 @@ dependencies = [
 [[package]]
 name = "openjoc-joc"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "num-complex",
  "openjoc-bitio",
@@ -262,7 +262,7 @@ dependencies = [
 [[package]]
 name = "openjoc-oamd"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "openjoc-bitio",
  "serde",
@@ -272,7 +272,7 @@ dependencies = [
 [[package]]
 name = "openjoc-qmf"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "num-complex",
 ]
@@ -280,7 +280,7 @@ dependencies = [
 [[package]]
 name = "openjoc-render"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "rustfft",
 ]
@@ -288,7 +288,7 @@ dependencies = [
 [[package]]
 name = "openjoc-scene"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "openjoc-joc",
  "openjoc-oamd",
@@ -299,7 +299,7 @@ dependencies = [
 [[package]]
 name = "openjoc-sofa"
 version = "0.21.1"
-source = "git+https://github.com/sky8282/OpenJOC.git#2c950a87746c65ab74e8408bd0452867b0b69df2"
+source = "git+https://github.com/sky8282/OpenJOC.git#5bd228c8ce3d2283e5432c98fdc6649f4b381ecd"
 dependencies = [
  "hdf5-pure",
  "openjoc-hrtf-sadie-ii-d1-ku100",

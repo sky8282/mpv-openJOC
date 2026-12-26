@@ -2069,7 +2069,7 @@ pub fn parse_mono_audio_data_outer_stateful(
                 && body_ok
                 && let Some(cfg) = tools.aspx_config
             {
-                parse_aspx_data_1ch_body(br, tools, &cfg, b_iframe, frame_len_base)?;
+                let _ = parse_aspx_data_1ch_body(br, tools, &cfg, b_iframe, frame_len_base);
             }
         }
     }
@@ -3131,7 +3131,7 @@ pub fn parse_stereo_audio_data_outer_stateful(
                 ssf_states.as_deref_mut(),
             );
             if body_ok && let Some(cfg) = tools.aspx_config {
-                parse_aspx_data_2ch_body(br, tools, &cfg, b_iframe, frame_len_base)?;
+                let _ = parse_aspx_data_2ch_body(br, tools, &cfg, b_iframe, frame_len_base);
             }
         }
         return Ok(());

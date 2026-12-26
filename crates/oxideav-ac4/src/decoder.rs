@@ -4886,20 +4886,23 @@ impl Ac4Decoder {
             .ok_or_else(|| Error::invalid("ac4: immersive route without channel mode"))?;
         let b_lfe = mode_desc.immersive_b_lfe();
         let b_5fronts = mode_desc.immersive_b_5fronts();
-        let start = (info.toc_size + info.payload_base) as usize;
+        let sub_idx = info.first_chan_substream_index.unwrap_or(0) as usize;
+        let mut start = (info.toc_size + info.payload_base) as usize;
+        for &sz in info.substream_sizes.iter().take(sub_idx) {
+            start = start.saturating_add(sz as usize);
+        }
         if start >= raw.len() {
             return Err(Error::invalid("ac4: immersive frame without substream"));
         }
         let end = info
             .substream_sizes
-            .first()
+            .get(sub_idx)
             .map(|&sz| start.saturating_add(sz as usize).min(raw.len()))
             .unwrap_or(raw.len());
         let substream = &raw[start..end];
         let b_iframe = info
-            .presentations
-            .first()
-            .map(|p| p.b_iframe)
+            .first_chan_b_iframe
+            .or_else(|| info.presentations.first().map(|p| p.b_iframe))
             .unwrap_or(info.b_iframe_global);
         let sub = asf::walk_ac4_substream_sticky(
             substream,
@@ -5530,20 +5533,23 @@ impl Ac4Decoder {
         info: toc::Ac4FrameInfo,
         pts: Option<i64>,
     ) -> Result<Frame> {
-        let start = (info.toc_size + info.payload_base) as usize;
+        let sub_idx = info.first_chan_substream_index.unwrap_or(0) as usize;
+        let mut start = (info.toc_size + info.payload_base) as usize;
+        for &sz in info.substream_sizes.iter().take(sub_idx) {
+            start = start.saturating_add(sz as usize);
+        }
         if start >= raw.len() {
             return Err(Error::invalid("ac4: 22.2 frame without substream"));
         }
         let end = info
             .substream_sizes
-            .first()
+            .get(sub_idx)
             .map(|&sz| start.saturating_add(sz as usize).min(raw.len()))
             .unwrap_or(raw.len());
         let substream = &raw[start..end];
         let b_iframe = info
-            .presentations
-            .first()
-            .map(|p| p.b_iframe)
+            .first_chan_b_iframe
+            .or_else(|| info.presentations.first().map(|p| p.b_iframe))
             .unwrap_or(info.b_iframe_global);
         let sub = asf::walk_ac4_substream_sticky(
             substream,
@@ -5872,34 +5878,30 @@ impl Ac4Decoder {
         // packet. This is fine for single-substream frames (the
         // overwhelmingly common case).
         let substream_try = {
-            // Substream 0 starts at toc_size + payload_base.
-            let start = (info.toc_size + info.payload_base) as usize;
-            let first_size = info.substream_sizes.first().copied();
+            let sub_idx = info.first_chan_substream_index.unwrap_or(0) as usize;
+            let mut start = (info.toc_size + info.payload_base) as usize;
+            for &sz in info.substream_sizes.iter().take(sub_idx) {
+                start = start.saturating_add(sz as usize);
+            }
+            let target_size = info.substream_sizes.get(sub_idx).copied();
             if start >= raw.len() {
                 None
-            } else if let Some(sz) = first_size {
+            } else if let Some(sz) = target_size {
                 let sz = sz as usize;
                 let end = start.saturating_add(sz).min(raw.len());
                 if sz > 0 { Some(&raw[start..end]) } else { None }
             } else {
-                // Single-substream frame with implicit size: the
-                // substream spans to the end of the packet (possibly
-                // minus CRC bytes, which the syncframe layer stripped).
                 Some(&raw[start..])
             }
         };
-        // Round 32: grow the per-channel SSF walker state vector to
-        // match the current frame's channel count *before* invoking the
-        // walker so the state borrow has the right shape.
         while self.ssf_walker_state.len() < channels as usize {
             self.ssf_walker_state.push(ssf::SsfChannelState::new());
         }
         self.last_substream = substream_try.and_then(|sb| {
             let channels_u16 = channels;
             let b_iframe = info
-                .presentations
-                .first()
-                .map(|p| p.b_iframe)
+                .first_chan_b_iframe
+                .or_else(|| info.presentations.first().map(|p| p.b_iframe))
                 .unwrap_or(info.b_iframe_global);
             asf::walk_ac4_substream_sticky(
                 sb,

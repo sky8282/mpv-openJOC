@@ -451,11 +451,9 @@ pub struct Ac4FrameInfo {
     /// `first_chan_mode` is one of the 7.0.4 / 7.1.4 / 9.0.4 / 9.1.4
     /// modes.
     pub immersive_presence: Option<ImmersivePresence>,
-    /// 7.X channel layout (Table 88 ch_mode 5..=10 + `add_ch_base`) of
-    /// the first channel-coded substream, for both the v0/v1
-    /// `ac4_substream_info()` and the v2 `ac4_substream_info_chan()`
-    /// paths. `None` when that substream is not a 7.0 / 7.1 one.
     pub seven_x_layout: Option<SevenXLayout>,
+    pub first_chan_substream_index: Option<u32>,
+    pub first_chan_b_iframe: Option<bool>,
 }
 
 /// Parsed `oamd_substream_info(b_substreams_present)`
@@ -500,9 +498,8 @@ pub struct PresentationInfo {
     /// sf_multiplier — 0 => base rate, 1 => 96 kHz, 2 => 192 kHz
     /// (only set when fs_index == 1).
     pub sf_multiplier: u32,
-    /// 7.X channel layout of the first substream when its
-    /// `channel_mode` is one of the Table 88 7.0 / 7.1 codes.
     pub seven_x_layout: Option<SevenXLayout>,
+    pub first_substream_index: Option<u32>,
 }
 
 /// Parse the raw AC-4 frame element starting at the TOC.
@@ -577,15 +574,14 @@ pub fn parse_ac4_toc(bytes: &[u8]) -> Result<Ac4FrameInfo> {
     let mut first_chan_mode = None;
     let mut immersive_presence = None;
     let mut seven_x_layout = None;
+    let mut first_chan_substream_index = None;
+    let mut first_chan_b_iframe = None;
     if bitstream_version <= 1 {
         for _ in 0..n_presentations {
             let pi = parse_presentation_info(&mut br, fs_index, frame_rate_index)?;
             presentations.push(pi);
         }
     } else {
-        // §6.2.1.1: optional `b_program_id` block (short_program_id +
-        // optional 128-bit program_uuid) precedes the per-presentation
-        // loop on bitstream_version >= 2.
         let b_program_id = br.read_bit()?;
         if b_program_id {
             let _short_program_id = br.read_u32(16)?;
@@ -601,11 +597,6 @@ pub fn parse_ac4_toc(bytes: &[u8]) -> Result<Ac4FrameInfo> {
             total_n_substream_groups += n_sg;
             presentations.push(pi);
         }
-        // §6.3.2.5 ac4_substream_group_info() loop. The walker returns
-        // the first substream's `(channels, sf_multiplier)` so we can
-        // back-fill the leading presentation's `channels` field — for
-        // single-substream-group v2 frames this is the only path the
-        // channel count comes through.
         let mut first_group_channels: u16 = 0;
         let mut first_group_sf_mul: u32 = 0;
         for j in 0..total_n_substream_groups {
@@ -617,10 +608,22 @@ pub fn parse_ac4_toc(bytes: &[u8]) -> Result<Ac4FrameInfo> {
                 first_chan_mode = g.first_chan_mode;
                 immersive_presence = g.first_immersive_presence;
                 seven_x_layout = g.first_seven_x_layout;
+                first_chan_substream_index = g.first_substream_index;
+                first_chan_b_iframe = g.first_b_audio_ndot;
             }
             ajoc_substreams.extend(g.ajoc);
             obj_substreams.extend(g.objs);
             oamd_substreams.extend(g.oamd);
+        }
+        let is_ims = presentations.first().is_some_and(|p| p.version == 2);
+        if is_ims && first_chan_mode.is_some_and(|m| m.ch_mode == 5 || m.ch_mode == 6) {
+            first_group_channels = 2;
+            first_chan_mode = Some(ChannelModeDesc {
+                ch_mode: 1,
+                channels: 2,
+                bits: first_chan_mode.map_or(7, |m| m.bits),
+            });
+            seven_x_layout = None;
         }
         if let Some(p) = presentations.first_mut() {
             if p.channels == 0 {
@@ -632,15 +635,11 @@ pub fn parse_ac4_toc(bytes: &[u8]) -> Result<Ac4FrameInfo> {
         }
     }
 
-    // substream_index_table().
     let (n_substreams, substream_sizes) = parse_substream_index_table(&mut br)?;
 
-    // Byte-align at the end of ac4_toc().
     br.align_to_byte();
     let toc_size = br.byte_position() as u32;
 
-    // Derive effective sample rate: pick the first presentation's
-    // sf_multiplier if present, otherwise fall back to the base rate.
     let base_sr = base_sample_rate(fs_index);
     let sf_mul = presentations.first().map(|p| p.sf_multiplier).unwrap_or(0);
     let sample_rate = match (fs_index, sf_mul) {
@@ -651,6 +650,9 @@ pub fn parse_ac4_toc(bytes: &[u8]) -> Result<Ac4FrameInfo> {
     let channels = presentations.first().map(|p| p.channels).unwrap_or(0);
     if bitstream_version <= 1 {
         seven_x_layout = presentations.first().and_then(|p| p.seven_x_layout);
+        first_chan_substream_index = presentations
+            .first()
+            .and_then(|p| p.first_substream_index);
     }
 
     let (fps_milli, frame_length) = frame_rate_entry(frame_rate_index, fs_index);
@@ -679,6 +681,8 @@ pub fn parse_ac4_toc(bytes: &[u8]) -> Result<Ac4FrameInfo> {
         first_chan_mode,
         immersive_presence,
         seven_x_layout,
+        first_chan_substream_index,
+        first_chan_b_iframe,
     })
 }
 
@@ -844,16 +848,18 @@ fn parse_substream_info(
             b_iframe = f;
         }
     }
-    // substream_index (2 bits + optional variable_bits(2)).
-    let si = br.read_u32(2)?;
+    let mut si = br.read_u32(2)?;
     if si == 3 {
-        let _ = variable_bits(br, 2)?;
+        si = si
+            .checked_add(variable_bits(br, 2)?)
+            .ok_or_else(|| Error::invalid("ac4: substream_index overflow"))?;
     }
     Ok(SubstreamInfo {
         channels: channels as u16,
         sf_multiplier,
         b_iframe,
         seven_x_layout,
+        substream_index: si,
     })
 }
 
@@ -862,6 +868,7 @@ struct SubstreamInfo {
     sf_multiplier: u32,
     b_iframe: bool,
     seven_x_layout: Option<SevenXLayout>,
+    substream_index: u32,
 }
 
 fn parse_content_type(br: &mut BitReader<'_>) -> Result<()> {
@@ -954,19 +961,19 @@ fn parse_presentation_info(
             info.sf_multiplier = si.sf_multiplier;
             info.b_iframe = si.b_iframe;
             info.seven_x_layout = si.seven_x_layout;
+            info.first_substream_index = Some(si.substream_index);
             info.n_substream_info = 1;
         } else {
             let _b_hsf_ext = br.read_bit()?;
             let b_hsf_ext = _b_hsf_ext;
             match presentation_config {
                 0..=2 => {
-                    // Three variants that share the same layout: main/ME +
-                    // optional HSF + secondary stream.
                     let first = parse_substream_info(br, fs_index, frame_rate_index)?;
                     info.channels = first.channels;
                     info.sf_multiplier = first.sf_multiplier;
                     info.b_iframe = first.b_iframe;
                     info.seven_x_layout = first.seven_x_layout;
+                    info.first_substream_index = Some(first.substream_index);
                     info.n_substream_info = 1;
                     if b_hsf_ext {
                         parse_hsf_ext_substream_info(br)?;
@@ -981,6 +988,7 @@ fn parse_presentation_info(
                     info.sf_multiplier = first.sf_multiplier;
                     info.b_iframe = first.b_iframe;
                     info.seven_x_layout = first.seven_x_layout;
+                    info.first_substream_index = Some(first.substream_index);
                     info.n_substream_info = 1;
                     if b_hsf_ext {
                         parse_hsf_ext_substream_info(br)?;
@@ -996,6 +1004,7 @@ fn parse_presentation_info(
                     info.sf_multiplier = first.sf_multiplier;
                     info.b_iframe = first.b_iframe;
                     info.seven_x_layout = first.seven_x_layout;
+                    info.first_substream_index = Some(first.substream_index);
                     info.n_substream_info = 1;
                     if b_hsf_ext {
                         parse_hsf_ext_substream_info(br)?;
@@ -1236,6 +1245,8 @@ fn parse_substream_group_info(
                 summary.first_chan_mode = Some(chan.mode);
                 summary.first_immersive_presence = chan.immersive_presence;
                 summary.first_seven_x_layout = chan.seven_x_layout;
+                summary.first_substream_index = chan.substream_index;
+                summary.first_b_audio_ndot = Some(chan.b_audio_ndot);
             }
             if b_hsf_ext && b_substreams_present {
                 let si = br.read_u32(2)?;
@@ -1354,12 +1365,17 @@ fn parse_substream_info_chan(
             b_audio_ndot = f;
         }
     }
-    if b_substreams_present {
-        let si = br.read_u32(2)?;
+    let substream_index = if b_substreams_present {
+        let mut si = br.read_u32(2)?;
         if si == 3 {
-            let _ = variable_bits(br, 2)?;
+            si = si
+                .checked_add(variable_bits(br, 2)?)
+                .ok_or_else(|| Error::invalid("ac4: substream_index overflow"))?;
         }
-    }
+        Some(si)
+    } else {
+        None
+    };
     Ok(SubstreamInfoChan {
         mode,
         channels: mode.channels as u16,
@@ -1367,6 +1383,7 @@ fn parse_substream_info_chan(
         immersive_presence,
         b_audio_ndot,
         seven_x_layout: SevenXLayout::from_ch_mode(mode.ch_mode, add_ch_base),
+        substream_index,
     })
 }
 
@@ -1393,6 +1410,7 @@ struct SubstreamInfoChan {
     immersive_presence: Option<ImmersivePresence>,
     b_audio_ndot: bool,
     seven_x_layout: Option<SevenXLayout>,
+    substream_index: Option<u32>,
 }
 
 impl Default for SubstreamInfoChan {
@@ -1408,6 +1426,7 @@ impl Default for SubstreamInfoChan {
             immersive_presence: None,
             b_audio_ndot: false,
             seven_x_layout: None,
+            substream_index: None,
         }
     }
 }
@@ -1419,6 +1438,8 @@ struct SubstreamGroupSummary {
     first_chan_mode: Option<ChannelModeDesc>,
     first_immersive_presence: Option<ImmersivePresence>,
     first_seven_x_layout: Option<SevenXLayout>,
+    first_substream_index: Option<u32>,
+    first_b_audio_ndot: Option<bool>,
     ajoc: Vec<AjocSubstreamInfo>,
     objs: Vec<ObjSubstreamInfo>,
     oamd: Vec<OamdSubstreamInfoDesc>,

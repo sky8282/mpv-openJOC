@@ -38,6 +38,7 @@ const SCENE_FLOATS: usize = 64;
 const AC4_MAX_CHANNELS: usize = 32;
 const AC4_MAX_OBJECTS: usize = 31;
 const AC4_SCENE_V3_FLOATS: usize = 128;
+const AC4_SCENE_FLAG_NON_SPATIAL: u32 = 1 << 5;
 const HEAD_TRACK_OFF: u32 = 0;
 const HEAD_TRACK_AIRPODS: u32 = 2;
 const ENGINE_AUTO: u32 = 0;
@@ -1402,6 +1403,7 @@ impl Ac4SpatialRenderer {
             height: self.controls.height as f32,
             gain_db,
             speaker_count: self.layout.channels.min(16) as u32,
+            spatial_mode: None,
         }
     }
 
@@ -1955,6 +1957,7 @@ struct Ac4Decoded {
     height: f32,
     gain_db: f32,
     speaker_count: u32,
+    spatial_mode: Option<bool>,
 }
 
 fn ingest_frame(
@@ -1968,6 +1971,7 @@ fn ingest_frame(
     chmap: &mut String,
     pcm: &mut Vec<f32>,
     scenes: &mut Vec<(usize, [f32; AC4_SCENE_V3_FLOATS], Ac4SceneMeta)>,
+    spatial_mode: &mut Option<bool>,
 ) {
     if let Some(info) = dec.last_info.as_ref() {
         if info.sample_rate > 0 {
@@ -1975,6 +1979,7 @@ fn ingest_frame(
         }
     }
     if let Some(scene) = dec.take_last_ajoc_scene() {
+        *spatial_mode = Some(true);
         if scene.sample_rate > 0 {
             *sample_rate = scene.sample_rate;
         }
@@ -2014,6 +2019,7 @@ fn ingest_frame(
     if ch == 0 {
         return;
     }
+    *spatial_mode = Some(false);
     if ch != *channels {
         pcm.clear();
         scenes.clear();
@@ -2042,6 +2048,7 @@ fn drain_worker(
 ) -> Result<Ac4Decoded, String> {
     let mut pcm = Vec::new();
     let mut scenes = Vec::new();
+    let mut spatial_mode = None;
     loop {
         match dec.receive_frame() {
             Ok(Frame::Audio(af)) => {
@@ -2056,6 +2063,7 @@ fn drain_worker(
                     chmap,
                     &mut pcm,
                     &mut scenes,
+                    &mut spatial_mode,
                 );
             }
             Ok(_) => {}
@@ -2072,6 +2080,7 @@ fn drain_worker(
                 );
                 decoded.pcm = pcm;
                 decoded.scenes = scenes;
+                decoded.spatial_mode = spatial_mode;
                 return Ok(decoded);
             }
             Err(err) => return Err(err.to_string()),
@@ -2110,6 +2119,8 @@ pub struct Ac4Stream {
     last_height: f32,
     last_gain_db: f32,
     last_speaker_count: u32,
+    non_spatial: bool,
+    non_spatial_emit_cooldown: u32,
 }
 
 impl Ac4Stream {
@@ -2299,6 +2310,8 @@ impl Ac4Stream {
                     last_height: init.height,
                     last_gain_db: init.gain_db,
                     last_speaker_count: init.speaker_count,
+                    non_spatial: false,
+                    non_spatial_emit_cooldown: 0,
                 })
             }
             Ok(Err(e)) => Err(e),
@@ -2309,6 +2322,19 @@ impl Ac4Stream {
     fn apply_decoded(&mut self, decoded: Ac4Decoded) {
         if decoded.sample_rate > 0 {
             self.sample_rate = decoded.sample_rate;
+        }
+        match decoded.spatial_mode {
+            Some(true) => {
+                self.non_spatial = false;
+                self.non_spatial_emit_cooldown = 0;
+            }
+            Some(false) => {
+                if !self.non_spatial {
+                    self.non_spatial = true;
+                    self.non_spatial_emit_cooldown = 0;
+                }
+            }
+            None => {}
         }
         self.non_finite_samples = decoded.non_finite_samples;
         self.concealed_frames = decoded.concealed_frames;
@@ -2396,6 +2422,8 @@ impl Ac4Stream {
         self.ready_scene = None;
         self.non_finite_samples = 0;
         self.concealed_frames = 0;
+        self.non_spatial = false;
+        self.non_spatial_emit_cooldown = 0;
     }
 
     fn buffered_frames(&self) -> usize {
@@ -2876,7 +2904,75 @@ pub unsafe extern "C" fn ac4_pack_scene(
         return report_ac4("scene output buffer too small");
     }
     let Some(entry) = stream.ready_scene.take() else {
-        return 0;
+        if !stream.non_spatial {
+            return 0;
+        }
+        if stream.non_spatial_emit_cooldown > 0 {
+            stream.non_spatial_emit_cooldown -= 1;
+            return 0;
+        }
+        stream.non_spatial_emit_cooldown = 32;
+        let dst = std::slice::from_raw_parts_mut(out_buf, out_cap);
+        let scene = [0.0f32; AC4_SCENE_V3_FLOATS];
+        let ext = SceneExtPayload {
+            frame_id: 0,
+            scene_epoch: stream.scene_epoch,
+            control_seq,
+            presentation_id: -1,
+            substream_id: 0,
+            sequence: 0,
+            source_object_count: 0,
+            visible_object_count: 0,
+            delay_samples: 0,
+            buffered_samples: stream.buffered_frames() as u32,
+            sample_rate: stream.sample_rate,
+            block_samples: 0,
+            non_finite_samples: 0,
+            dropped_or_concealed: 0,
+            head_mode: stream.last_head_mode,
+            recenter_seq: stream.last_recenter_seq,
+            hrtf_sample_rate: stream.hrtf_sample_rate,
+            hrtf_taps: stream.hrtf_taps,
+            speaker_count: 0,
+            effective_pose: stream.last_effective_pose,
+            requested_pose: stream.last_requested_pose,
+            ref_pose: stream.last_ref_pose,
+            focus: stream.last_focus,
+            height: stream.last_height,
+            gain_db: stream.last_gain_db,
+            speaker_rms: [0.0; 16],
+            hrtf_name: &stream.hrtf_name,
+        };
+        let flags = AC4_SCENE_FLAG_NON_SPATIAL
+            | if binaural != 0 {
+                JOC_SCENE_FLAG_BINAURAL
+            } else {
+                0
+            };
+        let Some(written) = pack_scene_v2_ext(dst, flags, profile, pts, 0, &scene, &ext) else {
+            return report_ac4("scene pack failed");
+        };
+        if !out_meta.is_null() {
+            *out_meta = JocSceneMeta {
+                frame_id: 0,
+                scene_epoch: ext.scene_epoch,
+                confirmed: 0,
+                presentation_id: -1,
+                substream_id: 0,
+                sequence: 0,
+                source_object_count: 0,
+                visible_object_count: 0,
+                delay_samples: 0,
+                buffered_samples: ext.buffered_samples,
+                sample_rate: ext.sample_rate,
+                block_samples: 0,
+                non_finite_samples: 0,
+                dropped_or_concealed: 0,
+                hrtf_fallback: 0,
+                speaker_count: 0,
+            };
+        }
+        return written as i32;
     };
     let dst = std::slice::from_raw_parts_mut(out_buf, out_cap);
     let buffered = stream.buffered_frames() as u32;

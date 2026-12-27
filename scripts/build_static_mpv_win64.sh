@@ -54,7 +54,12 @@ fix_pc_paths() {
         [ -f "$pc" ] || continue
         local tmp="$pc.tmp"
         while IFS= read -r line || [ -n "$line" ]; do
-            printf '%s\n' "${line//$PREFIX/$PREFIX_WIN}"
+            line="${line//$PREFIX/$PREFIX_WIN}"
+            while [[ "$line" == *" -latomic "* ]]; do
+                line="${line// -latomic / }"
+            done
+            line="${line% -latomic}"
+            printf '%s\n' "$line"
         done < "$pc" > "$tmp"
         mv -f "$tmp" "$pc"
     done
@@ -320,8 +325,8 @@ EOF
 fi
 
 find "$PREFIX/lib" \( -name "*.dll" -o -name "*.dll.a" \) -delete
+fix_pc_paths
 
-# 10. 编译单文件 mpv.exe (+ mpv.com)
 echo "=== 编译单文件 mpv.exe ==="
 MPV_BUILD="$WORK_DIR/mpv-build-static"
 MPV_BUILD_WIN="$WORK_DIR_WIN/mpv-build-static"
@@ -334,7 +339,15 @@ if [ -f "$OPT_FILE" ] && grep -Eq "option\('joc'" "$OPT_FILE"; then
     JOC_EXTRA_ARGS+=("-Djoc=enabled")
 fi
 
-export LDFLAGS="-L$PREFIX_WIN/lib -static -static-libgcc -static-libstdc++"
+EXTRA_LDFLAGS=""
+if [ ! -f "$(gcc -print-file-name=libatomic.a)" ]; then
+    mkdir -p "$WORK_DIR/dummy-lib"
+    rm -f "$WORK_DIR/dummy-lib/libatomic.a"
+    ar rcs "$WORK_DIR/dummy-lib/libatomic.a"
+    EXTRA_LDFLAGS=" -L$WORK_DIR_WIN/dummy-lib"
+fi
+
+export LDFLAGS="-L$PREFIX_WIN/lib${EXTRA_LDFLAGS} -static -static-libgcc -static-libstdc++"
 
 meson setup "$MPV_BUILD_WIN" "$MPV_SRC_WIN" \
     --buildtype=release \

@@ -305,7 +305,27 @@ if [ -f "$OPT_FILE" ] && grep -Eq "option\('joc'" "$OPT_FILE"; then
 fi
 
 MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "${ARCH}-linux-gnu")"
-export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:/usr/lib/${MULTIARCH}/pkgconfig:/usr/share/pkgconfig"
+OVERRIDE_PC_DIR="$WORK_DIR/override-pkgconfig"
+mkdir -p "$OVERRIDE_PC_DIR"
+XPRESENT_A="/usr/lib/${MULTIARCH}/libXpresent.a"
+if [ ! -f "$XPRESENT_A" ]; then
+    echo "错误: 未找到静态库 $XPRESENT_A" >&2
+    exit 1
+fi
+XPRESENT_VER="$(PKG_CONFIG_LIBDIR="/usr/lib/${MULTIARCH}/pkgconfig:/usr/share/pkgconfig" pkg-config --modversion xpresent 2>/dev/null || echo "1.0.0")"
+cat > "$OVERRIDE_PC_DIR/xpresent.pc" <<EOF
+prefix=/usr
+exec_prefix=\${prefix}
+libdir=/usr/lib/${MULTIARCH}
+includedir=\${prefix}/include
+
+Name: Xpresent
+Description: X Present Library (static)
+Version: ${XPRESENT_VER}
+Libs: ${XPRESENT_A} -lXext -lX11
+Cflags: -I\${includedir}
+EOF
+export PKG_CONFIG_LIBDIR="$OVERRIDE_PC_DIR:$PREFIX/lib/pkgconfig:/usr/lib/${MULTIARCH}/pkgconfig:/usr/share/pkgconfig"
 
 REAL_PKG_CONFIG="$(command -v pkg-config)"
 cat > "$WORK_DIR/pkg-config-hybrid" <<EOF
@@ -341,12 +361,9 @@ meson setup "$MPV_BUILD" "$MPV_SRC" \
     -Dlibmpv=false \
     -Dalsa=enabled \
     -Dpulse=enabled \
-    -Dpipewire=enabled \
     -Dx11=enabled \
     -Dgl=enabled \
     -Dgl-x11=enabled \
-    -Degl=enabled \
-    -Degl-x11=enabled \
     -Dlua=lua52 \
     -Diconv=enabled \
     -Dzlib=enabled \
@@ -369,9 +386,9 @@ LDD_OUT=$(ldd "$OUT_BIN")
 echo "$LDD_OUT"
 
 echo "=== 验证媒体/空间核心库无动态残留 ==="
-BAD_DEPS=$(echo "$LDD_OUT" | grep -E 'lib(avcodec|avformat|avfilter|avutil|swresample|swscale|placebo|ass|harfbuzz|fribidi|freetype|lua|joc_native|ssl|crypto|z)\.' || true)
+BAD_DEPS=$(echo "$LDD_OUT" | grep -E 'lib(avcodec|avformat|avfilter|avutil|swresample|swscale|placebo|ass|harfbuzz|fribidi|freetype|lua|joc_native|ssl|crypto|z|Xpresent|EGL|pipewire-0\.3)\.' || true)
 if [ -z "$BAD_DEPS" ]; then
-    echo "通过：FFmpeg / libplacebo / libass / OpenSSL / Lua / joc_native 均已静态内置！"
+    echo "通过：核心媒体库及 libXpresent 均已静态内置，无 libEGL / libpipewire 动态依赖！"
 else
     echo "警告：检测到未静态链接的媒体库："
     echo "$BAD_DEPS"

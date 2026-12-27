@@ -246,14 +246,12 @@ jobs:
             python3-pip \
             libasound2-dev \
             libpulse-dev \
-            libpipewire-0.3-dev \
             libx11-dev \
             libxext-dev \
             libxrandr-dev \
             libxss-dev \
             libxpresent-dev \
             libgl-dev \
-            libegl-dev \
             $EXTRA_PKGS
 
           python3 -m venv /tmp/mpv-build-tools

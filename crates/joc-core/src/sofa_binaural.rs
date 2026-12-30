@@ -32,15 +32,11 @@ const ROOM_CALIBRATION: f64 = 1.4;
 const LATE_SEND: [f64; 3] = [0.06, 0.16, 0.28];
 const AIR: f64 = 0.002;
 
+#[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Complex {
     pub re: f64,
     pub im: f64,
-}
-
-#[inline]
-fn add(a: Complex, b: Complex) -> Complex {
-    Complex { re: a.re + b.re, im: a.im + b.im }
 }
 
 #[inline]
@@ -100,22 +96,48 @@ impl Fft128 {
     }
 
     fn butterflies(&self, data: &mut [Complex; FFT_SIZE]) {
-        let mut stage = 0usize;
-        let mut length = 2usize;
+        let mut start = 0usize;
+        while start < FFT_SIZE {
+            let a = data[start];
+            let b = data[start + 1];
+            data[start] = Complex { re: a.re + b.re, im: a.im + b.im };
+            data[start + 1] = Complex { re: a.re - b.re, im: a.im - b.im };
+            start += 2;
+        }
+        start = 0;
+        while start < FFT_SIZE {
+            let a0 = data[start];
+            let b0 = data[start + 2];
+            data[start] = Complex { re: a0.re + b0.re, im: a0.im + b0.im };
+            data[start + 2] = Complex { re: a0.re - b0.re, im: a0.im - b0.im };
+            let a1 = data[start + 1];
+            let raw = data[start + 3];
+            let b1 = Complex { re: raw.im, im: -raw.re };
+            data[start + 1] = Complex { re: a1.re + b1.re, im: a1.im + b1.im };
+            data[start + 3] = Complex { re: a1.re - b1.re, im: a1.im - b1.im };
+            start += 4;
+        }
+        let mut stage = 2usize;
+        let mut length = 8usize;
         while length <= FFT_SIZE {
+            let half = length >> 1;
             let table = &self.stage_twiddle[self.stage_begin[stage]..];
-            let mut start = 0usize;
-            while start < FFT_SIZE {
-                for offset in 0..length / 2 {
-                    let even = data[start + offset];
-                    let odd = mul(data[start + offset + length / 2], table[offset]);
-                    data[start + offset] = add(even, odd);
-                    data[start + offset + length / 2] = Complex {
+            let mut s = 0usize;
+            while s < FFT_SIZE {
+                let even0 = data[s];
+                let odd0 = data[s + half];
+                data[s] = Complex { re: even0.re + odd0.re, im: even0.im + odd0.im };
+                data[s + half] = Complex { re: even0.re - odd0.re, im: even0.im - odd0.im };
+                for offset in 1..half {
+                    let even = data[s + offset];
+                    let odd = mul(data[s + offset + half], table[offset]);
+                    data[s + offset] = Complex { re: even.re + odd.re, im: even.im + odd.im };
+                    data[s + offset + half] = Complex {
                         re: even.re - odd.re,
                         im: even.im - odd.im,
                     };
                 }
-                start += length;
+                s += length;
             }
             length <<= 1;
             stage += 1;
@@ -178,36 +200,59 @@ impl QmfAnalysis {
             }
         }
         for slot in 0..slots {
+            let s0 = 9 + slot;
             for channel in 0..CHANNELS {
-                let mut even_fft = [Complex::default(); FFT_SIZE];
-                let mut odd_fft = [Complex::default(); FFT_SIZE];
+                let mut combined = [Complex::default(); FFT_SIZE];
                 let perm = &self.fft;
-                for p in QMF..FFT_SIZE {
-                    even_fft[perm.permuted(p)] = Complex::default();
-                    odd_fft[perm.permuted(p)] = Complex::default();
-                }
+                let mut non_zero = false;
+                let r0 = &self.joined[s0][channel];
+                let r1 = &self.joined[s0 - 1][channel];
+                let r2 = &self.joined[s0 - 2][channel];
+                let r3 = &self.joined[s0 - 3][channel];
+                let r4 = &self.joined[s0 - 4][channel];
+                let r5 = &self.joined[s0 - 5][channel];
+                let r6 = &self.joined[s0 - 6][channel];
+                let r7 = &self.joined[s0 - 7][channel];
+                let r8 = &self.joined[s0 - 8][channel];
+                let r9 = &self.joined[s0 - 9][channel];
                 for p in 0..QMF {
-                    let mut even_re = 0.0;
-                    let mut odd_re = 0.0;
-                    for lag in 0..5 {
-                        even_re += self.joined[9 + slot - 2 * lag][channel][p] * self.coeff[p][2 * lag];
+                    let c = &self.coeff[p];
+                    let even_re = r0[p] * c[0]
+                        + r2[p] * c[2]
+                        + r4[p] * c[4]
+                        + r6[p] * c[6]
+                        + r8[p] * c[8];
+                    let odd_re = r1[p] * c[1]
+                        + r3[p] * c[3]
+                        + r5[p] * c[5]
+                        + r7[p] * c[7]
+                        + r9[p] * c[9];
+                    if even_re != 0.0 || odd_re != 0.0 {
+                        non_zero = true;
+                        let pc = self.pre_cos[p];
+                        let ps = self.pre_sin[p];
+                        combined[perm.permuted(p)] = Complex {
+                            re: even_re * pc - odd_re * ps,
+                            im: even_re * ps + odd_re * pc,
+                        };
                     }
-                    for lag in 0..5 {
-                        odd_re +=
-                            self.joined[9 + slot - (2 * lag + 1)][channel][p] * self.coeff[p][2 * lag + 1];
-                    }
-                    even_fft[perm.permuted(p)] =
-                        Complex { re: even_re * self.pre_cos[p], im: even_re * self.pre_sin[p] };
-                    odd_fft[perm.permuted(p)] =
-                        Complex { re: odd_re * self.pre_cos[p], im: odd_re * self.pre_sin[p] };
                 }
-                self.fft.butterflies(&mut even_fft);
-                self.fft.butterflies(&mut odd_fft);
                 let base = (slot * CHANNELS + channel) * QMF;
+                if !non_zero {
+                    output[base..base + QMF].fill(Complex::default());
+                    continue;
+                }
+                self.fft.butterflies(&mut combined);
                 for b in 0..QMF {
+                    let sum = if b & 1 == 0 {
+                        let z1 = combined[FFT_SIZE - 1 - b];
+                        Complex { re: z1.im, im: z1.re }
+                    } else {
+                        let z0 = combined[b];
+                        Complex { re: z0.im, im: -z0.re }
+                    };
                     let post = Complex { re: self.post_cos[b], im: self.post_sin[b] };
-                    let even_post = Complex { re: 0.0, im: if b % 2 == 0 { 1.0 } else { -1.0 } };
-                    output[base + b] = mul(post, add(odd_fft[b], mul(even_fft[b], even_post)));
+                    output[base + b] = mul(post, sum);
                 }
             }
         }
@@ -301,16 +346,7 @@ impl HybridAnalysis {
                     }
                 }
                 let mut joined = [0.0f64; 32];
-                for term in 0..78 {
-                    let value = staged[term];
-                    if value == 0.0 {
-                        continue;
-                    }
-                    let weights = &self.low_by_term[term * 32..term * 32 + 32];
-                    for out in 0..32 {
-                        joined[out] += value * weights[out];
-                    }
-                }
+                hybrid_dot_78x32(&staged, &self.low_by_term, &mut joined);
                 let base = (slot * CHANNELS + channel) * HYBRID;
                 for hb in 0..16 {
                     output[base + hb] = Complex { re: joined[hb * 2], im: joined[hb * 2 + 1] };
@@ -447,27 +483,22 @@ impl QmfSynthesis {
             let channel = row % 2;
             let source = &self.flat[slot][channel];
             for b in 0..QMF {
-                let table = &self.basis_by_tap[b * FFT_SIZE * RANK..];
-                for r in 0..RANK {
-                    let mut sum = 0.0;
-                    for tap in 0..FFT_SIZE {
-                        sum += source[tap] * table[tap * RANK + r];
-                    }
-                    self.joined[9 + slot][channel][b][r] = sum;
-                }
+                let table = &self.basis_by_tap[b * FFT_SIZE * RANK..(b + 1) * FFT_SIZE * RANK];
+                qmf_synth_dot_128x4(source, table, &mut self.joined[9 + slot][channel][b]);
             }
         }
-        output[..slots * 2 * QMF].fill(0.0);
-        for lag in 0..10 {
-            for slot in 0..slots {
-                let source_slot = 9 + slot - lag;
-                for channel in 0..2 {
+        for slot in 0..slots {
+            for channel in 0..2 {
+                let out_slice =
+                    &mut output[(slot * 2 + channel) * QMF..(slot * 2 + channel + 1) * QMF];
+                out_slice.fill(0.0);
+                for lag in 0..10 {
+                    let src_slot = &self.joined[9 + slot - lag][channel];
                     for b in 0..QMF {
-                        let mut sum = 0.0;
-                        for r in 0..RANK {
-                            sum += self.joined[source_slot][channel][b][r] * self.taps[b][lag][r];
-                        }
-                        output[(slot * 2 + channel) * QMF + b] += sum;
+                        let s = &src_slot[b];
+                        let t = &self.taps[b][lag];
+                        out_slice[b] +=
+                            s[0] * t[0] + s[1] * t[1] + s[2] * t[2] + s[3] * t[3];
                     }
                 }
             }
@@ -896,6 +927,9 @@ impl BinauralRenderer {
             let high = self.dims[axis] - margin - self.listener[axis];
             clamped[axis] = if walk[axis].is_finite() { walk[axis].clamp(low.min(0.0), high.max(0.0)) } else { 0.0 };
         }
+        if self.head == *rotation && self.walk == clamped {
+            return;
+        }
         self.head = *rotation;
         self.head_turned = *rotation != IDENTITY;
         self.walk = clamped;
@@ -975,24 +1009,28 @@ impl BinauralRenderer {
                 && state.memo_position == *position
                 && state.memo_effective == effective
         };
+        if memo_hit {
+            return Ok(());
+        }
         let mut late_send = 0.0;
         let (direction, radius) = normalize_adm(position);
         let distance = MINIMUM_DISTANCE.max(radius * DISTANCE_M[profile as usize]);
-        if !memo_hit {
-            let paths = if special_lfe {
-                vec![self.lfe_path(effective)]
-            } else {
-                self.ordinary_paths(&direction, distance, profile as i32, effective)
-            };
+        let paths = if effective == 0.0 {
+            Vec::new()
+        } else if special_lfe {
+            vec![self.lfe_path(effective)]
+        } else {
+            self.ordinary_paths(&direction, distance, profile as i32, effective)
+        };
+        {
             let state = &mut self.sources[source];
-            state.memo_paths = paths;
+            state.memo_paths = paths.clone();
             state.memo_position = *position;
             state.memo_effective = effective;
             state.memo_profile = profile as i32;
             state.memo_special_lfe = memo_special_lfe;
             state.memo_valid = true;
         }
-        let paths = self.sources[source].memo_paths.clone();
         if !special_lfe && enabled && self.enable_late_room {
             let base = LATE_SEND[profile as usize];
             let radial = radius.max(0.0).sqrt().clamp(0.25, 1.5);
@@ -1006,7 +1044,7 @@ impl BinauralRenderer {
         } else {
             0
         };
-        if !state.target.is_empty() {
+        if state.fade_total > 0 {
             state.current = core::mem::take(&mut state.target);
         }
         if self.processed_slots == 0 || fade_slots == 0 {
@@ -1360,7 +1398,7 @@ impl BinauralRenderer {
                 for source in (0..CHANNELS).rev() {
                     let state = &mut sources[source];
                     let row = &history[source];
-                    if state.target.is_empty() {
+                    if state.fade_total == 0 {
                         Self::render_paths(
                             &mut direct[out_start..out_start + 2 * HYBRID],
                             &state.current,
@@ -1425,10 +1463,15 @@ impl BinauralRenderer {
         history_slots: u32,
         scale: f64,
     ) {
+        if paths.is_empty() || scale == 0.0 {
+            return;
+        }
+        let (out_l, out_r) = out.split_at_mut(HYBRID);
+        let slots = history_slots as i32;
+        let pos_slots = position as i32 + slots;
         for path in paths {
-            let slots = history_slots as i32;
-            let raw0 = position as i32 + slots - path.delay_slots[0];
-            let raw1 = position as i32 + slots - path.delay_slots[1];
+            let raw0 = pos_slots - path.delay_slots[0];
+            let raw1 = pos_slots - path.delay_slots[1];
             let index0 = if raw0 >= slots {
                 raw0 - slots
             } else if raw0 < 0 {
@@ -1443,18 +1486,10 @@ impl BinauralRenderer {
             } else {
                 raw1
             };
-            let h0 = &history[index0 as usize * HYBRID..];
-            let h1 = &history[index1 as usize * HYBRID..];
-            for band in 0..HYBRID {
-                let (hr0, hi0) = (h0[band].re, h0[band].im);
-                let (hr1, hi1) = (h1[band].re, h1[band].im);
-                let tap0 = path.transfer[0][band];
-                let tap1 = path.transfer[1][band];
-                out[band].re += hr0 * tap0.re * scale - hi0 * tap0.im * scale;
-                out[band].im += hr0 * tap0.im * scale + hi0 * tap0.re * scale;
-                out[HYBRID + band].re += hr1 * tap1.re * scale - hi1 * tap1.im * scale;
-                out[HYBRID + band].im += hr1 * tap1.im * scale + hi1 * tap1.re * scale;
-            }
+            let h0 = &history[index0 as usize * HYBRID..(index0 as usize + 1) * HYBRID];
+            let h1 = &history[index1 as usize * HYBRID..(index1 as usize + 1) * HYBRID];
+            accumulate_path_ear(out_l, h0, &path.transfer[0], scale);
+            accumulate_path_ear(out_r, h1, &path.transfer[1], scale);
         }
     }
 
@@ -1476,6 +1511,381 @@ impl BinauralRenderer {
         self.allpass_positions[line] = position;
     }
 
+}
+
+fn hybrid_dot_78x32(staged: &[f64; 78], weights: &[f64; 78 * 32], joined: &mut [f64; 32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[allow(unsafe_code)]
+        unsafe {
+            hybrid_dot_78x32_neon(staged, weights, joined);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            #[allow(unsafe_code)]
+            unsafe {
+                hybrid_dot_78x32_avx2(staged, weights, joined);
+            }
+            return;
+        }
+        for term in 0..78 {
+            let value = staged[term];
+            if value == 0.0 {
+                continue;
+            }
+            let w = &weights[term * 32..term * 32 + 32];
+            for out in 0..32 {
+                joined[out] += value * w[out];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn hybrid_dot_78x32_neon(
+    staged: &[f64; 78],
+    weights: &[f64; 78 * 32],
+    joined: &mut [f64; 32],
+) {
+    use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+    let mut a0 = vdupq_n_f64(0.0);
+    let mut a1 = vdupq_n_f64(0.0);
+    let mut a2 = vdupq_n_f64(0.0);
+    let mut a3 = vdupq_n_f64(0.0);
+    let mut a4 = vdupq_n_f64(0.0);
+    let mut a5 = vdupq_n_f64(0.0);
+    let mut a6 = vdupq_n_f64(0.0);
+    let mut a7 = vdupq_n_f64(0.0);
+    let mut a8 = vdupq_n_f64(0.0);
+    let mut a9 = vdupq_n_f64(0.0);
+    let mut a10 = vdupq_n_f64(0.0);
+    let mut a11 = vdupq_n_f64(0.0);
+    let mut a12 = vdupq_n_f64(0.0);
+    let mut a13 = vdupq_n_f64(0.0);
+    let mut a14 = vdupq_n_f64(0.0);
+    let mut a15 = vdupq_n_f64(0.0);
+    let w_base = weights.as_ptr();
+    for term in 0..78 {
+        let value = staged[term];
+        if value == 0.0 {
+            continue;
+        }
+        let v = vdupq_n_f64(value);
+        let wp = w_base.add(term * 32);
+        a0 = vfmaq_f64(a0, vld1q_f64(wp), v);
+        a1 = vfmaq_f64(a1, vld1q_f64(wp.add(2)), v);
+        a2 = vfmaq_f64(a2, vld1q_f64(wp.add(4)), v);
+        a3 = vfmaq_f64(a3, vld1q_f64(wp.add(6)), v);
+        a4 = vfmaq_f64(a4, vld1q_f64(wp.add(8)), v);
+        a5 = vfmaq_f64(a5, vld1q_f64(wp.add(10)), v);
+        a6 = vfmaq_f64(a6, vld1q_f64(wp.add(12)), v);
+        a7 = vfmaq_f64(a7, vld1q_f64(wp.add(14)), v);
+        a8 = vfmaq_f64(a8, vld1q_f64(wp.add(16)), v);
+        a9 = vfmaq_f64(a9, vld1q_f64(wp.add(18)), v);
+        a10 = vfmaq_f64(a10, vld1q_f64(wp.add(20)), v);
+        a11 = vfmaq_f64(a11, vld1q_f64(wp.add(22)), v);
+        a12 = vfmaq_f64(a12, vld1q_f64(wp.add(24)), v);
+        a13 = vfmaq_f64(a13, vld1q_f64(wp.add(26)), v);
+        a14 = vfmaq_f64(a14, vld1q_f64(wp.add(28)), v);
+        a15 = vfmaq_f64(a15, vld1q_f64(wp.add(30)), v);
+    }
+    let out = joined.as_mut_ptr();
+    vst1q_f64(out, a0);
+    vst1q_f64(out.add(2), a1);
+    vst1q_f64(out.add(4), a2);
+    vst1q_f64(out.add(6), a3);
+    vst1q_f64(out.add(8), a4);
+    vst1q_f64(out.add(10), a5);
+    vst1q_f64(out.add(12), a6);
+    vst1q_f64(out.add(14), a7);
+    vst1q_f64(out.add(16), a8);
+    vst1q_f64(out.add(18), a9);
+    vst1q_f64(out.add(20), a10);
+    vst1q_f64(out.add(22), a11);
+    vst1q_f64(out.add(24), a12);
+    vst1q_f64(out.add(26), a13);
+    vst1q_f64(out.add(28), a14);
+    vst1q_f64(out.add(30), a15);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hybrid_dot_78x32_avx2(
+    staged: &[f64; 78],
+    weights: &[f64; 78 * 32],
+    joined: &mut [f64; 32],
+) {
+    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
+    let mut a0 = _mm256_setzero_pd();
+    let mut a1 = _mm256_setzero_pd();
+    let mut a2 = _mm256_setzero_pd();
+    let mut a3 = _mm256_setzero_pd();
+    let mut a4 = _mm256_setzero_pd();
+    let mut a5 = _mm256_setzero_pd();
+    let mut a6 = _mm256_setzero_pd();
+    let mut a7 = _mm256_setzero_pd();
+    let w_base = weights.as_ptr();
+    for term in 0..78 {
+        let value = staged[term];
+        if value == 0.0 {
+            continue;
+        }
+        let v = _mm256_set1_pd(value);
+        let wp = w_base.add(term * 32);
+        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(wp), v, a0);
+        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(4)), v, a1);
+        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(8)), v, a2);
+        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(12)), v, a3);
+        a4 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(16)), v, a4);
+        a5 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(20)), v, a5);
+        a6 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(24)), v, a6);
+        a7 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(28)), v, a7);
+    }
+    let out = joined.as_mut_ptr();
+    _mm256_storeu_pd(out, a0);
+    _mm256_storeu_pd(out.add(4), a1);
+    _mm256_storeu_pd(out.add(8), a2);
+    _mm256_storeu_pd(out.add(12), a3);
+    _mm256_storeu_pd(out.add(16), a4);
+    _mm256_storeu_pd(out.add(20), a5);
+    _mm256_storeu_pd(out.add(24), a6);
+    _mm256_storeu_pd(out.add(28), a7);
+}
+
+fn qmf_synth_dot_128x4(source: &[f64; FFT_SIZE], table: &[f64], out: &mut [f64; RANK]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[allow(unsafe_code)]
+        unsafe {
+            qmf_synth_dot_128x4_neon(source, table, out);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            #[allow(unsafe_code)]
+            unsafe {
+                qmf_synth_dot_128x4_avx2(source, table, out);
+            }
+            return;
+        }
+        let mut acc = [0.0f64; RANK];
+        for tap in 0..FFT_SIZE {
+            let s = source[tap];
+            let w = &table[tap * RANK..tap * RANK + RANK];
+            acc[0] += s * w[0];
+            acc[1] += s * w[1];
+            acc[2] += s * w[2];
+            acc[3] += s * w[3];
+        }
+        *out = acc;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn qmf_synth_dot_128x4_neon(
+    source: &[f64; FFT_SIZE],
+    table: &[f64],
+    out: &mut [f64; RANK],
+) {
+    use std::arch::aarch64::{vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+    let mut a0 = vdupq_n_f64(0.0);
+    let mut a1 = vdupq_n_f64(0.0);
+    let mut b0 = vdupq_n_f64(0.0);
+    let mut b1 = vdupq_n_f64(0.0);
+    let sp = source.as_ptr();
+    let tp = table.as_ptr();
+    let mut tap = 0usize;
+    while tap < FFT_SIZE {
+        let s0 = vdupq_n_f64(*sp.add(tap));
+        let s1 = vdupq_n_f64(*sp.add(tap + 1));
+        let wp = tp.add(tap * 4);
+        a0 = vfmaq_f64(a0, s0, vld1q_f64(wp));
+        a1 = vfmaq_f64(a1, s0, vld1q_f64(wp.add(2)));
+        b0 = vfmaq_f64(b0, s1, vld1q_f64(wp.add(4)));
+        b1 = vfmaq_f64(b1, s1, vld1q_f64(wp.add(6)));
+        tap += 2;
+    }
+    let op = out.as_mut_ptr();
+    vst1q_f64(op, vaddq_f64(a0, b0));
+    vst1q_f64(op.add(2), vaddq_f64(a1, b1));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn qmf_synth_dot_128x4_avx2(
+    source: &[f64; FFT_SIZE],
+    table: &[f64],
+    out: &mut [f64; RANK],
+) {
+    use std::arch::x86_64::{_mm256_add_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
+    let mut a0 = _mm256_setzero_pd();
+    let mut a1 = _mm256_setzero_pd();
+    let sp = source.as_ptr();
+    let tp = table.as_ptr();
+    let mut tap = 0usize;
+    while tap < FFT_SIZE {
+        let s0 = _mm256_set1_pd(*sp.add(tap));
+        let s1 = _mm256_set1_pd(*sp.add(tap + 1));
+        let wp = tp.add(tap * 4);
+        a0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(wp), a0);
+        a1 = _mm256_fmadd_pd(s1, _mm256_loadu_pd(wp.add(4)), a1);
+        tap += 2;
+    }
+    _mm256_storeu_pd(out.as_mut_ptr(), _mm256_add_pd(a0, a1));
+}
+
+fn accumulate_path_ear(out: &mut [Complex], hist: &[Complex], taps: &[Complex; HYBRID], scale: f64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[allow(unsafe_code)]
+        unsafe {
+            accumulate_path_ear_neon(out, hist, taps, scale);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            #[allow(unsafe_code)]
+            unsafe {
+                accumulate_path_ear_avx2(out, hist, taps, scale);
+            }
+            return;
+        }
+        if scale == 1.0 {
+            for band in 0..HYBRID {
+                let h = hist[band];
+                let t = taps[band];
+                out[band].re += h.re * t.re - h.im * t.im;
+                out[band].im += h.re * t.im + h.im * t.re;
+            }
+        } else {
+            for band in 0..HYBRID {
+                let hr = hist[band].re * scale;
+                let hi = hist[band].im * scale;
+                let t = taps[band];
+                out[band].re += hr * t.re - hi * t.im;
+                out[band].im += hr * t.im + hi * t.re;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn accumulate_path_ear_neon(
+    out: &mut [Complex],
+    hist: &[Complex],
+    taps: &[Complex; HYBRID],
+    scale: f64,
+) {
+    use std::arch::aarch64::{
+        float64x2x2_t, vdupq_n_f64, vfmaq_f64, vld2q_f64, vmulq_f64, vnegq_f64, vst2q_f64,
+    };
+    let op = out.as_mut_ptr() as *mut f64;
+    let hp = hist.as_ptr() as *const f64;
+    let tp = taps.as_ptr() as *const f64;
+    let mut b = 0usize;
+    if scale == 1.0 {
+        while b + 2 <= HYBRID {
+            let off = b * 2;
+            let o = vld2q_f64(op.add(off));
+            let h = vld2q_f64(hp.add(off));
+            let t = vld2q_f64(tp.add(off));
+            let re = vfmaq_f64(vfmaq_f64(o.0, h.0, t.0), vnegq_f64(h.1), t.1);
+            let im = vfmaq_f64(vfmaq_f64(o.1, h.0, t.1), h.1, t.0);
+            vst2q_f64(op.add(off), float64x2x2_t(re, im));
+            b += 2;
+        }
+        let h = hist[HYBRID - 1];
+        let t = taps[HYBRID - 1];
+        out[HYBRID - 1].re += h.re * t.re - h.im * t.im;
+        out[HYBRID - 1].im += h.re * t.im + h.im * t.re;
+    } else {
+        let sv = vdupq_n_f64(scale);
+        while b + 2 <= HYBRID {
+            let off = b * 2;
+            let o = vld2q_f64(op.add(off));
+            let h = vld2q_f64(hp.add(off));
+            let t = vld2q_f64(tp.add(off));
+            let hr = vmulq_f64(h.0, sv);
+            let hi = vmulq_f64(h.1, sv);
+            let re = vfmaq_f64(vfmaq_f64(o.0, hr, t.0), vnegq_f64(hi), t.1);
+            let im = vfmaq_f64(vfmaq_f64(o.1, hr, t.1), hi, t.0);
+            vst2q_f64(op.add(off), float64x2x2_t(re, im));
+            b += 2;
+        }
+        let hr = hist[HYBRID - 1].re * scale;
+        let hi = hist[HYBRID - 1].im * scale;
+        let t = taps[HYBRID - 1];
+        out[HYBRID - 1].re += hr * t.re - hi * t.im;
+        out[HYBRID - 1].im += hr * t.im + hi * t.re;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_path_ear_avx2(
+    out: &mut [Complex],
+    hist: &[Complex],
+    taps: &[Complex; HYBRID],
+    scale: f64,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_fmaddsub_pd, _mm256_loadu_pd, _mm256_movedup_pd, _mm256_mul_pd,
+        _mm256_permute_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_unpackhi_pd,
+    };
+    let op = out.as_mut_ptr() as *mut f64;
+    let hp = hist.as_ptr() as *const f64;
+    let tp = taps.as_ptr() as *const f64;
+    let mut b = 0usize;
+    if scale == 1.0 {
+        while b + 2 <= HYBRID {
+            let off = b * 2;
+            let o = _mm256_loadu_pd(op.add(off));
+            let h = _mm256_loadu_pd(hp.add(off));
+            let t = _mm256_loadu_pd(tp.add(off));
+            let h_re = _mm256_movedup_pd(h);
+            let h_im = _mm256_unpackhi_pd(h, h);
+            let t_swap = _mm256_permute_pd(t, 0x5);
+            let prod = _mm256_fmaddsub_pd(h_re, t, _mm256_mul_pd(h_im, t_swap));
+            _mm256_storeu_pd(op.add(off), _mm256_add_pd(o, prod));
+            b += 2;
+        }
+        let h = hist[HYBRID - 1];
+        let t = taps[HYBRID - 1];
+        out[HYBRID - 1].re += h.re * t.re - h.im * t.im;
+        out[HYBRID - 1].im += h.re * t.im + h.im * t.re;
+    } else {
+        let sv = _mm256_set1_pd(scale);
+        while b + 2 <= HYBRID {
+            let off = b * 2;
+            let o = _mm256_loadu_pd(op.add(off));
+            let h = _mm256_mul_pd(_mm256_loadu_pd(hp.add(off)), sv);
+            let t = _mm256_loadu_pd(tp.add(off));
+            let h_re = _mm256_movedup_pd(h);
+            let h_im = _mm256_unpackhi_pd(h, h);
+            let t_swap = _mm256_permute_pd(t, 0x5);
+            let prod = _mm256_fmaddsub_pd(h_re, t, _mm256_mul_pd(h_im, t_swap));
+            _mm256_storeu_pd(op.add(off), _mm256_add_pd(o, prod));
+            b += 2;
+        }
+        let hr = hist[HYBRID - 1].re * scale;
+        let hi = hist[HYBRID - 1].im * scale;
+        let t = taps[HYBRID - 1];
+        out[HYBRID - 1].re += hr * t.re - hi * t.im;
+        out[HYBRID - 1].im += hr * t.im + hi * t.re;
+    }
 }
 
 const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];

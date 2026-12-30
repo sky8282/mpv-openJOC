@@ -866,7 +866,7 @@ impl OpenJocBinauralStage {
         let lfe_index = preparer.lfe_channel_index().filter(|&idx| idx < ch_count);
         let lfe_delay_samples = preparer.lfe_alignment_delay_samples();
         let hrtf_taps = preparer.max_filter_taps() as u32;
-        let max_block = MAX_DYNAMIC_BINAURAL_BLOCK_SAMPLES.min(256);
+        let max_block = MAX_DYNAMIC_BINAURAL_BLOCK_SAMPLES.min(1024);
         let engine = DynamicBinauralRenderer::new(
             48_000,
             initial,
@@ -1104,7 +1104,11 @@ impl OpenJocBinauralStage {
             let chunk = (samples - offset).min(max_chunk);
             let dt_sec = chunk as f64 / sr;
             let (yaw, pitch, roll) = self.sync_orientation(controls, dt_sec);
-            let head = head_rotation(yaw, pitch, roll);
+            let head = if controls.focus > 0.0 {
+                head_rotation(yaw, pitch, roll)
+            } else {
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            };
             let inv_chunk = 1.0 / (chunk as f64);
             for c in 0..ch_count {
                 let target_w = self.channel_interaction_weight(c, &head, controls);
@@ -1130,16 +1134,27 @@ impl OpenJocBinauralStage {
                 }
                 self.prev_ch_weights[c] = target_w;
             }
-            let mut blocks = Vec::with_capacity(self.mappings.len());
-            for &(ch_idx, src_id) in &self.mappings {
-                blocks.push(BinauralSourceBlock::new(
-                    src_id,
-                    &self.planar[ch_idx][..chunk],
-                ));
-            }
             let left = &mut self.left_buf[..chunk];
             let right = &mut self.right_buf[..chunk];
-            if self.engine.render_block(&blocks, left, right).is_ok() {
+            let rendered_ok = if self.mappings.len() <= 32 {
+                let mut blocks = [BinauralSourceBlock::new(SourceId::new(0), &[]); 32];
+                for (dst, &(ch_idx, src_id)) in blocks.iter_mut().zip(&self.mappings) {
+                    *dst = BinauralSourceBlock::new(src_id, &self.planar[ch_idx][..chunk]);
+                }
+                self.engine
+                    .render_block(&blocks[..self.mappings.len()], left, right)
+                    .is_ok()
+            } else {
+                let mut blocks = Vec::with_capacity(self.mappings.len());
+                for &(ch_idx, src_id) in &self.mappings {
+                    blocks.push(BinauralSourceBlock::new(
+                        src_id,
+                        &self.planar[ch_idx][..chunk],
+                    ));
+                }
+                self.engine.render_block(&blocks, left, right).is_ok()
+            };
+            if rendered_ok {
                 if let Some(lfe_ch) = self.lfe_index {
                     let target_lfe = controls.gains[0] * FRAC_1_SQRT_2;
                     let prev_lfe = self.prev_lfe_gain;

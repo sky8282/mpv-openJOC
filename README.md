@@ -2,7 +2,7 @@ English / [简体中文](./README-CN.md)
 
 # mpv-spatial (E-AC-3 JOC & Dolby AC-4 Native Spatial Audio Build)
 
-> A deeply customized `mpv` / `libmpv` build engineered for **Dolby Atmos (E-AC-3 JOC)** and **Dolby AC-4 (A-JOC / Immersive)**, powered by a dual-backend native Rust spatial audio core (`joc-core` + `OpenJOC` + `oxideav-ac4` + `joc-native`). It features fast-loading **`.sofa` / `.jochrtf` binaural HRTF rendering**, **built-in and up to 64-channel custom `.json` speaker layouts**, a **native AirPods head-tracking bridge**, a unified extended UDP protocol (`JOCC v1/v2` + `JOCS v1/v2` + `JOCX`), and deep first-class integration with **Feishin**.
+> A deeply customized `mpv` / `libmpv` build engineered for **Dolby Atmos (E-AC-3 JOC)** and **Dolby AC-4 (A-JOC / IMS / Immersive)**, powered by a dual-backend native Rust + C++20 spatial audio core (`joc-core` + `OpenJOC` + `oxideav-ac4` + `ac4ims` + `joc-native`). It features fast-loading **`.sofa` / `.jochrtf` binaural HRTF rendering**, **native Table A AC-4 IMS headphone rendering**, **cross-engine loudness alignment with soft-knee limiting**, **built-in CLI 360° orbit rotation and 3-axis pose options**, **built-in and up to 64-channel custom `.json` speaker layouts**, a **native AirPods head-tracking bridge**, a unified extended UDP protocol (`JOCC v1/v2` + `IMSC v1` + `JOCS v1/v2` + `JOCX`), and deep first-class integration with **Feishin**.
 
 ## Table of Contents
 
@@ -30,14 +30,16 @@ Upstream `mpv` relies on FFmpeg for Dolby audio playback, which typically discar
 
 This customized `mpv` / `libmpv` build links a unified native Rust library (**`libjoc_native`**) enabled via `-Djoc-core-dir=...`, delivering an end-to-end spatial audio pipeline from bitstream parsing to **`.sofa` / `.jochrtf` binaural HRTF rendering**, **built-in & custom `.json` speaker array panning**, **real-time head tracking**, and **3D soundstage telemetry**:
 
-- **Dual-Backend E-AC-3 JOC Atmos Engine (`ad_joc`, `joc_native v4`)**: Supports both `legacy` (`joc-core` + FFmpeg 5.1/7.1 bed) and `openjoc` (pure-Rust decoding, dynamic 3DoF binaural HRIR worker, extended layouts up to `22.2` and custom 64-ch JSON), with automatic selection via `--ad-joc-engine=auto|legacy|openjoc`.
-- **Native Dolby AC-4 Engine (`ad_ac4` + `oxideav-ac4`, `ac4_native v5`)**: Pure-Rust ETSI TS 103 190-1 / -2 decoder supporting **A-JOC object audio** (up to **31 direct spatial objects + LFE**, subblock equal-power panning), **7.0.4 / 7.1.4 / 9.0.4 / 9.1.4 Immersive Channel Elements**, **22.2**, and Mono / Stereo / 5.1 / 7.1 coding, with both `legacy` and `openjoc` binaural backends.
+- **Dual-Backend E-AC-3 JOC Atmos Engine (`ad_joc`, `joc_native v4`)**: Supports both `legacy` (`joc-core` + FFmpeg 5.1/7.1 bed with zero per-frame hot-path heap allocations) and `openjoc` (pure-Rust decoding with `DialnormMode::Analog`, 40 Hz dynamic 3DoF binaural HRIR worker, extended layouts up to `22.2` and custom 64-ch JSON), with full `off` / `fixed` / `airpods` head tracking on both engines.
+- **Native Dolby AC-4 & IMS Engine (`ad_ac4` + `oxideav-ac4` + `ac4ims`, `ac4_native v6`)**: Pure-Rust ETSI TS 103 190-1 / -2 decoder supporting **A-JOC object audio** (up to **31 direct spatial objects + LFE**, subblock equal-power panning), **AC-4 IMS (Immersive Stereo strictly using native Dolby Table A room acoustics, with `builtin.personalized_headphone` statically embedded at compile time and no external `rosella/` folder required)**, **7.0.4 / 7.1.4 / 9.0.4 / 9.1.4 Immersive Channel Elements**, **22.2**, and Mono / Stereo / 5.1 / 7.1 coding.
+- **Unified Loudness Alignment, Gain Isolation & Soft-Knee Limiting**: E-AC-3 OpenJOC uses `DialnormMode::Analog`, Legacy binaural paths apply a `+5.6 dB` (`1.9054607`) reference gain match, and every spatial path (OpenJOC / Legacy / AC-4 A-JOC / AC-4 IMS) shares a frame-linked soft-knee peak limiter (`KNEE = 0.88`, `CEIL = 0.985`). `--ad-joc-gain-db` and `--ad-ac4-gain-db` strictly affect spatial streams only—non-spatial stereo AC-4 and plain E-AC-3 remain at `0 dB`.
+- **Built-in CLI Soundstage Rotation & 3-Axis Pose Controls**: Both `ad_joc` and `ad_ac4` support `--yaw`, `--pitch`, `--roll` fixed offsets and `--rotate-dps` continuous 360° orbit rotation (signed clockwise/counter-clockwise) directly from the command line without external UDP scripts, composable with live UDP controls.
 - **Fast `.sofa` & `.jochrtf` Binaural HRTF Engine**: Supports **AES69 `.sofa`** datasets (KEMAR, KU100, SADIE II, SONICOM, HUTUBS, personal scans) with single-pass HDF5 `Data.IR` loading (~0.4s startup vs. ~8.6s with per-row decompression), pre-processed **`.jochrtf`**, and embedded HRTFs. Broken or unsupported external HRTF files automatically fall back to built-in D2 and report the fallback state over telemetry.
 - **Built-in & Custom Speaker Layout `.json` Support**: Supports planar and height layouts (`2.0` through `9.1.6` & `22.2`) plus custom `.json` speaker arrays (up to 64 channels) via `--ad-joc-layout-file` / `--ad-ac4-layout-file`, with real per-speaker output RMS metering.
-- **Native AirPods Head Tracking (macOS 14+)**: Includes `airpods_joc_udp.swift`, leveraging Apple `CoreMotion` (`CMHeadphoneMotionManager`) at up to 120 Hz with **Off**, **Fixed**, and **Apple-style Audio-Clock Auto-Recentering (`airpods`)** modes.
-- **Unified Extended UDP Protocol (`JOCC v1/v2` + `JOCS v1/v2` + `JOCX`)**: Split control-RX / scene-TX UDP sockets with `seq` anti-rollback filtering, Rust-unified scene packing (`joc_pack_scene` / `ac4_pack_scene`), backward-compatible base packets (280B v1 / 544B v2) plus a 232-byte `JOCX` v1 metadata trailer carrying `frame_id`, `scene_epoch`, `RESET` flush notifications, `delay_samples`, `buffered_samples`, effective/reference head pose, `speaker_rms[16]`, and HRTF status.
-- **First-Class Feishin Integration**: Seamless auto-probing, 3-port dynamic UDP allocation, Electron main-process UDP↔IPC bridge, real-time 3D soundstage visualizer (up to 31 objects or live speaker array), live head-tracking & engine switching, accurate pipeline latency readout, instant seek/track-change canvas reset, and unified Apple Music HLS / MV spatial audio playback.
-- **Full Cross-Platform mpv Stack**: Retains all upstream mpv backends (macOS CoreAudio / VideoToolbox / Cocoa / Vulkan / libplacebo; Windows WASAPI / D3D11 / SMTC; Linux PipeWire / PulseAudio / ALSA / Wayland / VAAPI / Vulkan).
+- **Native AirPods Head Tracking (macOS 14+)**: Includes `airpods_joc_udp.swift`, leveraging Apple `CoreMotion` (`CMHeadphoneMotionManager`) at up to 120 Hz with **Off**, **Fixed**, and **Apple-style Audio-Clock Auto-Recentering (`airpods`)** modes, persisting UDP head-tracking and IMS tuning states across track changes.
+- **Unified Extended UDP Protocol (`JOCC v1/v2` + `IMSC v1` + `JOCS v1/v2` + `JOCX`)**: Split control-RX / scene-TX UDP sockets with `seq` anti-rollback filtering, Rust-unified scene packing (`joc_pack_scene` / `ac4_pack_scene`), backward-compatible base packets plus a 232-byte `JOCX` v1 metadata trailer, and `IMS` / `NON_SPATIAL` / `RESET` status flags.
+- **First-Class Feishin Integration**: Seamless auto-probing, 3-port dynamic UDP allocation, Electron main-process UDP↔IPC bridge, real-time 3D soundstage visualizer (up to 31 objects or live speaker array), live head-tracking & AC-4 IMS room tuning, accurate pipeline latency readout, instant seek/track-change canvas reset, and unified Apple Music HLS / MV spatial audio playback.
+- **Full Cross-Platform mpv Stack**: Retains all upstream mpv backends (macOS CoreAudio / VideoToolbox / Cocoa / Vulkan / libplacebo; Windows MSYS2 `UCRT64` static builds / WASAPI / D3D11 / SMTC; Linux Debian 12 portable builds / PipeWire / PulseAudio / ALSA / Wayland / VAAPI / Vulkan), compiled with Rust `lto = "fat"` and `codegen-units = 1`.
 
 ---
 
@@ -53,14 +55,14 @@ flowchart TB
     MPV -- "E-AC-3 / AC-3 JOC" --> ADJOC
     MPV -- "Dolby AC-4 (syncframe / raw MP4)" --> ADAC4
 
-    subgraph NATIVE["libjoc_native (Rust — joc_native v4 / ac4_native v5)"]
+    subgraph NATIVE["libjoc_native (Rust + C++20 — joc_native v4 / ac4_native v6)"]
         direction TB
-        JOC["<b>joc-core + OpenJOC (E-AC-3 JOC)</b><br/>• Legacy 16-ch JOC or pure-Rust OpenJOC<br/>• Audio-clock 3DoF HRIR worker thread<br/>• Unified joc_pack_scene / RESET packer"]
-        AC4["<b>oxideav-ac4 + ac4.rs (Dolby AC-4)</b><br/>• Dedicated 16MB stack worker (ac4-decoder)<br/>• ASF / SSF / A-SPX / A-CPL / S-CPL / A-JOC<br/>• Up to 31 direct objects + subblock panning<br/>• Unified ac4_pack_scene / RESET packer"]
+        JOC["<b>joc-core + OpenJOC (E-AC-3 JOC)</b><br/>• Legacy (+5.6 dB match / zero per-frame alloc) or OpenJOC (Analog Dialnorm)<br/>• 40 Hz 3DoF HRIR worker + AirPods auto-recenter on both backends<br/>• Built-in CLI rotation/pose + soft limiter (0.88/0.985) + joc_pack_scene"]
+        AC4["<b>oxideav-ac4 + ac4ims + ac4.rs (Dolby AC-4)</b><br/>• Dedicated 16MB stack worker + auto IMS / A-JOC detection<br/>• Native Table A AC-4 IMS (embedded) + on-demand DirectPair + 5.3ms fade<br/>• Up to 31 direct objects + non-spatial stereo AC-4 skips gain-db<br/>• Built-in CLI rotation/pose + soft limiter (0.88/0.985) + ac4_pack_scene"]
 
-        subgraph RENDER["Shared Spatial Backends (joc-core & OpenJOC)"]
+        subgraph RENDER["Shared Spatial Backends (joc-core & OpenJOC & ac4ims)"]
             direction LR
-            BIN["<b>Binaural HRTF Renderer</b><br/>• Fast single-pass .sofa / .jochrtf / D1 / D2<br/>• Auto fallback to D2 + telemetry reporting<br/>• Near/Mid/Far + Walk / Focus / Height"]
+            BIN["<b>Binaural HRTF & IMS Renderer</b><br/>• Fast single-pass .sofa / .jochrtf / D1 / D2<br/>• Native Table A AC-4 IMS (32-slot smooth room xfade)<br/>• Near/Mid/Far + Walk / Focus / Height"]
             SPK["<b>Multi-Channel Speaker Renderer</b><br/>• Built-in 2.0 .. 9.1.6 / 22.2 layouts<br/>• Up to 64-ch custom speaker .json<br/>• Real per-speaker output RMS[16]"]
         end
 
@@ -78,7 +80,7 @@ flowchart TB
     RENDER -- "Float32 PCM (optional int24)" --> AO
     RENDER -- "UDP JOCS v1+JOCX (512B) / v2+JOCX (776B)" --> FEISHIN
     FEISHIN -. "UDP JOCC v1 (116B)" .-> ADJOC
-    FEISHIN -. "UDP JOCC v2 (180B)" .-> ADAC4
+    FEISHIN -. "UDP JOCC v2 (180B) / IMSC v1 (116B)" .-> ADAC4
     AIRPODS -- "UDP JOCC (116B)" --> ADJOC
     AIRPODS -- "UDP JOCC (116B)" --> ADAC4
 ```
@@ -95,10 +97,14 @@ Source files: `audio/decode/ad_joc.c`, `audio/decode/joc_eac3.c`, `crates/joc-co
 - **Hybrid Bed + Object Reconstruction**:
   - Decodes the underlying 6-channel (5.1) or 8-channel (7.1) E-AC-3 bed via FFmpeg `libavcodec` (`push_bed`) into interleaved float PCM and supplies it to `joc_push_pcm()` whenever `needs_bed_pcm` is active.
   - Reconstructs full 3D bed + dynamic object channels (up to 16 channels) inside `joc-core`.
-- **Sample-Accurate Playback**:
+- **Loudness, Limiting & Tracking Refinements**:
+  - The `OpenJOC` backend sets `DialnormMode::Analog` to bypass stream dialnorm attenuation (~11–13 dB on typical Atmos music) and tightens HRIR refresh throttling to `25 ms / 0.015 rad` (40 Hz) to match AC-4.
+  - The `Legacy` backend (`joc-core`) applies `+5.6 dB` (`1.9054607`) binaural reference gain alignment, reuses internal `render_buf` / `payload_buf` buffers to eliminate per-frame heap allocations, and implements full `off` / `fixed` / `airpods` audio-clock auto-recentering in `lib.rs`.
+  - Both backends include a multi-channel linked soft-knee limiter (`KNEE = 0.88`, `CEIL = 0.985`). Plain E-AC-3 streams without JOC metadata fall back to FFmpeg's `ad_lavc` untouched by `--ad-joc-gain-db`.
+- **Sample-Accurate Playback & Built-in CLI Rotation**:
   - Pulls 48 kHz float PCM in 512-sample blocks (`joc_pull()`).
   - Accurately trims trailing room reverberation at EOF to `frames_in * JOC_FRAME_SAMPLES`.
-  - Supports `.sofa` / `.jochrtf` HRTFs, custom speaker `.json` layouts, optional 24-bit quantization (`int24`), and full UDP control/scene telemetry.
+  - Supports built-in CLI fixed pose (`--ad-joc-yaw/pitch/roll`) and continuous 360° orbit rotation (`--ad-joc-rotate-dps`), cross-track UDP head-tracking persistence, `.sofa` / `.jochrtf` HRTFs, custom speaker `.json` layouts, optional 24-bit quantization (`int24`), and full UDP control/scene telemetry.
 
 ---
 
@@ -138,11 +144,19 @@ The AC-4 bridge isolates decoding and rendering onto a dedicated worker thread (
 #### (4) Immersive Channel Elements (ICE) & 22.2
 - Decodes **7.0.4 / 7.1.4 / 9.0.4 / 9.1.4** across all five codec modes (`SCPL`, `ASPX_SCPL`, `ASPX_ACPL_1`, `ASPX_ACPL_2`, `ASPX_AJCC`) in both **Full** (§4.7.2) and **Core** (§4.7.3) modes with optional QMF-domain Dialogue Enhancement, as well as **22.2** (24-channel with dual LFE).
 
-#### (5) Spatial Rendering, Subblock Panning & Transient Protection (`ac4.rs`)
+#### (5) Native Table A Dolby AC-4 IMS Headphone Engine (`ac4ims` / `ims.rs`)
+- **Strict Native Dolby Table A Rendering**: Automatically detects AC-4 IMS packets and routes them through `ac4ims`. External Table B and external `.sofa`/`.jochrtf` spectral override paths are completely removed so direct sound remains transparent without hollow/muffled coloration.
+- **Compile-Time Room Embedding & Custom Table A Profiles**: `build.rs` statically embeds `builtin.personalized_headphone` into the binary (panicking at build time if missing so CI never produces silent fallbacks), eliminating the need to ship an external `rosella/` folder in release archives. Custom Table A `.personalized_headphone` / `.npz` room profiles remain supported via `--ad-ac4-ims-profile` or UDP.
+- **On-Demand Core Synthesis & Pop-Free Switching**:
+  - Skips the redundant second 64-band QMF `DirectPair` stereo synthesis while playing purely in `headphones` mode; switching to `core` automatically warms up one frame and performs a **256-sample (~5.3 ms) smooth cross-fade**.
+  - Hot-switching room files or adjusting native FDN parameters (`decay`, `hf-damp`, `room-size`, `predelay`) smoothly cross-fades `eff_damping_`, `eff_output_`, and delay lines over 32 slots.
+  - UDP IMS tuning, mode, and profile selections persist across track changes.
+
+#### (6) Spatial Rendering, Subblock Panning, Gain Isolation & Built-in Rotation (`ac4.rs` / `ad_ac4.c`)
 - Renders up to **31 direct spatial objects + LFE** (`JOCS v2`) with per-subblock equal-power gain interpolation across OAMD object blocks, eliminating 42 ms step artifacts on fast-moving objects.
-- Supports both `openjoc` (dynamic 3DoF binaural worker over configurable virtual layouts `5.1`..`9.1.4`) and `legacy` (`BinauralRenderer` over virtual `7.1.4`) binaural engines, plus direct multi-channel speaker output with real-time per-speaker output RMS computation (`speaker_rms[16]`).
-- Includes a transparent soft-knee smooth peak limiter (`KNEE = 0.88`, `CEIL = 0.985`) and master/channel gain ramping at the output stage.
-- Emits an explicit `RESET`-flagged `JOCS` packet with an incremented `scene_epoch` on seek/reset so visualizers clear stale objects immediately.
+- Supports both `openjoc` (40 Hz dynamic 3DoF binaural worker over configurable virtual layouts `5.1`..`9.1.4`, unity reference gain) and `legacy` (`BinauralRenderer` over virtual `7.1.4`, `+5.6 dB` reference gain `1.9054607`) binaural engines, plus direct multi-channel speaker output with real-time per-speaker output RMS (`speaker_rms[16]`).
+- Includes a transparent soft-knee smooth peak limiter (`KNEE = 0.88`, `CEIL = 0.985`) and master/channel gain ramping; non-spatial stereo AC-4 streams (neither A-JOC nor IMS) automatically bypass `--ad-ac4-gain-db` (staying at `0 dB`) and skip binaural tail flushing at EOF.
+- Supports built-in CLI pose and 360° rotation (`--ad-ac4-yaw/pitch/roll/rotate-dps`, composable with UDP controls) and emits an explicit `RESET`-flagged `JOCS` packet with an incremented `scene_epoch` on seek/reset.
 
 ---
 
@@ -244,19 +258,20 @@ Source file: `airpods_joc_udp.swift` (Requires **macOS 14.0+**)
 
 ## 4. Engine & Feature Matrix
 
-| Feature / Capability | E-AC-3 / AC-3 JOC (`ad_joc`, `joc_native v4`) | Dolby AC-4 (`ad_ac4` / `oxideav-ac4`, `ac4_native v5`) |
+| Feature / Capability | E-AC-3 / AC-3 JOC (`ad_joc`, `joc_native v4`) | Dolby AC-4 (`ad_ac4` / `oxideav-ac4` / `ac4ims`, `ac4_native v6`) |
 | :--- | :--- | :--- |
-| **Core Engine** | Dual backend: `legacy` (`joc-core` + FFmpeg) / `openjoc` | Pure-Rust `oxideav-ac4` + `openjoc` / `legacy` binaural |
+| **Core Engine** | Dual backend: `legacy` (`joc-core` + FFmpeg) / `openjoc` | Pure-Rust `oxideav-ac4` + C++20 `ac4ims` + `openjoc` / `legacy` binaural |
 | **Containers / Framing** | MP4 / MKV / M2TS / HLS / Raw E-AC-3 | MP4 (`raw_ac4_frame`) / `0xAC40` & `0xAC41` syncframes / HLS |
-| **Spatial Formats** | Joint Object Coding (LFE + 15 objects) | A-JOC (LFE + up to 31 direct objects), ICE 7.1.4/9.1.4, 22.2, 5.1/7.1 |
-| **Spectral / Coding Tools** | FFmpeg 5.1/7.1 Bed + JOC / OpenJOC Reconstruction | ASF (block-switched + SNF), SSF, A-SPX (18 HCBs + TNS + Sync Companding), A-CPL |
-| **Binaural HRTF Support** | Fast **`.sofa` (AES69)** / **`.jochrtf`** / Built-in D1 & D2 + auto fallback | Fast **`.sofa` (AES69)** / **`.jochrtf`** / Built-in D1 & D2 + auto fallback |
-| **Room Distance Modes** | `near` / `mid` / `far` | `near` / `mid` / `far` |
+| **Spatial Formats** | Joint Object Coding (LFE + 15 objects) | A-JOC (LFE + up to 31 objects), **IMS Native Table A**, ICE 7.1.4/9.1.4, 22.2, 5.1/7.1 |
+| **Spectral / Coding Tools** | FFmpeg 5.1/7.1 Bed + JOC / OpenJOC (`DialnormMode::Analog`) | ASF (block-switched + SNF), SSF, A-SPX (18 HCBs + TNS + Sync Companding), A-CPL, IMS FDN |
+| **Binaural HRTF / Room** | Fast **`.sofa` (AES69)** / **`.jochrtf`** / Built-in D1 & D2 + auto fallback | A-JOC: `.sofa` / `.jochrtf` / D1 & D2; IMS: embedded Native Table A + `.personalized_headphone` / `.npz` |
+| **Loudness & Limiting** | OpenJOC `Analog` + Legacy `+5.6 dB` match + soft limiter (`0.88/0.985`) | A-JOC/IMS soft limiter (`0.88/0.985`) + Legacy `+5.6 dB` match; non-spatial stereo AC-4 skips `gain-db` |
+| **Room Distance Modes** | `near` / `mid` / `far` | A-JOC: `near` / `mid` / `far`; IMS: native FDN tuning (`room-mix`/`size`/`decay`/`hf-damp`/`tilt`/`predelay`) |
 | **Speaker Output & Custom** | Built-in `2.0`..`22.2` + **Custom `.json` (up to 64ch)** | Built-in `2.0`..`9.1.6` + **Custom `.json`** + real `speaker_rms[16]` |
 | **Dialogue Enhancement** | — | `0–12 dB` (Full & Core modes) |
-| **Head Tracking** | `off` / `fixed` / `airpods` (audio-clock auto-recenter + `ref_pose` feedback) | `off` / `fixed` / `airpods` (audio-clock auto-recenter + `ref_pose` feedback) |
-| **Spatial Controls** | Walk / Focus / Height / 16-ch Gains / Gain dB | Walk / Focus / Height / 32-ch Gains / Gain dB |
-| **UDP Telemetry & Ctrl** | `JOCC v1` (116B) / `JOCS v1 + JOCX` (512B, 280B compat prefix) | `JOCC v1/v2` (116B/180B) / `JOCS v2 + JOCX` (776B, 544B compat prefix) |
+| **Head Tracking & CLI Pose** | `off` / `fixed` / `airpods` (both backends) + CLI `yaw/pitch/roll/rotate-dps` | `off` / `fixed` / `airpods` + CLI `yaw/pitch/roll/rotate-dps` (A-JOC) |
+| **Spatial Controls** | Walk / Focus / Height / 16-ch Gains / Gain dB | Walk / Focus / Height / 32-ch Gains / Gain dB / live IMS tuning & cross-faded mode switch |
+| **UDP Telemetry & Ctrl** | `JOCC v1` (116B) / `JOCS v1 + JOCX` (512B, 280B compat prefix) | `JOCC v1/v2` (116B/180B) + `IMSC v1` (116B) / `JOCS v2 + JOCX` (776B, 544B compat prefix) |
 | **24-bit Quantization** | Yes (`--ad-joc-int24`) | Yes (`--ad-ac4-int24`) |
 
 ---
@@ -298,6 +313,11 @@ Both `ad_joc` and `ad_ac4` use a unified little-endian binary UDP protocol over 
 | `1 << 5` (`0x20`) | `FLAG_RECENTER` | Immediately recenter current head attitude as forward |
 | `1 << 6` (`0x40`) | `FLAG_OFF` | Disable head tracking (`off`) |
 
+**AC-4 IMS Control Packet `IMSC` (External → mpv `--ad-ac4-ctrl-port`, 116 Bytes):**
+- `0..15`: `magic` (`0x43534D49`, ASCII `"IMSC"`), `version` (`1`), `flags` (`1<<0` `TUNING`, `1<<1` `MODE`, `1<<2` `PROFILE`, `1<<3` `RESET`), `seq`.
+- `16..47`: 8 IMS tuning fields (`float32` `room_mix`, `direct_mix`, `room_tilt`, `room_size`, `decay`, `hf_damp`, `diffusion`, plus `int32` `predelay`).
+- `48..115`: `uint32` `mode` (`1=headphones`, `0=core`, with 256-sample cross-fade) + `char[64]` `profile` (native Table A `.personalized_headphone` / `.npz` filename).
+
 ### 5.2 3D Scene Telemetry Packet `JOCS` (mpv → External `--scene-port`)
 
 | Variant | Base Bytes | Total with `JOCX` | Emitted By | Object Capacity |
@@ -313,6 +333,8 @@ Both `ad_joc` and `ad_ac4` use a unified little-endian binary UDP protocol over 
   - `1 << 2` (`0x04`): `RESET` — Emitted immediately on seek/flush/reset with an incremented `scene_epoch` to clear stale UI trails.
   - `1 << 3` (`0x08`): `HAS_EXT` — Indicates the 232-byte `JOCX` v1 trailer is appended right after the base payload.
   - `1 << 4` (`0x10`): `HRTF_FALLBACK` — External `.sofa`/`.jochrtf` failed validation and automatically fell back to built-in HRTF.
+  - `1 << 5` (`0x20`): `NON_SPATIAL` — Plain non-spatial stereo AC-4 stream (`--ad-ac4-gain-db` bypassed).
+  - `1 << 6` (`0x40`): `IMS` — Native Table A Dolby AC-4 IMS active (`scene` carries 19-band room ratios plus direct/room RMS).
 - **v1 Payload (`offset 24`, `float32[64]`)**: `scene[0..44]` = 15 objects `(x, y, z)`; `scene[45]` = LFE RMS; `scene[46..60]` = 15 objects RMS; `scene[61..63]` = listener walk `(x, y, z)`.
 - **v2 Payload (`offset 24`)**: `object_count` (`uint32`), `reserved` (`uint32`), followed at `offset 32` by `float32[128]`: `scene[0..92]` = up to 31 objects `(x, y, z)`; `scene[93]` = LFE RMS; `scene[94..124]` = 31 objects RMS; `scene[125..127]` = listener walk `(x, y, z)`.
 
@@ -395,12 +417,26 @@ This build is designed as the native spatial audio backend for customized **Feis
 | `--ad-ac4-dialogue-enhancement` | `0` .. `12` | `0` | Dialogue enhancement gain in dB (clamped to stream `de_max_gain`) |
 | `--ad-ac4-presentation` | `-1` .. `511` | `-1` | AC-4 Presentation ID (`-1` = auto) |
 | `--ad-ac4-drc` | `off` / `normal` / `heavy` | `off` | Dynamic range control mode |
-| `--ad-ac4-gain-db` | `-60.0` .. `12.0` | `0.0` | Master output gain in dB |
+| `--ad-ac4-gain-db` | `-60.0` .. `12.0` | `0.0` | Spatial master gain in dB (A-JOC / IMS only; bypassed for non-spatial stereo AC-4) |
+| `--ad-ac4-yaw` | `-180.0` .. `180.0` | `0.0` | Fixed horizontal yaw offset in degrees (negative = counter-clockwise soundstage, positive = clockwise) |
+| `--ad-ac4-pitch` | `-90.0` .. `90.0` | `0.0` | Fixed pitch offset in degrees (positive = look up, negative = look down) |
+| `--ad-ac4-roll` | `-90.0` .. `90.0` | `0.0` | Fixed roll offset in degrees (positive = tilt right ear down) |
+| `--ad-ac4-rotate-dps` | `-360.0` .. `360.0` | `0.0` | Continuous 360° orbit rotation speed in deg/s (e.g., `-30` = 12s CCW orbit; `0` = off) |
 | `--ad-ac4-int24` | `yes` / `no` | `no` | Enable 24-bit sample quantization |
-| `--ad-ac4-ctrl-port` | `0` .. `65535` | `0` | Localhost UDP port to listen for `JOCC v1/v2` control packets (`0` = off) |
+| `--ad-ac4-ctrl-port` | `0` .. `65535` | `0` | Localhost UDP port to listen for `JOCC v1/v2` + `IMSC v1` packets (`0` = off) |
 | `--ad-ac4-scene-port` | `0` .. `65535` | `0` | Localhost UDP port to emit `JOCS v2 + JOCX` scene packets (`0` = off) |
+| `--ad-ac4-ims-profile` | `.personalized_headphone` / `.npz` path or empty | `""` | Custom native Table A room profile for AC-4 IMS (empty uses embedded builtin room) |
+| `--ad-ac4-ims-mode` | `auto` / `headphones` / `core` | `auto` | AC-4 IMS output mode (`headphones` binaural room vs. `core` stereo) |
+| `--ad-ac4-ims-room-mix` | `0.0` .. `2.5` | `1.0` | AC-4 IMS room reverb mix gain |
+| `--ad-ac4-ims-direct-mix` | `0.0` .. `2.0` | `1.0` | AC-4 IMS direct path mix gain |
+| `--ad-ac4-ims-room-tilt` | `-1.0` .. `1.0` | `0.0` | AC-4 IMS room spectral tilt |
+| `--ad-ac4-ims-room-size` | `0.5` .. `2.5` | `1.0` | AC-4 IMS virtual room size scale |
+| `--ad-ac4-ims-decay` | `0.25` .. `2.5` | `1.0` | AC-4 IMS reverb decay multiplier |
+| `--ad-ac4-ims-hf-damp` | `-1.0` .. `1.0` | `0.0` | AC-4 IMS high-frequency damping offset |
+| `--ad-ac4-ims-diffusion` | `-1.0` .. `0.95` | `-1.0` | AC-4 IMS allpass diffusion override (`< 0` keeps native room default) |
+| `--ad-ac4-ims-predelay` | `0` .. `63` | `0` | AC-4 IMS pre-delay slots override (`0` keeps native room default) |
 
-> **Note**: The E-AC-3 JOC decoder (`--ad-joc-*`) mirrors the same option set, adding `--ad-joc-output=auto|speaker|binaural|objects16`, `--ad-joc-engine=auto|legacy|openjoc`, and `--ad-joc-layout-file=<path.json>` for custom up-to-64-channel speaker arrays.
+> **Note**: The E-AC-3 JOC decoder (`--ad-joc-*`) mirrors the same spatial and rotation option set (including `--ad-joc-yaw`, `--ad-joc-pitch`, `--ad-joc-roll`, and `--ad-joc-rotate-dps`; `--ad-joc-gain-db` applies only to JOC Atmos streams), adding `--ad-joc-output=auto|speaker|binaural|objects16`, `--ad-joc-engine=auto|legacy|openjoc`, and `--ad-joc-layout-file=<path.json>` for custom up-to-64-channel speaker arrays.
 
 ### 7.2 AirPods Head-Tracking Companion Options (`airpods-joc-udp`)
 
@@ -469,7 +505,32 @@ This build is designed as the native spatial audio backend for customized **Feis
   "sample_atmos.mp4"
 ```
 
-### 4) Persistent `mpv.conf` Configuration
+### 4) Built-in CLI 360° Orbit Rotation, Pitch/Yaw Pose & AC-4 IMS Tuning
+
+```bash
+# E-AC-3 JOC with 12s counter-clockwise 360° orbit + 15° upward pitch (no external script)
+./mpv --no-video \
+  --ad=joc, \
+  --ad-joc-output=binaural --ad-joc-engine=legacy \
+  --ad-joc-hrtf="/path/to/D2.jochrtf" \
+  --ad-joc-head-track=fixed --ad-joc-gain-db=6 \
+  --ad-joc-rotate-dps=-30 --ad-joc-pitch=15 \
+  "sample_eac3_atmos.m4a"
+
+# Dolby AC-4 A-JOC with fixed -45° yaw + -10° downward pitch
+./mpv --no-video \
+  --ad-ac4-output=binaural --ad-ac4-head-track=fixed --ad-ac4-gain-db=6 \
+  --ad-ac4-yaw=-45 --ad-ac4-pitch=-10 \
+  "sample_ac4_ajoc.m4a"
+
+# Dolby AC-4 IMS native Table A room tuning
+./mpv --no-video \
+  --ad-ac4-output=binaural --ad-ac4-gain-db=6 \
+  --ad-ac4-ims-mode=headphones --ad-ac4-ims-room-mix=1.15 --ad-ac4-ims-room-size=1.1 \
+  "sample_ac4_ims.m4a"
+```
+
+### 5) Persistent `mpv.conf` Configuration
 
 ```ini
 # E-AC-3 JOC defaults
@@ -497,7 +558,8 @@ ad-ac4-scene-port=17651
 
 - **Rust toolchain** (`rustc` / `cargo`) for building `crates/joc-native`
 - **Meson >= 1.3.0** and **Ninja**
-- **C11 / C++20 compiler** (Clang / GCC / MinGW)
+- **C11 / C++20 compiler** (Clang / GCC; Windows static builds use MSYS2 `UCRT64` with `mingw-w64-ucrt-x86_64-rust`)
+- **AC-4 IMS Built-in Room Asset**: Place `builtin.personalized_headphone` under `crates/joc-native/ac4ims/rosella/`, `crates/joc-native/rosella/`, or `hrtf/` before building `crates/joc-native`; `build.rs` embeds it statically into the binary so release packages do not need to ship a `rosella/` directory
 - **Core media libraries**:
   - FFmpeg: `libavcodec >= 60.31.102`, `libavformat >= 60.16.100`, `libavfilter >= 9.12.100`, `libavutil >= 58.29.100`, `libswresample >= 4.12.100`, `libswscale >= 7.5.100`
   - `libplacebo >= 7.360.1`, `libass >= 0.12.2`
@@ -542,7 +604,8 @@ swiftc -O airpods_joc_udp.swift -o airpods-joc-udp
 
 ## 10. Troubleshooting & Notes
 
-- **Verify Active Decoder**: Run with `--msg-level=ad=v` and confirm `ac4_native v5` (`Selected decoder: ac4 - Dolby AC-4 decoder (ac4_native)`) or `joc_native v4` (`ad_joc`) appears in the verbose log.
+- **Verify Active Decoder**: Run with `--msg-level=ad=v` and confirm `ac4_native v6` (`Selected decoder: ac4 - Dolby AC-4 decoder (ac4_native)`) or `joc_native v4` (`ad_joc`) appears in the verbose log.
+- **Gain Option Scope**: `--ad-joc-gain-db` and `--ad-ac4-gain-db` only apply to spatial audio streams (E-AC-3 JOC, AC-4 A-JOC, AC-4 IMS). Standard stereo tracks (FLAC, ALAC, AAC, plain AC-3, and non-spatial stereo AC-4) remain completely unaffected.
 - **`.sofa` File Compatibility & Fallback**: Use **AES69 `SimpleFreeFieldHRIR`** `.sofa` files sampled at **48 kHz** for best compatibility and ~0.4s fast loading. If an external `.sofa` file is unreadable or unsupported, the renderer automatically falls back to built-in `D2`, sets `HRTF_FALLBACK` in `JOCS`, and Feishin displays the fallback status below the latency readout.
 - **Custom Speaker `.json` Validation**: Ensure the speaker channel indices and `chmap` match the physical channel count supported by your OS audio output (Audio MIDI Setup on macOS, Sound Control Panel on Windows WASAPI, or PipeWire channel profile on Linux).
 - **Brief Resync After Seeking**: AC-4 bitstreams typically place I-frames roughly every ~24 frames. Seeking directly onto a P-frame triggers error concealment until the next I-frame arrives (< 0.5s), ensuring clean, pop-free audio resumption.

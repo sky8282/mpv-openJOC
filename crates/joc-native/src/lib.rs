@@ -13,7 +13,8 @@ mod ac4;
 mod ims;
 mod openjoc_backend;
 use openjoc_backend::{
-    should_use_openjoc, OpenJocEngine, ENGINE_LEGACY, HEAD_TRACK_FIXED, HEAD_TRACK_OFF,
+    should_use_openjoc, OpenJocEngine, ENGINE_LEGACY, HEAD_TRACK_AIRPODS, HEAD_TRACK_FIXED,
+    HEAD_TRACK_OFF,
 };
 
 pub const JOC_SCENE_MAGIC: u32 = 0x5343_4F4A;
@@ -230,6 +231,152 @@ pub(crate) fn pack_scene_v2_ext(
     Some(JOC_SCENE_V2_EXT_BYTES)
 }
 
+fn wrap_pi(mut a: f64) -> f64 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let pi = std::f64::consts::PI;
+    let tau = std::f64::consts::TAU;
+    while a > pi {
+        a -= tau;
+    }
+    while a < -pi {
+        a += tau;
+    }
+    a
+}
+
+struct LegacyHeadTrack {
+    mode: u32,
+    recenter_sec: f64,
+    raw_yaw: f64,
+    raw_pitch: f64,
+    raw_roll: f64,
+    ref_yaw: f64,
+    ref_pitch: f64,
+    eff_yaw: f64,
+    eff_pitch: f64,
+    eff_roll: f64,
+    last_raw_yaw: f64,
+    last_raw_pitch: f64,
+    audio_time_sec: f64,
+    still_since_sec: f64,
+}
+
+impl LegacyHeadTrack {
+    fn new(mode: u32, recenter_sec: f64) -> Self {
+        Self {
+            mode,
+            recenter_sec: if recenter_sec.is_finite() && recenter_sec > 0.0 {
+                recenter_sec.clamp(0.5, 30.0)
+            } else {
+                4.0
+            },
+            raw_yaw: 0.0,
+            raw_pitch: 0.0,
+            raw_roll: 0.0,
+            ref_yaw: 0.0,
+            ref_pitch: 0.0,
+            eff_yaw: 0.0,
+            eff_pitch: 0.0,
+            eff_roll: 0.0,
+            last_raw_yaw: 0.0,
+            last_raw_pitch: 0.0,
+            audio_time_sec: 0.0,
+            still_since_sec: 0.0,
+        }
+    }
+
+    fn set_mode(&mut self, mode: u32, recenter_sec: f64, recenter_now: bool) {
+        let prev_mode = self.mode;
+        self.mode = mode;
+        if recenter_sec.is_finite() && recenter_sec > 0.0 {
+            self.recenter_sec = recenter_sec.clamp(0.5, 30.0);
+        }
+        if recenter_now {
+            self.ref_yaw = self.raw_yaw;
+            self.ref_pitch = self.raw_pitch;
+            self.last_raw_yaw = self.raw_yaw;
+            self.last_raw_pitch = self.raw_pitch;
+            self.still_since_sec = self.audio_time_sec;
+        } else if prev_mode == HEAD_TRACK_AIRPODS && mode == HEAD_TRACK_FIXED {
+            self.ref_yaw = 0.0;
+            self.ref_pitch = 0.0;
+        }
+    }
+
+    fn set_pose(&mut self, yaw: f64, pitch: f64, roll: f64) {
+        let dy = wrap_pi(yaw - self.last_raw_yaw).abs();
+        let dp = (pitch - self.last_raw_pitch).abs();
+        if dy > 0.015 || dp > 0.015 {
+            self.still_since_sec = self.audio_time_sec;
+            self.last_raw_yaw = yaw;
+            self.last_raw_pitch = pitch;
+        }
+        self.raw_yaw = yaw;
+        self.raw_pitch = pitch;
+        self.raw_roll = roll;
+    }
+
+    fn step(&mut self, dt_sec: f64) -> (f64, f64, f64) {
+        let dt = if dt_sec.is_finite() {
+            dt_sec.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        self.audio_time_sec += dt;
+        let (eff_yaw, eff_pitch, eff_roll) = match self.mode {
+            HEAD_TRACK_OFF => (0.0, 0.0, 0.0),
+            HEAD_TRACK_AIRPODS => {
+                let dy = wrap_pi(self.raw_yaw - self.ref_yaw);
+                let dp = self.raw_pitch - self.ref_pitch;
+                let dwell = self.audio_time_sec - self.still_since_sec;
+                if dt > 0.0 && dwell >= 0.6 {
+                    let tau = self.recenter_sec.max(0.5);
+                    let alpha = 1.0 - (-dt / tau).exp();
+                    self.ref_yaw = wrap_pi(self.ref_yaw + dy * alpha);
+                    self.ref_pitch += dp * alpha;
+                }
+                let ry = wrap_pi(self.raw_yaw - self.ref_yaw);
+                let rp = (self.raw_pitch - self.ref_pitch).clamp(-1.2, 1.2) * 0.75;
+                let rr = self.raw_roll.clamp(-0.8, 0.8) * 0.5;
+                (ry, rp, rr)
+            }
+            _ => {
+                let ry = wrap_pi(self.raw_yaw - self.ref_yaw);
+                let rp = (self.raw_pitch - self.ref_pitch).clamp(-1.45, 1.45);
+                let rr = self.raw_roll.clamp(-1.45, 1.45);
+                (ry, rp, rr)
+            }
+        };
+        self.eff_yaw = eff_yaw;
+        self.eff_pitch = eff_pitch;
+        self.eff_roll = eff_roll;
+        (eff_yaw, eff_pitch, eff_roll)
+    }
+
+    fn reset(&mut self) {
+        if self.mode == HEAD_TRACK_AIRPODS {
+            self.ref_yaw = self.raw_yaw;
+            self.ref_pitch = self.raw_pitch;
+        }
+        self.audio_time_sec = 0.0;
+        self.still_since_sec = 0.0;
+    }
+
+    fn effective_pose(&self) -> [f32; 3] {
+        [
+            self.eff_yaw as f32,
+            self.eff_pitch as f32,
+            self.eff_roll as f32,
+        ]
+    }
+
+    fn ref_pose(&self) -> [f32; 3] {
+        [self.ref_yaw as f32, self.ref_pitch as f32, 0.0]
+    }
+}
+
 enum JocBackend {
     Legacy(Box<Stream>),
     OpenJoc(Box<OpenJocEngine>),
@@ -240,6 +387,7 @@ pub struct JocStream {
     scene_epoch: u32,
     legacy_frame_id: u64,
     legacy_delay_samples: u32,
+    legacy_ht: LegacyHeadTrack,
     head_mode: u32,
     recenter_seq: u32,
     requested_pose: [f32; 3],
@@ -259,13 +407,16 @@ impl JocStream {
         object_delay: u32,
         hrtf_name: String,
         hrtf_fallback: bool,
+        head_mode: u32,
+        recenter_sec: f64,
     ) -> Self {
         Self {
             backend: JocBackend::Legacy(stream),
             scene_epoch: 1,
             legacy_frame_id: 0,
             legacy_delay_samples: object_delay,
-            head_mode: HEAD_TRACK_FIXED,
+            legacy_ht: LegacyHeadTrack::new(head_mode, recenter_sec),
+            head_mode,
             recenter_seq: 0,
             requested_pose: [0.0; 3],
             walk: [0.0; 3],
@@ -288,6 +439,7 @@ impl JocStream {
             scene_epoch: 1,
             legacy_frame_id: 0,
             legacy_delay_samples: 0,
+            legacy_ht: LegacyHeadTrack::new(head_mode, 4.0),
             head_mode,
             recenter_seq: 0,
             requested_pose: [0.0; 3],
@@ -387,6 +539,8 @@ fn open_with_bytes(
     speaker_layout: String,
     hrtf_name: String,
     hrtf_fallback: bool,
+    head_track_mode: u32,
+    recenter_sec: f64,
 ) -> *mut JocStream {
     let profile = match profile {
         0 => BinauralProfile::Near,
@@ -415,6 +569,8 @@ fn open_with_bytes(
             object_delay,
             hrtf_name,
             hrtf_fallback,
+            head_track_mode,
+            recenter_sec,
         ))),
         Ok(Err(error)) | Err(error) => {
             set_error(error);
@@ -484,6 +640,8 @@ pub unsafe extern "C" fn joc_open_ex(
         speaker_layout,
         String::from("memory"),
         false,
+        HEAD_TRACK_FIXED,
+        4.0,
     )
 }
 
@@ -621,6 +779,8 @@ pub unsafe extern "C" fn joc_open_file_v2(
         speaker_layout.clone(),
         hrtf_name,
         hrtf_fallback,
+        head_track_mode,
+        recenter_sec,
     );
     if ptr.is_null() && mode == 1 && is_external_file {
         if let Some((fb_name, fb_bytes)) = embedded_hrtf::lookup_embedded_hrtf(None) {
@@ -634,6 +794,8 @@ pub unsafe extern "C" fn joc_open_file_v2(
                 speaker_layout,
                 format!("{fb_name} (fallback)"),
                 true,
+                head_track_mode,
+                recenter_sec,
             );
         }
     }
@@ -719,14 +881,23 @@ pub unsafe extern "C" fn joc_reset(stream: *mut JocStream) -> i32 {
     stream.speaker_rms = [0.0; 16];
     match &mut stream.backend {
         JocBackend::Legacy(legacy) => {
+            stream.legacy_ht.reset();
+            let (ey, ep, er) = stream.legacy_ht.step(0.0);
             let ptr = SendStreamPtr(legacy.as_mut() as *mut Stream);
-            match run_on_big_stack(move || {
+            let rc = match run_on_big_stack(move || {
                 let ptr = ptr;
                 (*ptr.0).reset();
             }) {
                 Ok(()) => 0,
                 Err(error) => report(error),
+            };
+            if rc == 0 {
+                if let Some(mut controls) = legacy.controls() {
+                    controls.head = head_rotation(ey, ep, er);
+                    legacy.set_controls(&controls);
+                }
             }
+            rc
         }
         JocBackend::OpenJoc(eng) => match eng.reset() {
             Ok(()) => 0,
@@ -784,10 +955,19 @@ pub unsafe extern "C" fn joc_push_pcm(
         std::slice::from_raw_parts(pcm, total)
     };
     match &mut stream.backend {
-        JocBackend::Legacy(legacy) => match legacy.push_pcm(samples, channels) {
-            Ok(()) => 0,
-            Err(error) => report(error),
-        },
+        JocBackend::Legacy(legacy) => {
+            if stream.legacy_ht.mode == HEAD_TRACK_AIRPODS && frames > 0 {
+                let (ey, ep, er) = stream.legacy_ht.step(frames as f64 / 48_000.0);
+                if let Some(mut controls) = legacy.controls() {
+                    controls.head = head_rotation(ey, ep, er);
+                    legacy.set_controls(&controls);
+                }
+            }
+            match legacy.push_pcm(samples, channels) {
+                Ok(()) => 0,
+                Err(error) => report(error),
+            }
+        }
         JocBackend::OpenJoc(_) => 0,
     }
 }
@@ -933,7 +1113,17 @@ pub unsafe extern "C" fn joc_set_head_tracking(
         stream.recenter_seq = stream.recenter_seq.wrapping_add(1);
     }
     match &mut stream.backend {
-        JocBackend::Legacy(_) => 0,
+        JocBackend::Legacy(legacy) => {
+            stream
+                .legacy_ht
+                .set_mode(mode, recenter_sec, recenter_now != 0);
+            let (ey, ep, er) = stream.legacy_ht.step(0.0);
+            if let Some(mut controls) = legacy.controls() {
+                controls.head = head_rotation(ey, ep, er);
+                legacy.set_controls(&controls);
+            }
+            0
+        }
         JocBackend::OpenJoc(eng) => {
             eng.set_head_tracking(mode, recenter_sec, recenter_now != 0);
             0
@@ -980,8 +1170,10 @@ pub unsafe extern "C" fn joc_set_controls(
     stream.height = fheight as f32;
     match &mut stream.backend {
         JocBackend::Legacy(legacy) => {
+            stream.legacy_ht.set_pose(fyaw, fpitch, froll);
+            let (ey, ep, er) = stream.legacy_ht.step(0.0);
             if let Some(mut controls) = legacy.controls() {
-                controls.head = head_rotation(fyaw, fpitch, froll);
+                controls.head = head_rotation(ey, ep, er);
                 controls.walk = [fx, fy, fz];
                 controls.focus = ffocus;
                 controls.height = fheight;
@@ -1096,11 +1288,8 @@ pub unsafe extern "C" fn joc_pack_scene(
             let confirmed = info.frames_out > 0
                 && info.oamd_payloads > 0
                 && info.frames_in > info.missing_joc_frames;
-            let eff_pose = if stream.head_mode == HEAD_TRACK_OFF {
-                [0.0; 3]
-            } else {
-                stream.requested_pose
-            };
+            let eff_pose = stream.legacy_ht.effective_pose();
+            let ref_pose = stream.legacy_ht.ref_pose();
             let buffered = legacy.buffered_frames() as u32;
             let non_finite = info.non_finite.min(u64::from(u32::MAX)) as u32;
             let spk_count = info.output_channels.min(16);
@@ -1126,7 +1315,7 @@ pub unsafe extern "C" fn joc_pack_scene(
                 speaker_count: spk_count,
                 effective_pose: eff_pose,
                 requested_pose: stream.requested_pose,
-                ref_pose: [0.0; 3],
+                ref_pose,
                 focus: stream.focus,
                 height: stream.height,
                 gain_db: stream.gain_db,
@@ -1297,9 +1486,9 @@ pub unsafe extern "C" fn joc_pack_reset_scene(
                 hrtf_sample_rate: if binaural != 0 { 48_000 } else { 0 },
                 hrtf_taps: 0,
                 speaker_count: spk_count,
-                effective_pose: [0.0; 3],
+                effective_pose: stream.legacy_ht.effective_pose(),
                 requested_pose: stream.requested_pose,
-                ref_pose: [0.0; 3],
+                ref_pose: stream.legacy_ht.ref_pose(),
                 focus: stream.focus,
                 height: stream.height,
                 gain_db: stream.gain_db,

@@ -16,6 +16,10 @@ struct ad_joc_params {
     int head_track_mode;
     double recenter_sec;
     double gain_db;
+    double yaw_deg;
+    double pitch_deg;
+    double roll_deg;
+    double rotate_dps;
     int ctrl_port;
     int scene_port;
 };

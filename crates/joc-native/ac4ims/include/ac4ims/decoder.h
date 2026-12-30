@@ -87,6 +87,7 @@ public:
     void set_room_file(const std::filesystem::path& path);
     void set_room_memory(std::string_view data);
     void set_tuning(const Tuning& tuning);
+    void set_direct_enabled(bool enabled);
     void set_hrtf_override(const HrtfOverride& hrtf);
     void clear_hrtf_override();
     Telemetry telemetry() const;

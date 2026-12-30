@@ -18,6 +18,10 @@ struct ad_ac4_params {
     double recenter_sec;
     bool int24;
     double gain_db;
+    double yaw_deg;
+    double pitch_deg;
+    double roll_deg;
+    double rotate_dps;
     int ctrl_port;
     int scene_port;
     char *ims_profile;

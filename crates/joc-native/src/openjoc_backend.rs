@@ -27,8 +27,8 @@ pub const HEAD_TRACK_OFF: u32 = 0;
 pub const HEAD_TRACK_FIXED: u32 = 1;
 pub const HEAD_TRACK_AIRPODS: u32 = 2;
 
-const MIN_HRIR_UPDATE_INTERVAL_SEC: f64 = 0.05;
-const MIN_HRIR_ANGLE_RAD: f64 = 0.02;
+const MIN_HRIR_UPDATE_INTERVAL_SEC: f64 = 0.025;
+const MIN_HRIR_ANGLE_RAD: f64 = 0.015;
 const PROFILE_LOG_INTERVAL_FRAMES: u64 = 64;
 
 struct WorkerShared {
@@ -210,6 +210,7 @@ impl HeadTrackState {
     }
 
     fn set_mode(&mut self, mode: u32, recenter_sec: f64, recenter_now: bool) {
+        let prev_mode = self.mode;
         self.mode = mode;
         if recenter_sec.is_finite() && recenter_sec > 0.0 {
             self.recenter_sec = recenter_sec.clamp(0.5, 30.0);
@@ -221,6 +222,9 @@ impl HeadTrackState {
             self.last_raw_pitch = self.raw_pitch;
             self.still_since_sec = self.audio_time_sec;
             self.recenter_seq = self.recenter_seq.wrapping_add(1);
+        } else if prev_mode == HEAD_TRACK_AIRPODS && mode == HEAD_TRACK_FIXED {
+            self.ref_yaw = 0.0;
+            self.ref_pitch = 0.0;
         }
         if self.mode == HEAD_TRACK_OFF {
             self.eff_yaw = 0.0;
@@ -348,8 +352,10 @@ impl HeadTrackState {
     }
 
     fn reset(&mut self) {
-        self.ref_yaw = self.raw_yaw;
-        self.ref_pitch = self.raw_pitch;
+        if self.mode == HEAD_TRACK_AIRPODS {
+            self.ref_yaw = self.raw_yaw;
+            self.ref_pitch = self.raw_pitch;
+        }
         self.eff_yaw = 0.0;
         self.eff_pitch = 0.0;
         self.eff_roll = 0.0;
@@ -359,7 +365,7 @@ impl HeadTrackState {
         self.last_sent_yaw = 0.0;
         self.last_sent_pitch = 0.0;
         self.last_sent_roll = 0.0;
-        self.force_send = false;
+        self.force_send = self.mode != HEAD_TRACK_OFF;
         self.pose_dirty = false;
     }
 

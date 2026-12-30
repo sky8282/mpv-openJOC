@@ -15,6 +15,12 @@ struct DirectPair {
     Synthesis synthesis[2];
     std::array<Sample, frame_size + hybrid_delay> pcm{};
 
+    void reset() {
+        synthesis[0] = Synthesis{};
+        synthesis[1] = Synthesis{};
+        pcm.fill({});
+    }
+
     void process(const Stereo& q) {
         std::copy_n(pcm.begin() + frame_size, hybrid_delay, pcm.begin());
         auto out = std::span(pcm).last<frame_size>();
@@ -26,6 +32,7 @@ struct DirectPair {
 struct Decoder::Impl {
     int bands;
     bool drained = false;
+    bool direct_enabled = true;
     Analysis analysis[2];
     aspx::Parser parser;
     aspx::Timeline timeline;
@@ -68,7 +75,7 @@ struct Decoder::Impl {
             analysis[ch].process(frame ? &pair[ch] : nullptr, control.grid ? control.grid->sbx : 64, q[ch]);
         timeline.process(q, std::move(control));
         limit();
-        if (synthesize && direct) direct->process(q);
+        if (synthesize && direct && direct_enabled) direct->process(q);
         if (renderer) {
             renderer->process(q, frame);
             if (synthesize) limit();
@@ -79,7 +86,7 @@ struct Decoder::Impl {
     PcmView view(std::size_t count) const {
         auto main = std::span(buffer.pcm).first(count);
         if (!renderer) return {main, {}};
-        if (!direct) return {{}, main};
+        if (!direct || !direct_enabled) return {{}, main};
         return {std::span(direct->pcm).first(count), main};
     }
 };
@@ -154,6 +161,7 @@ int Decoder::delay_samples() const { return 352 + 6 * 64 + (impl_->renderer ? hy
 
 void Decoder::reset() {
     auto output = impl_->direct ? Output::paired : Output::single;
+    bool direct_enabled = impl_->direct_enabled;
     std::unique_ptr<Renderer> phones;
     if (impl_->renderer) {
         phones = std::make_unique<Renderer>(impl_->renderer->room());
@@ -161,6 +169,7 @@ void Decoder::reset() {
         phones->set_hrtf_override(impl_->renderer->hrtf_override());
     }
     impl_ = std::make_unique<Impl>(impl_->bands, output, std::move(phones));
+    impl_->direct_enabled = direct_enabled;
 }
 
 Block Decoder::decode_frame(std::span<const std::uint8_t> packet) {
@@ -215,6 +224,14 @@ void Decoder::set_tuning(const Tuning& tuning) {
     t.diffusion = tuning.diffusion;
     t.predelay = tuning.predelay;
     impl_->renderer->set_tuning(t);
+}
+
+void Decoder::set_direct_enabled(bool enabled) {
+    if (!impl_->direct) return;
+    if (enabled && !impl_->direct_enabled) {
+        impl_->direct->reset();
+    }
+    impl_->direct_enabled = enabled;
 }
 
 void Decoder::set_hrtf_override(const HrtfOverride& hrtf) {

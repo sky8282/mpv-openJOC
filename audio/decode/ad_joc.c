@@ -78,6 +78,10 @@ const struct m_sub_options ad_joc_conf = {
                                   {"off", 0}, {"fixed", 1}, {"airpods", 2})},
         {"recenter-sec", OPT_DOUBLE(recenter_sec), M_RANGE(0.5, 30.0)},
         {"gain-db", OPT_DOUBLE(gain_db), M_RANGE(-60.0, 12.0)},
+        {"yaw", OPT_DOUBLE(yaw_deg), M_RANGE(-180.0, 180.0)},
+        {"pitch", OPT_DOUBLE(pitch_deg), M_RANGE(-90.0, 90.0)},
+        {"roll", OPT_DOUBLE(roll_deg), M_RANGE(-90.0, 90.0)},
+        {"rotate-dps", OPT_DOUBLE(rotate_dps), M_RANGE(-360.0, 360.0)},
         {"int24", OPT_BOOL(int24)},
         {"ctrl-port", OPT_INT(ctrl_port), M_RANGE(0, 65535)},
         {"scene-port", OPT_INT(scene_port), M_RANGE(0, 65535)},
@@ -96,6 +100,10 @@ const struct m_sub_options ad_joc_conf = {
         .head_track_mode = 1,
         .recenter_sec = 4.0,
         .gain_db = 0.0,
+        .yaw_deg = 0.0,
+        .pitch_deg = 0.0,
+        .roll_deg = 0.0,
+        .rotate_dps = 0.0,
         .ctrl_port = 0,
         .scene_port = 0,
     },
@@ -449,6 +457,21 @@ struct priv {
     uint32_t head_track_mode;
     double recenter_sec;
     double base_gain_db;
+    double base_yaw;
+    double base_pitch;
+    double base_roll;
+    double rotate_rad_per_sec;
+    uint64_t last_rotate_frame;
+    bool cli_pose_pending;
+    double udp_yaw;
+    double udp_pitch;
+    double udp_roll;
+    double udp_x;
+    double udp_y;
+    double udp_z;
+    double udp_focus;
+    double udp_height;
+    float udp_gains[16];
     bool int24;
     int ctrl_port;
     int scene_port;
@@ -478,9 +501,32 @@ static uint32_t map_binaural_profile(int mpv_mode)
     }
 }
 
+static double wrap_rad(double a)
+{
+    const double pi = 3.14159265358979323846;
+    const double tau = 6.28318530717958647692;
+    if (!isfinite(a))
+        return 0.0;
+    a = fmod(a + pi, tau);
+    if (a < 0.0)
+        a += tau;
+    return a - pi;
+}
+
+static double clamp_angle(double a, double limit)
+{
+    if (!isfinite(a))
+        return 0.0;
+    if (a > limit)
+        return limit;
+    if (a < -limit)
+        return -limit;
+    return a;
+}
+
 static void poll_and_apply_controls(struct priv *p)
 {
-    if (!p->stream || p->ctrl_port <= 0)
+    if (!p->stream)
         return;
 
     bool do_ctrl = false;
@@ -488,66 +534,73 @@ static void poll_and_apply_controls(struct priv *p)
     bool do_ht = false;
     uint32_t ht_mode = p->head_track_mode;
     uint32_t recenter_now = 0;
-    double yaw = 0.0, pitch = 0.0, roll = 0.0;
-    double x = 0.0, y = 0.0, z = 0.0;
-    double focus = 0.0, height = 1.0, gain_db = 0.0;
-    float gains[16];
+    double gain_db = 0.0;
 
-    joc_mutex_lock(&g_udp.lock);
-    udp_drain_controls_locked();
-    p->applied_ctrl_seq = g_udp.last_ctrl_seq;
-    if (g_udp.ctrl_gen != p->applied_ctrl_gen) {
-        p->applied_ctrl_gen = g_udp.ctrl_gen;
-        yaw = g_udp.yaw;
-        pitch = g_udp.pitch;
-        roll = g_udp.roll;
-        x = g_udp.x;
-        y = g_udp.y;
-        z = g_udp.z;
-        focus = g_udp.focus;
-        height = g_udp.height;
-        memcpy(gains, g_udp.gains, sizeof(gains));
-        do_ctrl = true;
-    }
-    if (g_udp.gain_gen != p->applied_gain_gen) {
-        p->applied_gain_gen = g_udp.gain_gen;
-        gain_db = g_udp.gain_db;
-        do_gain = true;
-    }
-    if (g_udp.ht_gen != p->applied_ht_gen) {
-        p->applied_ht_gen = g_udp.ht_gen;
-        if (g_udp.ht_mode_set) {
-            ht_mode = g_udp.ht_mode;
-            p->head_track_mode = ht_mode;
-            if (!do_ctrl) {
-                yaw = g_udp.yaw;
-                pitch = g_udp.pitch;
-                roll = g_udp.roll;
-                x = g_udp.x;
-                y = g_udp.y;
-                z = g_udp.z;
-                focus = g_udp.focus;
-                height = g_udp.height;
-                memcpy(gains, g_udp.gains, sizeof(gains));
+    if (p->ctrl_port > 0) {
+        joc_mutex_lock(&g_udp.lock);
+        udp_drain_controls_locked();
+        p->applied_ctrl_seq = g_udp.last_ctrl_seq;
+        if (g_udp.ctrl_gen != p->applied_ctrl_gen) {
+            p->applied_ctrl_gen = g_udp.ctrl_gen;
+            p->udp_yaw = g_udp.yaw;
+            p->udp_pitch = g_udp.pitch;
+            p->udp_roll = g_udp.roll;
+            p->udp_x = g_udp.x;
+            p->udp_y = g_udp.y;
+            p->udp_z = g_udp.z;
+            p->udp_focus = g_udp.focus;
+            p->udp_height = g_udp.height;
+            memcpy(p->udp_gains, g_udp.gains, sizeof(p->udp_gains));
+            do_ctrl = true;
+        }
+        if (g_udp.gain_gen != p->applied_gain_gen) {
+            p->applied_gain_gen = g_udp.gain_gen;
+            gain_db = g_udp.gain_db;
+            do_gain = true;
+        }
+        if (g_udp.ht_gen != p->applied_ht_gen) {
+            p->applied_ht_gen = g_udp.ht_gen;
+            if (g_udp.ht_mode_set) {
+                ht_mode = g_udp.ht_mode;
+                p->head_track_mode = ht_mode;
                 do_ctrl = true;
             }
+            if (g_udp.ht_recenter_seq != p->applied_recenter_seq) {
+                p->applied_recenter_seq = g_udp.ht_recenter_seq;
+                recenter_now = 1;
+            }
+            do_ht = true;
         }
-        if (g_udp.ht_recenter_seq != p->applied_recenter_seq) {
-            p->applied_recenter_seq = g_udp.ht_recenter_seq;
-            recenter_now = 1;
-        }
-        do_ht = true;
+        joc_mutex_unlock(&g_udp.lock);
     }
-    joc_mutex_unlock(&g_udp.lock);
+
+    if (p->cli_pose_pending) {
+        p->cli_pose_pending = false;
+        p->last_rotate_frame = p->frames_in;
+        do_ctrl = true;
+    } else if (p->rotate_rad_per_sec != 0.0 && p->frames_in != p->last_rotate_frame) {
+        p->last_rotate_frame = p->frames_in;
+        do_ctrl = true;
+    }
 
     if (do_ht && p->out_mode != JOC_MODE_OBJECTS16) {
         joc_set_head_tracking(p->stream, ht_mode, p->recenter_sec, recenter_now);
     }
     if (do_ctrl && p->out_mode != JOC_MODE_OBJECTS16) {
+        double rot_yaw = 0.0;
+        if (p->rotate_rad_per_sec != 0.0) {
+            double t = (double)p->frames_in * (double)JOC_FRAME_SAMPLES / 48000.0;
+            rot_yaw = p->rotate_rad_per_sec * t;
+        }
+        double yaw = wrap_rad(p->base_yaw + rot_yaw + p->udp_yaw);
+        double pitch = clamp_angle(p->base_pitch + p->udp_pitch, 1.5707963267948966);
+        double roll = clamp_angle(p->base_roll + p->udp_roll, 1.5707963267948966);
         double eff_yaw = (p->head_track_mode == JOC_HEAD_TRACK_OFF) ? 0.0 : yaw;
         double eff_pitch = (p->head_track_mode == JOC_HEAD_TRACK_OFF) ? 0.0 : pitch;
         double eff_roll = (p->head_track_mode == JOC_HEAD_TRACK_OFF) ? 0.0 : roll;
-        joc_set_controls(p->stream, eff_yaw, eff_pitch, eff_roll, x, y, z, focus, height, gains);
+        joc_set_controls(p->stream, eff_yaw, eff_pitch, eff_roll,
+                         p->udp_x, p->udp_y, p->udp_z,
+                         p->udp_focus, p->udp_height, p->udp_gains);
     }
     if (do_gain) {
         joc_set_gain(p->stream, p->base_gain_db + gain_db);
@@ -977,6 +1030,12 @@ static void ad_joc_reset(struct mp_filter *f)
     struct priv *p = f->priv;
     if (p->path == PATH_UNDECIDED)
         clear_probe_packets(p);
+    p->frames_in = 0;
+    p->samples_out = 0;
+    p->last_report = 0;
+    p->last_rotate_frame = UINT64_MAX;
+    p->cli_pose_pending = (p->base_yaw != 0.0 || p->base_pitch != 0.0 ||
+                           p->base_roll != 0.0 || p->rotate_rad_per_sec != 0.0);
     if (p->stream) {
         if (joc_reset(p->stream) != 0) {
             MP_ERR(f, "cannot reset the renderer after a seek: %s\n",
@@ -990,9 +1049,6 @@ static void ad_joc_reset(struct mp_filter *f)
         poll_and_apply_controls(p);
         emit_reset_scene_udp(p);
     }
-    p->frames_in = 0;
-    p->samples_out = 0;
-    p->last_report = 0;
     if (p->avctx)
         avcodec_flush_buffers(p->avctx);
     if (p->path == PATH_NATIVE)
@@ -1182,6 +1238,14 @@ static struct mp_decoder *create(struct mp_filter *parent,
                             ? mp_get_user_path(p, da->global, opts->layout_file)
                             : NULL;
 
+    uint32_t init_ht_mode = (uint32_t)opts->head_track_mode;
+    if (opts->ctrl_port > 0) {
+        joc_mutex_lock(&g_udp.lock);
+        if (g_udp.ht_mode_set)
+            init_ht_mode = g_udp.ht_mode;
+        joc_mutex_unlock(&g_udp.lock);
+    }
+
     p->profile = map_binaural_profile(opts->binaural_mode);
     p->stream = joc_open_file_v2((uint32_t)opts->engine,
                                  mode,
@@ -1192,7 +1256,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
                                  binaural ? hrtf_path : NULL,
                                  layout,
                                  layout_file,
-                                 (uint32_t)opts->head_track_mode,
+                                 init_ht_mode,
                                  opts->recenter_sec);
     if (!p->stream) {
         MP_ERR(da, "cannot create joc_native stream: %s\n", joc_last_error_cstr());
@@ -1251,12 +1315,23 @@ static struct mp_decoder *create(struct mp_filter *parent,
     mp_aframe_set_rate(p->fmt, 48000);
     p->pool = mp_aframe_pool_create(p);
 
+    const double deg2rad = 3.14159265358979323846 / 180.0;
     p->public.f = da;
     p->binaural = binaural;
     p->out_mode = mode;
-    p->head_track_mode = (uint32_t)opts->head_track_mode;
+    p->head_track_mode = init_ht_mode;
     p->recenter_sec = opts->recenter_sec;
     p->base_gain_db = opts->gain_db;
+    p->base_yaw = opts->yaw_deg * deg2rad;
+    p->base_pitch = opts->pitch_deg * deg2rad;
+    p->base_roll = opts->roll_deg * deg2rad;
+    p->rotate_rad_per_sec = opts->rotate_dps * deg2rad;
+    p->last_rotate_frame = UINT64_MAX;
+    p->cli_pose_pending = (p->base_yaw != 0.0 || p->base_pitch != 0.0 ||
+                           p->base_roll != 0.0 || p->rotate_rad_per_sec != 0.0);
+    p->udp_height = 1.0;
+    for (int i = 0; i < 16; i++)
+        p->udp_gains[i] = 1.0f;
     p->codec = codec;
     p->path = PATH_UNDECIDED;
     p->int24 = opts->int24;
@@ -1264,10 +1339,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->scene_port = opts->scene_port;
     p->applied_ctrl_gen = 0;
     p->applied_gain_gen = 0;
+    p->applied_ht_gen = 0;
     joc_mutex_lock(&g_udp.lock);
-    g_udp.ht_mode = p->head_track_mode;
-    g_udp.ht_mode_set = false;
-    p->applied_ht_gen = g_udp.ht_gen;
+    if (!g_udp.ht_mode_set)
+        g_udp.ht_mode = p->head_track_mode;
     p->applied_recenter_seq = g_udp.ht_recenter_seq;
     joc_mutex_unlock(&g_udp.lock);
 

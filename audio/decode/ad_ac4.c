@@ -63,6 +63,10 @@ const struct m_sub_options ad_ac4_conf = {
         {"recenter-sec", OPT_DOUBLE(recenter_sec), M_RANGE(0.5, 30.0)},
         {"int24", OPT_BOOL(int24)},
         {"gain-db", OPT_DOUBLE(gain_db), M_RANGE(-60.0, 12.0)},
+        {"yaw", OPT_DOUBLE(yaw_deg), M_RANGE(-180.0, 180.0)},
+        {"pitch", OPT_DOUBLE(pitch_deg), M_RANGE(-90.0, 90.0)},
+        {"roll", OPT_DOUBLE(roll_deg), M_RANGE(-90.0, 90.0)},
+        {"rotate-dps", OPT_DOUBLE(rotate_dps), M_RANGE(-360.0, 360.0)},
         {"ctrl-port", OPT_INT(ctrl_port), M_RANGE(0, 65535)},
         {"scene-port", OPT_INT(scene_port), M_RANGE(0, 65535)},
         {"ims-profile", OPT_STRING(ims_profile), .flags = M_OPT_FILE},
@@ -93,6 +97,10 @@ const struct m_sub_options ad_ac4_conf = {
         .recenter_sec = 4.0,
         .int24 = false,
         .gain_db = 0.0,
+        .yaw_deg = 0.0,
+        .pitch_deg = 0.0,
+        .roll_deg = 0.0,
+        .rotate_dps = 0.0,
         .ctrl_port = 0,
         .scene_port = 0,
         .ims_profile = "",
@@ -565,6 +573,21 @@ struct priv {
     uint32_t head_track_mode;
     double recenter_sec;
     double base_gain_db;
+    double base_yaw;
+    double base_pitch;
+    double base_roll;
+    double rotate_rad_per_sec;
+    uint64_t last_rotate_frame;
+    bool cli_pose_pending;
+    double udp_yaw;
+    double udp_pitch;
+    double udp_roll;
+    double udp_x;
+    double udp_y;
+    double udp_z;
+    double udp_focus;
+    double udp_height;
+    float udp_gains[AC4_MAX_CHANNELS];
     int ctrl_port;
     int scene_port;
     bool udp_registered;
@@ -600,9 +623,32 @@ static float quantize_int24(float v)
     return floorf(v * 8388607.0f + 0.5f) / 8388607.0f;
 }
 
+static double ac4_wrap_rad(double a)
+{
+    const double pi = 3.14159265358979323846;
+    const double tau = 6.28318530717958647692;
+    if (!isfinite(a))
+        return 0.0;
+    a = fmod(a + pi, tau);
+    if (a < 0.0)
+        a += tau;
+    return a - pi;
+}
+
+static double ac4_clamp_angle(double a, double limit)
+{
+    if (!isfinite(a))
+        return 0.0;
+    if (a > limit)
+        return limit;
+    if (a < -limit)
+        return -limit;
+    return a;
+}
+
 static void poll_and_apply_controls(struct priv *p)
 {
-    if (!p->stream || p->ctrl_port <= 0)
+    if (!p->stream)
         return;
 
     bool do_ctrl = false;
@@ -613,91 +659,99 @@ static void poll_and_apply_controls(struct priv *p)
     bool do_ims_profile = false;
     uint32_t ht_mode = p->head_track_mode;
     uint32_t recenter_now = 0;
-    double yaw = 0.0, pitch = 0.0, roll = 0.0;
-    double x = 0.0, y = 0.0, z = 0.0;
-    double focus = 0.0, height = 1.0, gain_db = 0.0;
-    float gains[AC4_MAX_CHANNELS];
+    double gain_db = 0.0;
     float ims_room_mix = 1.0f, ims_direct_mix = 1.0f, ims_room_tilt = 0.0f;
     float ims_room_size = 1.0f, ims_decay = 1.0f, ims_hf_damp = 0.0f, ims_diffusion = -1.0f;
     int32_t ims_predelay = 0;
     uint32_t ims_mode = 1;
     char ims_profile[64] = {0};
 
-    ac4_mutex_lock(&g_ac4_udp.lock);
-    ac4_udp_drain_controls_locked();
-    p->applied_ctrl_seq = g_ac4_udp.last_any_seq;
-    if (g_ac4_udp.ctrl_gen != p->applied_ctrl_gen) {
-        p->applied_ctrl_gen = g_ac4_udp.ctrl_gen;
-        yaw = g_ac4_udp.yaw;
-        pitch = g_ac4_udp.pitch;
-        roll = g_ac4_udp.roll;
-        x = g_ac4_udp.x;
-        y = g_ac4_udp.y;
-        z = g_ac4_udp.z;
-        focus = g_ac4_udp.focus;
-        height = g_ac4_udp.height;
-        memcpy(gains, g_ac4_udp.gains, sizeof(gains));
-        do_ctrl = true;
-    }
-    if (g_ac4_udp.gain_gen != p->applied_gain_gen) {
-        p->applied_gain_gen = g_ac4_udp.gain_gen;
-        gain_db = g_ac4_udp.gain_db;
-        do_gain = true;
-    }
-    if (g_ac4_udp.ht_gen != p->applied_ht_gen) {
-        p->applied_ht_gen = g_ac4_udp.ht_gen;
-        if (g_ac4_udp.ht_mode_set) {
-            ht_mode = g_ac4_udp.ht_mode;
-            p->head_track_mode = ht_mode;
-            if (!do_ctrl) {
-                yaw = g_ac4_udp.yaw;
-                pitch = g_ac4_udp.pitch;
-                roll = g_ac4_udp.roll;
-                x = g_ac4_udp.x;
-                y = g_ac4_udp.y;
-                z = g_ac4_udp.z;
-                focus = g_ac4_udp.focus;
-                height = g_ac4_udp.height;
-                memcpy(gains, g_ac4_udp.gains, sizeof(gains));
+    if (p->ctrl_port > 0) {
+        ac4_mutex_lock(&g_ac4_udp.lock);
+        ac4_udp_drain_controls_locked();
+        p->applied_ctrl_seq = g_ac4_udp.last_any_seq;
+        if (g_ac4_udp.ctrl_gen != p->applied_ctrl_gen) {
+            p->applied_ctrl_gen = g_ac4_udp.ctrl_gen;
+            p->udp_yaw = g_ac4_udp.yaw;
+            p->udp_pitch = g_ac4_udp.pitch;
+            p->udp_roll = g_ac4_udp.roll;
+            p->udp_x = g_ac4_udp.x;
+            p->udp_y = g_ac4_udp.y;
+            p->udp_z = g_ac4_udp.z;
+            p->udp_focus = g_ac4_udp.focus;
+            p->udp_height = g_ac4_udp.height;
+            memcpy(p->udp_gains, g_ac4_udp.gains, sizeof(p->udp_gains));
+            do_ctrl = true;
+        }
+        if (g_ac4_udp.gain_gen != p->applied_gain_gen) {
+            p->applied_gain_gen = g_ac4_udp.gain_gen;
+            gain_db = g_ac4_udp.gain_db;
+            do_gain = true;
+        }
+        if (g_ac4_udp.ht_gen != p->applied_ht_gen) {
+            p->applied_ht_gen = g_ac4_udp.ht_gen;
+            if (g_ac4_udp.ht_mode_set) {
+                ht_mode = g_ac4_udp.ht_mode;
+                p->head_track_mode = ht_mode;
                 do_ctrl = true;
             }
+            if (g_ac4_udp.ht_recenter_seq != p->applied_recenter_seq) {
+                p->applied_recenter_seq = g_ac4_udp.ht_recenter_seq;
+                recenter_now = 1;
+            }
+            do_ht = true;
         }
-        if (g_ac4_udp.ht_recenter_seq != p->applied_recenter_seq) {
-            p->applied_recenter_seq = g_ac4_udp.ht_recenter_seq;
-            recenter_now = 1;
+        if (g_ac4_udp.ims_tuning_gen != p->applied_ims_tuning_gen) {
+            p->applied_ims_tuning_gen = g_ac4_udp.ims_tuning_gen;
+            ims_room_mix = g_ac4_udp.ims_room_mix;
+            ims_direct_mix = g_ac4_udp.ims_direct_mix;
+            ims_room_tilt = g_ac4_udp.ims_room_tilt;
+            ims_room_size = g_ac4_udp.ims_room_size;
+            ims_decay = g_ac4_udp.ims_decay;
+            ims_hf_damp = g_ac4_udp.ims_hf_damp;
+            ims_diffusion = g_ac4_udp.ims_diffusion;
+            ims_predelay = g_ac4_udp.ims_predelay;
+            do_ims_tuning = true;
         }
-        do_ht = true;
+        if (g_ac4_udp.ims_mode_gen != p->applied_ims_mode_gen) {
+            p->applied_ims_mode_gen = g_ac4_udp.ims_mode_gen;
+            ims_mode = g_ac4_udp.ims_mode;
+            do_ims_mode = true;
+        }
+        if (g_ac4_udp.ims_profile_gen != p->applied_ims_profile_gen) {
+            p->applied_ims_profile_gen = g_ac4_udp.ims_profile_gen;
+            memcpy(ims_profile, g_ac4_udp.ims_profile, sizeof(ims_profile));
+            do_ims_profile = true;
+        }
+        ac4_mutex_unlock(&g_ac4_udp.lock);
     }
-    if (g_ac4_udp.ims_tuning_gen != p->applied_ims_tuning_gen) {
-        p->applied_ims_tuning_gen = g_ac4_udp.ims_tuning_gen;
-        ims_room_mix = g_ac4_udp.ims_room_mix;
-        ims_direct_mix = g_ac4_udp.ims_direct_mix;
-        ims_room_tilt = g_ac4_udp.ims_room_tilt;
-        ims_room_size = g_ac4_udp.ims_room_size;
-        ims_decay = g_ac4_udp.ims_decay;
-        ims_hf_damp = g_ac4_udp.ims_hf_damp;
-        ims_diffusion = g_ac4_udp.ims_diffusion;
-        ims_predelay = g_ac4_udp.ims_predelay;
-        do_ims_tuning = true;
+
+    if (p->cli_pose_pending) {
+        p->cli_pose_pending = false;
+        p->last_rotate_frame = p->frames_in;
+        do_ctrl = true;
+    } else if (p->rotate_rad_per_sec != 0.0 && p->frames_in != p->last_rotate_frame) {
+        p->last_rotate_frame = p->frames_in;
+        do_ctrl = true;
     }
-    if (g_ac4_udp.ims_mode_gen != p->applied_ims_mode_gen) {
-        p->applied_ims_mode_gen = g_ac4_udp.ims_mode_gen;
-        ims_mode = g_ac4_udp.ims_mode;
-        do_ims_mode = true;
-    }
-    if (g_ac4_udp.ims_profile_gen != p->applied_ims_profile_gen) {
-        p->applied_ims_profile_gen = g_ac4_udp.ims_profile_gen;
-        memcpy(ims_profile, g_ac4_udp.ims_profile, sizeof(ims_profile));
-        do_ims_profile = true;
-    }
-    ac4_mutex_unlock(&g_ac4_udp.lock);
 
     if (do_ctrl) {
+        double rot_yaw = 0.0;
+        if (p->rotate_rad_per_sec != 0.0) {
+            int32_t buf = ac4_buffered(p->stream);
+            uint64_t total_samples = p->samples_out + (buf > 0 ? (uint64_t)buf : 0);
+            double sr = (double)(p->samplerate > 0 ? p->samplerate : 48000);
+            rot_yaw = p->rotate_rad_per_sec * ((double)total_samples / sr);
+        }
+        double yaw = ac4_wrap_rad(p->base_yaw + rot_yaw + p->udp_yaw);
+        double pitch = ac4_clamp_angle(p->base_pitch + p->udp_pitch, 1.5707963267948966);
+        double roll = ac4_clamp_angle(p->base_roll + p->udp_roll, 1.5707963267948966);
         double eff_yaw = (p->head_track_mode == AC4_HEAD_TRACK_OFF) ? 0.0 : yaw;
         double eff_pitch = (p->head_track_mode == AC4_HEAD_TRACK_OFF) ? 0.0 : pitch;
         double eff_roll = (p->head_track_mode == AC4_HEAD_TRACK_OFF) ? 0.0 : roll;
         ac4_set_controls_v2(p->stream, eff_yaw, eff_pitch, eff_roll,
-                            x, y, z, focus, height, gains, AC4_MAX_CHANNELS);
+                            p->udp_x, p->udp_y, p->udp_z,
+                            p->udp_focus, p->udp_height, p->udp_gains, AC4_MAX_CHANNELS);
     }
     if (do_ht)
         ac4_set_head_tracking(p->stream, ht_mode, p->recenter_sec, recenter_now);
@@ -987,6 +1041,11 @@ static void ad_ac4_process(struct mp_filter *f)
 static void ad_ac4_reset(struct mp_filter *f)
 {
     struct priv *p = f->priv;
+    p->frames_in = 0;
+    p->samples_out = 0;
+    p->last_rotate_frame = UINT64_MAX;
+    p->cli_pose_pending = (p->base_yaw != 0.0 || p->base_pitch != 0.0 ||
+                           p->base_roll != 0.0 || p->rotate_rad_per_sec != 0.0);
     if (p->stream) {
         if (ac4_reset(p->stream) != 0)
             MP_ERR(f, "ac4 reset failed: %s\n", ac4_last_error_cstr());
@@ -996,8 +1055,6 @@ static void ad_ac4_reset(struct mp_filter *f)
         poll_and_apply_controls(p);
         emit_reset_scene_udp(p);
     }
-    p->frames_in = 0;
-    p->samples_out = 0;
     p->last_diag_frame = 0;
     p->last_logged_non_finite = 0;
     p->last_logged_concealed = 0;
@@ -1079,12 +1136,31 @@ static struct mp_decoder *create(struct mp_filter *parent,
         extradata_size = (size_t)codec->lav_codecpar->extradata_size;
     }
 
+    uint32_t init_ht_mode = (uint32_t)opts->head_track_mode;
+    if (opts->ctrl_port > 0) {
+        ac4_mutex_lock(&g_ac4_udp.lock);
+        if (g_ac4_udp.ht_mode_set)
+            init_ht_mode = g_ac4_udp.ht_mode;
+        ac4_mutex_unlock(&g_ac4_udp.lock);
+    }
+
+    const double deg2rad = 3.14159265358979323846 / 180.0;
     p->binaural = (eff_mode == AC4_MODE_BINAURAL);
     p->int24 = opts->int24;
     p->profile = profile;
-    p->head_track_mode = (uint32_t)opts->head_track_mode;
+    p->head_track_mode = init_ht_mode;
     p->recenter_sec = opts->recenter_sec;
     p->base_gain_db = opts->gain_db;
+    p->base_yaw = opts->yaw_deg * deg2rad;
+    p->base_pitch = opts->pitch_deg * deg2rad;
+    p->base_roll = opts->roll_deg * deg2rad;
+    p->rotate_rad_per_sec = opts->rotate_dps * deg2rad;
+    p->last_rotate_frame = UINT64_MAX;
+    p->cli_pose_pending = (p->base_yaw != 0.0 || p->base_pitch != 0.0 ||
+                           p->base_roll != 0.0 || p->rotate_rad_per_sec != 0.0);
+    p->udp_height = 1.0;
+    for (int i = 0; i < AC4_MAX_CHANNELS; i++)
+        p->udp_gains[i] = 1.0f;
     p->ctrl_port = opts->ctrl_port;
     p->scene_port = opts->scene_port;
     if (p->ctrl_port > 0 || p->scene_port > 0) {
@@ -1135,10 +1211,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->public.f = da;
     p->next_pts = MP_NOPTS_VALUE;
     p->last_pkt_pts = MP_NOPTS_VALUE;
+    p->applied_ht_gen = 0;
     ac4_mutex_lock(&g_ac4_udp.lock);
-    g_ac4_udp.ht_mode = p->head_track_mode;
-    g_ac4_udp.ht_mode_set = false;
-    p->applied_ht_gen = g_ac4_udp.ht_gen;
+    if (!g_ac4_udp.ht_mode_set)
+        g_ac4_udp.ht_mode = p->head_track_mode;
     p->applied_recenter_seq = g_ac4_udp.ht_recenter_seq;
     ac4_mutex_unlock(&g_ac4_udp.lock);
     poll_and_apply_controls(p);

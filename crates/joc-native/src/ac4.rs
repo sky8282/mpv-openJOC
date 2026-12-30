@@ -2170,9 +2170,9 @@ fn ingest_frame(
     let used_bytes = n_samples * ch * 2;
     let slice = &plane[..used_bytes.min(plane.len())];
     pcm.reserve(n_samples * ch);
-    let scale = gain_linear / 32768.0_f32;
+    const SCALE: f32 = 1.0_f32 / 32768.0_f32;
     for chunk in slice.chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * scale;
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * SCALE;
         pcm.push(if s.is_finite() { s } else { 0.0 });
     }
 }
@@ -2209,7 +2209,7 @@ fn drain_worker(
             }
             Ok(_) => {}
             Err(Error::NeedMore) | Err(Error::Eof) => {
-                if flush_tail {
+                if flush_tail && renderer.initialized {
                     renderer.flush(gain_linear, &mut pcm);
                 }
                 let mut decoded = renderer.make_empty_decoded(
@@ -3376,7 +3376,7 @@ pub unsafe extern "C" fn ac4_pack_scene(
             ref_pose: stream.last_ref_pose,
             focus: stream.last_focus,
             height: stream.last_height,
-            gain_db: stream.last_gain_db,
+            gain_db: 0.0,
             speaker_rms: [0.0; 16],
             hrtf_name: &stream.hrtf_name,
         };

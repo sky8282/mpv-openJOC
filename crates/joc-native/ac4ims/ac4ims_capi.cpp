@@ -17,6 +17,8 @@ struct Ac4ImsHandle {
     int32_t bands = 64;
     bool has_room = false;
     bool use_binaural = true;
+    bool direct_active = false;
+    int direct_warmup = 0;
     double binaural_mix = 1.0;
 };
 
@@ -53,6 +55,21 @@ ac4ims::Tuning to_cpp_tuning(const Ac4ImsTuning& src) {
 }
 
 int32_t copy_view(Ac4ImsHandle* handle, ac4ims::PcmView view, float* out_pcm, size_t max_frames) {
+    if (handle->direct_warmup > 0) {
+        --handle->direct_warmup;
+        auto src = !view.binaural.empty() ? view.binaural : view.stereo;
+        size_t count = std::min(src.size(), max_frames);
+        if (out_pcm && count > 0) {
+            for (size_t i = 0; i < count; ++i) {
+                double l = src[i][0];
+                double r = src[i][1];
+                out_pcm[2 * i] = std::isfinite(l) ? static_cast<float>(l) : 0.0f;
+                out_pcm[2 * i + 1] = std::isfinite(r) ? static_cast<float>(r) : 0.0f;
+            }
+        }
+        return static_cast<int32_t>(count);
+    }
+
     double target = handle->use_binaural ? 1.0 : 0.0;
     bool has_both = !view.binaural.empty() && !view.stereo.empty();
     if (!has_both) {
@@ -75,6 +92,10 @@ int32_t copy_view(Ac4ImsHandle* handle, ac4ims::PcmView view, float* out_pcm, si
     size_t count = std::min(std::min(view.binaural.size(), view.stereo.size()), max_frames);
     if (std::abs(handle->binaural_mix - target) < 1e-6) {
         handle->binaural_mix = target;
+        if (handle->use_binaural && handle->direct_active) {
+            handle->decoder->set_direct_enabled(false);
+            handle->direct_active = false;
+        }
         auto src = handle->use_binaural ? view.binaural : view.stereo;
         if (out_pcm && count > 0) {
             for (size_t i = 0; i < count; ++i) {
@@ -107,6 +128,10 @@ int32_t copy_view(Ac4ImsHandle* handle, ac4ims::PcmView view, float* out_pcm, si
         mix = mix < target ? std::min(target, mix + delta) : std::max(target, mix - delta);
     }
     handle->binaural_mix = mix;
+    if (handle->use_binaural && handle->binaural_mix >= 1.0 - 1e-6 && handle->direct_active) {
+        handle->decoder->set_direct_enabled(false);
+        handle->direct_active = false;
+    }
     return static_cast<int32_t>(count);
 }
 
@@ -151,6 +176,8 @@ Ac4ImsHandle* ac4ims_create_from_memory(
         }
         auto mode = h->has_room ? ac4ims::Output::paired : ac4ims::Output::single;
         h->decoder = std::make_unique<ac4ims::Decoder>(opts, mode);
+        h->direct_active = h->has_room && !h->use_binaural;
+        h->decoder->set_direct_enabled(h->direct_active);
         return h.release();
     } catch (const std::exception& e) {
         set_last_error(e.what());
@@ -180,6 +207,8 @@ Ac4ImsHandle* ac4ims_create_from_file(
         }
         auto mode = h->has_room ? ac4ims::Output::paired : ac4ims::Output::single;
         h->decoder = std::make_unique<ac4ims::Decoder>(opts, mode);
+        h->direct_active = h->has_room && !h->use_binaural;
+        h->decoder->set_direct_enabled(h->direct_active);
         return h.release();
     } catch (const std::exception& e) {
         set_last_error(e.what());
@@ -203,6 +232,9 @@ int32_t ac4ims_reset(Ac4ImsHandle* handle) {
     try {
         handle->decoder->reset();
         handle->binaural_mix = handle->use_binaural ? 1.0 : 0.0;
+        handle->direct_warmup = 0;
+        handle->direct_active = handle->has_room && !handle->use_binaural;
+        handle->decoder->set_direct_enabled(handle->direct_active);
         return 0;
     } catch (const std::exception& e) {
         set_last_error(e.what());
@@ -239,6 +271,9 @@ int32_t ac4ims_set_room_memory(
             opts.room_data.assign(sv.data(), sv.size());
             auto dec = std::make_unique<ac4ims::Decoder>(opts, ac4ims::Output::paired);
             dec->set_tuning(handle->tuning);
+            handle->direct_active = !handle->use_binaural;
+            handle->direct_warmup = 0;
+            dec->set_direct_enabled(handle->direct_active);
             handle->decoder = std::move(dec);
             handle->has_room = true;
         } else {
@@ -274,6 +309,9 @@ int32_t ac4ims_set_room_file(
             opts.headphones = std::move(p);
             auto dec = std::make_unique<ac4ims::Decoder>(opts, ac4ims::Output::paired);
             dec->set_tuning(handle->tuning);
+            handle->direct_active = !handle->use_binaural;
+            handle->direct_warmup = 0;
+            dec->set_direct_enabled(handle->direct_active);
             handle->decoder = std::move(dec);
             handle->has_room = true;
         } else {
@@ -291,7 +329,23 @@ int32_t ac4ims_set_room_file(
 
 void ac4ims_set_binaural(Ac4ImsHandle* handle, int32_t use_binaural) {
     if (!handle) return;
-    handle->use_binaural = use_binaural != 0;
+    bool next = use_binaural != 0;
+    if (next == handle->use_binaural) return;
+    handle->use_binaural = next;
+    if (!handle->decoder || !handle->has_room) return;
+    if (!next) {
+        if (!handle->direct_active) {
+            handle->decoder->set_direct_enabled(true);
+            handle->direct_active = true;
+            handle->direct_warmup = 1;
+        }
+    } else {
+        handle->direct_warmup = 0;
+        if (handle->binaural_mix >= 1.0 - 1e-6 && handle->direct_active) {
+            handle->decoder->set_direct_enabled(false);
+            handle->direct_active = false;
+        }
+    }
 }
 
 void ac4ims_set_tuning(Ac4ImsHandle* handle, const Ac4ImsTuning* tuning) {

@@ -14,10 +14,10 @@
 struct Ac4ImsHandle {
     std::unique_ptr<ac4ims::Decoder> decoder;
     ac4ims::Tuning tuning{};
-    ac4ims::HrtfOverride hrtf_override{};
     int32_t bands = 64;
     bool has_room = false;
     bool use_binaural = true;
+    double binaural_mix = 1.0;
 };
 
 namespace {
@@ -52,19 +52,61 @@ ac4ims::Tuning to_cpp_tuning(const Ac4ImsTuning& src) {
     return t;
 }
 
-int32_t copy_view(const Ac4ImsHandle* handle, ac4ims::PcmView view, float* out_pcm, size_t max_frames) {
-    auto src = (handle->use_binaural && !view.binaural.empty())
-        ? view.binaural
-        : (!view.stereo.empty() ? view.stereo : view.binaural);
-    size_t count = std::min(src.size(), max_frames);
+int32_t copy_view(Ac4ImsHandle* handle, ac4ims::PcmView view, float* out_pcm, size_t max_frames) {
+    double target = handle->use_binaural ? 1.0 : 0.0;
+    bool has_both = !view.binaural.empty() && !view.stereo.empty();
+    if (!has_both) {
+        handle->binaural_mix = target;
+        auto src = (handle->use_binaural && !view.binaural.empty())
+            ? view.binaural
+            : (!view.stereo.empty() ? view.stereo : view.binaural);
+        size_t count = std::min(src.size(), max_frames);
+        if (out_pcm && count > 0) {
+            for (size_t i = 0; i < count; ++i) {
+                double l = src[i][0];
+                double r = src[i][1];
+                out_pcm[2 * i] = std::isfinite(l) ? static_cast<float>(l) : 0.0f;
+                out_pcm[2 * i + 1] = std::isfinite(r) ? static_cast<float>(r) : 0.0f;
+            }
+        }
+        return static_cast<int32_t>(count);
+    }
+
+    size_t count = std::min(std::min(view.binaural.size(), view.stereo.size()), max_frames);
+    if (std::abs(handle->binaural_mix - target) < 1e-6) {
+        handle->binaural_mix = target;
+        auto src = handle->use_binaural ? view.binaural : view.stereo;
+        if (out_pcm && count > 0) {
+            for (size_t i = 0; i < count; ++i) {
+                double l = src[i][0];
+                double r = src[i][1];
+                out_pcm[2 * i] = std::isfinite(l) ? static_cast<float>(l) : 0.0f;
+                out_pcm[2 * i + 1] = std::isfinite(r) ? static_cast<float>(r) : 0.0f;
+            }
+        }
+        return static_cast<int32_t>(count);
+    }
+
+    constexpr double kFadeStep = 1.0 / 256.0;
+    double mix = handle->binaural_mix;
     if (out_pcm && count > 0) {
         for (size_t i = 0; i < count; ++i) {
-            double l = src[i][0];
-            double r = src[i][1];
+            if (mix < target) {
+                mix = std::min(target, mix + kFadeStep);
+            } else if (mix > target) {
+                mix = std::max(target, mix - kFadeStep);
+            }
+            double w = mix * mix * (3.0 - 2.0 * mix);
+            double l = view.stereo[i][0] * (1.0 - w) + view.binaural[i][0] * w;
+            double r = view.stereo[i][1] * (1.0 - w) + view.binaural[i][1] * w;
             out_pcm[2 * i] = std::isfinite(l) ? static_cast<float>(l) : 0.0f;
             out_pcm[2 * i + 1] = std::isfinite(r) ? static_cast<float>(r) : 0.0f;
         }
+    } else {
+        double delta = kFadeStep * static_cast<double>(count);
+        mix = mix < target ? std::min(target, mix + delta) : std::max(target, mix - delta);
     }
+    handle->binaural_mix = mix;
     return static_cast<int32_t>(count);
 }
 
@@ -86,12 +128,8 @@ int32_t ac4ims_probe_packet(const uint8_t* data, size_t len) {
 void ac4ims_set_reference_room_memory(
     const uint8_t* room_data,
     size_t room_len) {
-    if (!room_data || room_len == 0) return;
-    try {
-        ac4ims::detail::set_reference_room_memory(
-            std::string_view(reinterpret_cast<const char*>(room_data), room_len));
-    } catch (...) {
-    }
+    (void)room_data;
+    (void)room_len;
 }
 
 Ac4ImsHandle* ac4ims_create_from_memory(
@@ -104,6 +142,7 @@ Ac4ImsHandle* ac4ims_create_from_memory(
         auto h = std::make_unique<Ac4ImsHandle>();
         h->bands = (bands >= 1 && bands <= 64) ? bands : 64;
         h->use_binaural = use_binaural != 0;
+        h->binaural_mix = h->use_binaural ? 1.0 : 0.0;
         ac4ims::Options opts;
         opts.bands = h->bands;
         if (room_data && room_len > 0) {
@@ -131,6 +170,7 @@ Ac4ImsHandle* ac4ims_create_from_file(
         auto h = std::make_unique<Ac4ImsHandle>();
         h->bands = (bands >= 1 && bands <= 64) ? bands : 64;
         h->use_binaural = use_binaural != 0;
+        h->binaural_mix = h->use_binaural ? 1.0 : 0.0;
         ac4ims::Options opts;
         opts.bands = h->bands;
         auto p = make_path(room_path);
@@ -162,6 +202,7 @@ int32_t ac4ims_reset(Ac4ImsHandle* handle) {
     clear_last_error();
     try {
         handle->decoder->reset();
+        handle->binaural_mix = handle->use_binaural ? 1.0 : 0.0;
         return 0;
     } catch (const std::exception& e) {
         set_last_error(e.what());
@@ -198,9 +239,6 @@ int32_t ac4ims_set_room_memory(
             opts.room_data.assign(sv.data(), sv.size());
             auto dec = std::make_unique<ac4ims::Decoder>(opts, ac4ims::Output::paired);
             dec->set_tuning(handle->tuning);
-            if (handle->hrtf_override.active) {
-                dec->set_hrtf_override(handle->hrtf_override);
-            }
             handle->decoder = std::move(dec);
             handle->has_room = true;
         } else {
@@ -236,9 +274,6 @@ int32_t ac4ims_set_room_file(
             opts.headphones = std::move(p);
             auto dec = std::make_unique<ac4ims::Decoder>(opts, ac4ims::Output::paired);
             dec->set_tuning(handle->tuning);
-            if (handle->hrtf_override.active) {
-                dec->set_hrtf_override(handle->hrtf_override);
-            }
             handle->decoder = std::move(dec);
             handle->has_room = true;
         } else {
@@ -278,35 +313,17 @@ int32_t ac4ims_set_hrtf_override(
     const double* room_output_im,
     int32_t has_room_output,
     const double* direct_eq) {
+    (void)room_output_re;
+    (void)room_output_im;
+    (void)has_room_output;
+    (void)direct_eq;
     if (!handle || !handle->decoder) {
         set_last_error("null ac4ims handle");
         return -1;
     }
     clear_last_error();
     try {
-        ac4ims::HrtfOverride ovr{};
-        ovr.active = true;
-        ovr.has_room_output = (has_room_output != 0 && room_output_re && room_output_im);
-        if (ovr.has_room_output) {
-            for (int e = 0; e < 2; ++e) {
-                for (int j = 0; j < 4; ++j) {
-                    for (int h = 0; h < 64; ++h) {
-                        size_t idx = (static_cast<size_t>(e) * 4 + static_cast<size_t>(j)) * 64 +
-                                     static_cast<size_t>(h);
-                        ovr.room_output_re[e][j][h] = room_output_re[idx];
-                        ovr.room_output_im[e][j][h] = room_output_im[idx];
-                    }
-                }
-            }
-        }
-        for (int e = 0; e < 2; ++e) {
-            for (int b = 0; b < 77; ++b) {
-                size_t idx = static_cast<size_t>(e) * 77 + static_cast<size_t>(b);
-                ovr.direct_eq[e][b] = direct_eq ? direct_eq[idx] : 1.0;
-            }
-        }
-        handle->hrtf_override = ovr;
-        handle->decoder->set_hrtf_override(handle->hrtf_override);
+        handle->decoder->clear_hrtf_override();
         return 0;
     } catch (const std::exception& e) {
         set_last_error(e.what());
@@ -321,7 +338,6 @@ void ac4ims_clear_hrtf_override(Ac4ImsHandle* handle) {
     if (!handle || !handle->decoder) return;
     clear_last_error();
     try {
-        handle->hrtf_override = {};
         handle->decoder->clear_hrtf_override();
     } catch (...) {
     }

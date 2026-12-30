@@ -9,9 +9,6 @@ struct Room {
     double allpass[3]{0.75, 0.75, 0.75};
     Slot damping[4]{};
     Slot output[2][4]{};
-    bool has_table_b = false;
-    double table_b_mag[2][77]{};
-    Slot table_b_room_output[2][4]{};
 };
 
 struct ImsTuning {
@@ -70,9 +67,9 @@ class Renderer {
     double cur_allpass_[3]{0.75, 0.75, 0.75};
     double tilt_gain_[64]{};
     Slot eff_damping_[4]{};
+    Slot prev_damping_[4]{};
     Slot eff_output_[2][4]{};
-    double eff_direct_eq_[2][77]{};
-    bool has_direct_eq_ = false;
+    Slot prev_output_[2][4]{};
     int cur_delays_[4]{25, 23, 17, 8};
     int prev_delays_[4]{25, 23, 17, 8};
     int cur_predelay_ = 7;

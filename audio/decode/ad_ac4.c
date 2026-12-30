@@ -1140,9 +1140,6 @@ static struct mp_decoder *create(struct mp_filter *parent,
     g_ac4_udp.ht_mode_set = false;
     p->applied_ht_gen = g_ac4_udp.ht_gen;
     p->applied_recenter_seq = g_ac4_udp.ht_recenter_seq;
-    p->applied_ims_tuning_gen = g_ac4_udp.ims_tuning_gen;
-    p->applied_ims_mode_gen = g_ac4_udp.ims_mode_gen;
-    p->applied_ims_profile_gen = g_ac4_udp.ims_profile_gen;
     ac4_mutex_unlock(&g_ac4_udp.lock);
     poll_and_apply_controls(p);
     if (!ensure_format(da)) {

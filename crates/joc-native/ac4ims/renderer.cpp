@@ -70,44 +70,76 @@ void Renderer::refresh_params() {
             ? std::clamp(room_.predelay, 1, kFeedbackRing - 1)
             : std::clamp(int(std::lround(room_.predelay * size)), 1, kFeedbackRing - 1));
 
-    bool delay_changed = next_predelay != cur_predelay_;
-    for (int j = 0; j < 4; ++j) {
-        if (next_delays[j] != cur_delays_[j]) delay_changed = true;
-    }
-    if (delay_changed) {
-        if (time_ == 0) {
-            prev_predelay_ = cur_predelay_ = next_predelay;
-            for (int j = 0; j < 4; ++j) prev_delays_[j] = cur_delays_[j] = next_delays[j];
-            xfade_rem_ = 0;
-        } else {
-            prev_predelay_ = cur_predelay_;
-            cur_predelay_ = next_predelay;
-            for (int j = 0; j < 4; ++j) {
-                prev_delays_[j] = cur_delays_[j];
-                cur_delays_[j] = next_delays[j];
-            }
-            xfade_rem_ = 32;
-        }
-    }
-
+    Slot next_damping[4]{};
     bool exact_damp = std::abs(decay - 1.0) < 1e-4 && std::abs(hf_damp) < 1e-4;
     for (int j = 0; j < 4; ++j) {
         for (int h = 0; h < 64; ++h) {
             Complex d = room_.damping[j][h];
             if (exact_damp) {
-                eff_damping_[j][h] = d;
+                next_damping[j][h] = d;
             } else {
                 double mag = std::abs(d);
                 if (mag > 1e-9) {
                     double freq_frac = h < 16 ? 0.0 : double(h - 15) / 48.0;
                     double exp_scale = std::clamp((1.0 + 0.75 * hf_damp * freq_frac) / decay, 0.2, 6.0);
                     double new_mag = std::min(0.992, std::pow(mag, exp_scale));
-                    eff_damping_[j][h] = d * (new_mag / mag);
+                    next_damping[j][h] = d * (new_mag / mag);
                 } else {
-                    eff_damping_[j][h] = d;
+                    next_damping[j][h] = d;
                 }
             }
         }
+    }
+
+    bool delay_changed = next_predelay != cur_predelay_;
+    for (int j = 0; j < 4; ++j) {
+        if (next_delays[j] != cur_delays_[j]) delay_changed = true;
+    }
+    bool filter_changed = false;
+    for (int j = 0; j < 4 && !filter_changed; ++j) {
+        for (int h = 0; h < 64; ++h) {
+            if (std::norm(next_damping[j][h] - eff_damping_[j][h]) > 1e-12 ||
+                std::norm(room_.output[0][j][h] - eff_output_[0][j][h]) > 1e-12 ||
+                std::norm(room_.output[1][j][h] - eff_output_[1][j][h]) > 1e-12) {
+                filter_changed = true;
+                break;
+            }
+        }
+    }
+
+    if (time_ == 0) {
+        prev_predelay_ = cur_predelay_ = next_predelay;
+        for (int j = 0; j < 4; ++j) {
+            prev_delays_[j] = cur_delays_[j] = next_delays[j];
+            for (int h = 0; h < 64; ++h) {
+                prev_damping_[j][h] = eff_damping_[j][h] = next_damping[j][h];
+                prev_output_[0][j][h] = eff_output_[0][j][h] = room_.output[0][j][h];
+                prev_output_[1][j][h] = eff_output_[1][j][h] = room_.output[1][j][h];
+            }
+        }
+        xfade_rem_ = 0;
+    } else if (delay_changed || filter_changed) {
+        double old_prev = xfade_rem_ > 0 ? double(xfade_rem_) / 32.0 : 0.0;
+        double old_cur = 1.0 - old_prev;
+        prev_predelay_ = cur_predelay_;
+        cur_predelay_ = next_predelay;
+        for (int j = 0; j < 4; ++j) {
+            prev_delays_[j] = cur_delays_[j];
+            cur_delays_[j] = next_delays[j];
+            for (int h = 0; h < 64; ++h) {
+                prev_damping_[j][h] = xfade_rem_ > 0
+                    ? eff_damping_[j][h] * old_cur + prev_damping_[j][h] * old_prev
+                    : eff_damping_[j][h];
+                eff_damping_[j][h] = next_damping[j][h];
+                for (int e = 0; e < 2; ++e) {
+                    prev_output_[e][j][h] = xfade_rem_ > 0
+                        ? eff_output_[e][j][h] * old_cur + prev_output_[e][j][h] * old_prev
+                        : eff_output_[e][j][h];
+                    eff_output_[e][j][h] = room_.output[e][j][h];
+                }
+            }
+        }
+        xfade_rem_ = 32;
     }
 
     bool exact_tilt = std::abs(tilt) < 1e-4;
@@ -118,17 +150,6 @@ void Renderer::refresh_params() {
             double pos = (h < 16 ? 0.0 : double(h - 16) / 47.0) * 2.0 - 1.0;
             tilt_gain_[h] = std::exp2(tilt * pos);
         }
-    }
-
-    has_direct_eq_ = false;
-    for (int e = 0; e < 2; ++e)
-        for (int b = 0; b < 77; ++b)
-            eff_direct_eq_[e][b] = 1.0;
-
-    for (int h = 0; h < 64; ++h) {
-        for (int e = 0; e < 2; ++e)
-            for (int j = 0; j < 4; ++j)
-                eff_output_[e][j][h] = room_.output[e][j][h];
     }
 
     if (time_ == 0) {
@@ -332,10 +353,10 @@ void Renderer::render(Slot& left, Slot& right) {
     right = delayed[1];
     std::fill_n(left.begin(), 3, Complex{});
     std::fill_n(right.begin(), 3, Complex{});
-    if (cur_direct_mix_ != 1.0 || has_direct_eq_) {
+    if (cur_direct_mix_ != 1.0) {
         for (int k = 51; k < 64; ++k) {
-            left[k] *= cur_direct_mix_ * eff_direct_eq_[0][k + 13];
-            right[k] *= cur_direct_mix_ * eff_direct_eq_[1][k + 13];
+            left[k] *= cur_direct_mix_;
+            right[k] *= cur_direct_mix_;
         }
     }
     auto& written = feedback_[time_ % kFeedbackRing];
@@ -387,13 +408,21 @@ void Renderer::render(Slot& left, Slot& right) {
         Complex filtered[]{a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d};
         Complex response[2]{};
         for (int j = 0; j < 4; ++j) {
-            written[j][h] = eff_damping_[j][h] * (input + 0.5 * filtered[j]);
+            Complex damp = xfade
+                ? eff_damping_[j][h] * x_cur + prev_damping_[j][h] * x_prev
+                : eff_damping_[j][h];
+            written[j][h] = damp * (input + 0.5 * filtered[j]);
             Complex rval = xfade ? read_cur[j][h] * x_cur + read_prev[j][h] * x_prev : read_cur[j][h];
-            for (int e = 0; e < 2; ++e) response[e] += eff_output_[e][j][h] * rval;
+            for (int e = 0; e < 2; ++e) {
+                Complex out_w = xfade
+                    ? eff_output_[e][j][h] * x_cur + prev_output_[e][j][h] * x_prev
+                    : eff_output_[e][j][h];
+                response[e] += out_w * rval;
+            }
         }
         double r_gain = cur_room_mix_ * tilt_gain_[h];
-        Complex d0 = y[0] * (cur_direct_mix_ * eff_direct_eq_[0][h]);
-        Complex d1 = y[1] * (cur_direct_mix_ * eff_direct_eq_[1][h]);
+        Complex d0 = y[0] * cur_direct_mix_;
+        Complex d1 = y[1] * cur_direct_mix_;
         Complex r0 = response[0] * r_gain;
         Complex r1 = response[1] * r_gain;
         direct_e += std::norm(d0) + std::norm(d1);

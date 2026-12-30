@@ -6,14 +6,9 @@
 #include <charconv>
 #include <cmath>
 #include <fstream>
-#include <mutex>
-#include <optional>
 
 namespace ac4ims::detail {
 namespace {
-
-std::mutex g_ref_room_mutex;
-std::optional<Room> g_ref_room;
 
 std::vector<int> coefficients(std::string text) {
     if (text.starts_with("\xef\xbb\xbf")) text.erase(0, 3);
@@ -78,37 +73,6 @@ Room rosella(const std::vector<int>& a) {
     }
     auto lanes = std::span(a);
     set_filters(room, lanes.subspan(21, 1024), lanes.subspan(1050, 512), lanes.subspan(1578, 256));
-    const std::size_t tb_base = std::size_t(b + 20);
-    constexpr std::size_t kBandStride = 36 * 2;
-    constexpr std::size_t kEar0Off = 1323 * 2;
-    constexpr std::size_t kEar1Off = 4095 * 2;
-    constexpr std::size_t kEarSpan = 77 * kBandStride;
-    if (tb_base + kEar1Off + kEarSpan <= a.size()) {
-        const std::size_t ear_offs[2] = {tb_base + kEar0Off, tb_base + kEar1Off};
-        for (int e = 0; e < 2; ++e) {
-            for (int band = 0; band < 77; ++band) {
-                std::size_t row = ear_offs[e] + std::size_t(band) * kBandStride;
-                double sum_sq = 0.0;
-                Complex taps[4]{};
-                for (int ch = 0; ch < 36; ++ch) {
-                    double re = a[row + std::size_t(ch) * 2] / 16384.0;
-                    double im = a[row + std::size_t(ch) * 2 + 1] / 16384.0;
-                    sum_sq += re * re + im * im;
-                    if (band < 64) {
-                        double sign = ((ch / 4) & 1) ? -1.0 : 1.0;
-                        taps[ch & 3] += Complex(re, im) * sign;
-                    }
-                }
-                room.table_b_mag[e][band] = std::sqrt(sum_sq / 36.0);
-                if (band < 64) {
-                    for (int j = 0; j < 4; ++j) {
-                        room.table_b_room_output[e][j][band] = taps[j] / 9.0;
-                    }
-                }
-            }
-        }
-        room.has_table_b = true;
-    }
     return room;
 }
 }
@@ -135,26 +99,11 @@ void set_filters(Room& room, std::span<const int> weights, std::span<const int> 
 }
 
 void set_reference_room_memory(std::string_view data) {
-    if (data.empty()) return;
-    {
-        std::lock_guard lock(g_ref_room_mutex);
-        if (g_ref_room.has_value()) return;
-    }
-    try {
-        Room parsed = load_room_memory(data);
-        if (parsed.has_table_b) {
-            std::lock_guard lock(g_ref_room_mutex);
-            if (!g_ref_room.has_value()) {
-                g_ref_room = std::move(parsed);
-            }
-        }
-    } catch (...) {
-    }
+    (void)data;
 }
 
 const Room* reference_room() {
-    std::lock_guard lock(g_ref_room_mutex);
-    return g_ref_room.has_value() ? &(*g_ref_room) : nullptr;
+    return nullptr;
 }
 
 Room load_room_memory(std::string_view data) {

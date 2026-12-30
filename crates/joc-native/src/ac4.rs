@@ -25,10 +25,11 @@ use oxideav_ac4::decoder::{
 };
 use oxideav_core::{AudioFrame, CodecId, CodecParameters, Decoder, Error, Frame, Packet, TimeBase};
 
+use crate::ims::{probe_ims_packet, Ac4ImsTuning, ImsDecoder};
 use crate::{
     pack_scene_v2_ext, JocSceneMeta, SceneExtPayload, JOC_SCENE_FLAG_BINAURAL,
-    JOC_SCENE_FLAG_CONFIRMED, JOC_SCENE_FLAG_HRTF_FALLBACK, JOC_SCENE_FLAG_RESET,
-    JOC_SCENE_V2_EXT_BYTES,
+    JOC_SCENE_FLAG_CONFIRMED, JOC_SCENE_FLAG_HRTF_FALLBACK, JOC_SCENE_FLAG_IMS,
+    JOC_SCENE_FLAG_RESET, JOC_SCENE_V2_EXT_BYTES,
 };
 
 const ATTENUATION_DB: f64 = -4.5;
@@ -44,7 +45,8 @@ const HEAD_TRACK_AIRPODS: u32 = 2;
 const ENGINE_AUTO: u32 = 0;
 const ENGINE_LEGACY: u32 = 1;
 const ENGINE_OPENJOC: u32 = 2;
-const OPENJOC_BINAURAL_REF_GAIN: f32 = 0.50118723;
+const OPENJOC_BINAURAL_REF_GAIN: f32 = 1.0;
+const LEGACY_BINAURAL_REF_GAIN: f32 = 1.9054607;
 
 const VIRTUAL_714_POSITIONS: [[f64; 3]; 11] = [
     [-1.0, 1.0, 0.0],
@@ -99,6 +101,8 @@ struct Ac4SceneMeta {
     focus: f32,
     height: f32,
     gain_db: f32,
+    ims_active: bool,
+    ims_binaural: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -541,9 +545,10 @@ impl BinauralStage {
                     1.0,
                     &mut self.block_out,
                 ) {
+                    let out_gain = gain_linear * LEGACY_BINAURAL_REF_GAIN;
                     out_pcm.reserve(produced * 2);
                     for &v in &self.block_out[..produced * 2] {
-                        let sv = (v as f32) * gain_linear;
+                        let sv = (v as f32) * out_gain;
                         out_pcm.push(if sv.is_finite() { sv } else { 0.0 });
                     }
                 }
@@ -568,18 +573,20 @@ impl BinauralStage {
                 1.0,
                 &mut self.block_out,
             ) {
+                let out_gain = gain_linear * LEGACY_BINAURAL_REF_GAIN;
                 out_pcm.reserve(produced * 2);
                 for &v in &self.block_out[..produced * 2] {
-                    let sv = (v as f32) * gain_linear;
+                    let sv = (v as f32) * out_gain;
                     out_pcm.push(if sv.is_finite() { sv } else { 0.0 });
                 }
             }
             self.staged = 0;
         }
         if let Ok(produced) = self.renderer.finish(BINAURAL_BLOCK_SAMPLES, &mut self.block_out) {
+            let out_gain = gain_linear * LEGACY_BINAURAL_REF_GAIN;
             out_pcm.reserve(produced * 2);
             for &v in &self.block_out[..produced * 2] {
-                let sv = (v as f32) * gain_linear;
+                let sv = (v as f32) * out_gain;
                 out_pcm.push(if sv.is_finite() { sv } else { 0.0 });
             }
         }
@@ -1311,10 +1318,14 @@ impl Ac4SpatialRenderer {
         controls.head_track_mode = head_track_mode;
         controls.recenter_sec = recenter_sec.clamp(0.5, 30.0);
         if output_mode == 2 {
+            let hq = hrtf_path.trim();
+            let wants_jochrtf_file = !hq.is_empty()
+                && hq.to_ascii_lowercase().ends_with(".jochrtf")
+                && Path::new(hq).is_file();
             let use_openjoc = match engine {
                 ENGINE_LEGACY => false,
-                ENGINE_AUTO | ENGINE_OPENJOC => true,
-                _ => true,
+                ENGINE_OPENJOC => true,
+                _ => !wants_jochrtf_file,
             };
             if use_openjoc {
                 let vlayout_name = resolve_openjoc_vlayout(layout_name);
@@ -1404,6 +1415,8 @@ impl Ac4SpatialRenderer {
             gain_db,
             speaker_count: self.layout.channels.min(16) as u32,
             spatial_mode: None,
+            ims_active: false,
+            ims_binaural: false,
         }
     }
 
@@ -1491,6 +1504,16 @@ impl Ac4SpatialRenderer {
         gain_linear: f32,
     ) {
         let out_ch = self.output_channels();
+        self.apply_master_gain_and_limiter_ch(out_pcm, out_start, out_ch, gain_linear);
+    }
+
+    fn apply_master_gain_and_limiter_ch(
+        &mut self,
+        out_pcm: &mut [f32],
+        out_start: usize,
+        out_ch: usize,
+        gain_linear: f32,
+    ) {
         if out_ch == 0 || out_pcm.len() <= out_start {
             return;
         }
@@ -1875,6 +1898,8 @@ impl Ac4SpatialRenderer {
             focus: self.controls.focus as f32,
             height: self.controls.height as f32,
             gain_db,
+            ims_active: false,
+            ims_binaural: false,
         });
     }
 
@@ -1932,6 +1957,9 @@ enum Ac4Cmd {
         recenter_sec: f64,
         recenter_now: bool,
     },
+    SetImsProfile(String),
+    SetImsMode(bool),
+    SetImsTuning(Ac4ImsTuning),
     Shutdown,
 }
 
@@ -1958,6 +1986,119 @@ struct Ac4Decoded {
     gain_db: f32,
     speaker_count: u32,
     spatial_mode: Option<bool>,
+    ims_active: bool,
+    ims_binaural: bool,
+}
+
+fn make_ims_decoded(
+    ims: &ImsDecoder,
+    pcm: Vec<f32>,
+    scenes: Vec<(usize, [f32; AC4_SCENE_V3_FLOATS], Ac4SceneMeta)>,
+    gain_db: f32,
+) -> Ac4Decoded {
+    let binaural = ims.is_binaural();
+    Ac4Decoded {
+        sample_rate: 48_000,
+        channels: 2,
+        chmap: String::from("fl-fr"),
+        pcm,
+        scenes,
+        non_finite_samples: 0,
+        concealed_frames: 0,
+        hrtf_name: ims.hrtf_display_name(),
+        hrtf_fallback: ims.hrtf_fallback(),
+        hrtf_sample_rate: if binaural { 48_000 } else { 0 },
+        hrtf_taps: ims.hrtf_taps(),
+        base_delay_samples: ims.delay_samples() as u32,
+        head_mode: HEAD_TRACK_OFF,
+        recenter_seq: 0,
+        effective_pose: [0.0; 3],
+        requested_pose: [0.0; 3],
+        ref_pose: [0.0; 3],
+        focus: 0.0,
+        height: 1.0,
+        gain_db,
+        speaker_count: 2,
+        spatial_mode: Some(true),
+        ims_active: true,
+        ims_binaural: binaural,
+    }
+}
+
+fn build_ims_scene(
+    ims: &ImsDecoder,
+    pcm: &[f32],
+    frames: usize,
+    sequence: u32,
+    gain_db: f32,
+) -> ([f32; AC4_SCENE_V3_FLOATS], Ac4SceneMeta) {
+    let tel = ims.telemetry();
+    let mut scene = [0.0f32; AC4_SCENE_V3_FLOATS];
+    for i in 0..19 {
+        let v = tel.band_ratios[i];
+        scene[AC4_MAX_OBJECTS * 3 + 1 + i] = if v.is_finite() { v } else { 0.0 };
+    }
+    scene[113] = if tel.direct_rms.is_finite() {
+        tel.direct_rms
+    } else {
+        0.0
+    };
+    scene[114] = if tel.room_rms.is_finite() {
+        tel.room_rms
+    } else {
+        0.0
+    };
+    scene[115] = tel.active_room as f32;
+
+    let mut l_sq = 0.0f64;
+    let mut r_sq = 0.0f64;
+    if frames > 0 && pcm.len() >= frames * 2 {
+        for pair in pcm[..frames * 2].chunks_exact(2) {
+            let l = f64::from(pair[0]);
+            let r = f64::from(pair[1]);
+            if l.is_finite() {
+                l_sq += l * l;
+            }
+            if r.is_finite() {
+                r_sq += r * r;
+            }
+        }
+    }
+    let inv = if frames > 0 {
+        1.0 / (frames as f64)
+    } else {
+        0.0
+    };
+    let mut speaker_rms = [0.0f32; 16];
+    speaker_rms[0] = (l_sq * inv).sqrt() as f32;
+    speaker_rms[1] = (r_sq * inv).sqrt() as f32;
+    speaker_rms[2] = scene[113];
+    speaker_rms[3] = scene[114];
+
+    let meta = Ac4SceneMeta {
+        confirmed: true,
+        presentation_id: 0,
+        substream_id: 0,
+        sequence,
+        source_object_count: 0,
+        visible_group_count: 19,
+        delay_samples: ims.delay_samples() as u32,
+        sample_rate: 48_000,
+        block_samples: frames as u32,
+        speaker_count: 2,
+        speaker_rms,
+        head_mode: HEAD_TRACK_OFF,
+        recenter_seq: 0,
+        effective_pose: [0.0; 3],
+        requested_pose: [0.0; 3],
+        ref_pose: [0.0; 3],
+        focus: 0.0,
+        height: 1.0,
+        gain_db,
+        ims_active: true,
+        ims_binaural: ims.is_binaural(),
+    };
+    (scene, meta)
 }
 
 fn ingest_frame(
@@ -2121,6 +2262,8 @@ pub struct Ac4Stream {
     last_speaker_count: u32,
     non_spatial: bool,
     non_spatial_emit_cooldown: u32,
+    ims_active: bool,
+    ims_binaural: bool,
 }
 
 impl Ac4Stream {
@@ -2160,6 +2303,13 @@ impl Ac4Stream {
                     head_track_mode,
                     recenter_sec,
                 );
+                let mut ims_dec: Option<ImsDecoder> = None;
+                let mut ims_checked = false;
+                let mut ims_profile = String::new();
+                let mut ims_hrtf = hrtf_path;
+                let mut ims_binaural = output_mode == 2;
+                let mut ims_tuning = Ac4ImsTuning::default();
+                let mut ims_seq: u32 = 0;
                 let mut sample_rate: u32 = 48_000;
                 let mut channels: usize = renderer.output_channels();
                 let mut chmap: String = renderer.chmap().to_string();
@@ -2173,64 +2323,147 @@ impl Ac4Stream {
                 while let Ok(cmd) = cmd_rx.recv() {
                     let res = match cmd {
                         Ac4Cmd::Push(data) => {
-                            let pkt = Packet::new(
-                                0,
-                                TimeBase::new(1, i64::from(sample_rate.max(1))),
-                                data,
-                            );
-                            match dec.send_packet(&pkt) {
-                                Ok(()) => drain_worker(
-                                    &mut dec,
-                                    &mut renderer,
-                                    gain_linear,
-                                    cur_gain_db,
-                                    &mut sample_rate,
-                                    &mut channels,
-                                    &mut chmap,
-                                    false,
-                                ),
-                                Err(err) => Err(err.to_string()),
+                            if !ims_checked {
+                                ims_checked = true;
+                                if probe_ims_packet(&data) {
+                                    let profile_opt = if ims_profile.is_empty() {
+                                        None
+                                    } else {
+                                        Some(ims_profile.as_str())
+                                    };
+                                    if let Ok(mut ims) = ImsDecoder::new(profile_opt, ims_binaural) {
+                                        ims.set_tuning(ims_tuning);
+                                        if !ims_hrtf.trim().is_empty() {
+                                            let _ = ims.set_hrtf(&ims_hrtf);
+                                        }
+                                        ims_dec = Some(ims);
+                                        sample_rate = 48_000;
+                                        channels = 2;
+                                        chmap = String::from("fl-fr");
+                                    }
+                                }
+                            }
+                            if let Some(ims) = ims_dec.as_mut() {
+                                let mut pcm = Vec::new();
+                                match ims.decode_frame(&data, &mut pcm) {
+                                    Ok(frames) => {
+                                        renderer.apply_master_gain_and_limiter_ch(
+                                            &mut pcm,
+                                            0,
+                                            2,
+                                            gain_linear,
+                                        );
+                                        let mut scenes = Vec::new();
+                                        if frames > 0 {
+                                            ims_seq = ims_seq.wrapping_add(1);
+                                            let (sc, meta) = build_ims_scene(
+                                                ims,
+                                                &pcm,
+                                                frames,
+                                                ims_seq,
+                                                cur_gain_db,
+                                            );
+                                            scenes.push((0, sc, meta));
+                                        }
+                                        Ok(make_ims_decoded(ims, pcm, scenes, cur_gain_db))
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            } else {
+                                let pkt = Packet::new(
+                                    0,
+                                    TimeBase::new(1, i64::from(sample_rate.max(1))),
+                                    data,
+                                );
+                                match dec.send_packet(&pkt) {
+                                    Ok(()) => drain_worker(
+                                        &mut dec,
+                                        &mut renderer,
+                                        gain_linear,
+                                        cur_gain_db,
+                                        &mut sample_rate,
+                                        &mut channels,
+                                        &mut chmap,
+                                        false,
+                                    ),
+                                    Err(err) => Err(err.to_string()),
+                                }
                             }
                         }
-                        Ac4Cmd::Flush => match dec.flush() {
-                            Ok(()) => drain_worker(
-                                &mut dec,
-                                &mut renderer,
-                                gain_linear,
-                                cur_gain_db,
-                                &mut sample_rate,
-                                &mut channels,
-                                &mut chmap,
-                                true,
-                            ),
-                            Err(err) => Err(err.to_string()),
-                        },
+                        Ac4Cmd::Flush => {
+                            if let Some(ims) = ims_dec.as_mut() {
+                                let mut pcm = Vec::new();
+                                match ims.drain(&mut pcm) {
+                                    Ok(_) => {
+                                        renderer.apply_master_gain_and_limiter_ch(
+                                            &mut pcm,
+                                            0,
+                                            2,
+                                            gain_linear,
+                                        );
+                                        Ok(make_ims_decoded(ims, pcm, Vec::new(), cur_gain_db))
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            } else {
+                                match dec.flush() {
+                                    Ok(()) => drain_worker(
+                                        &mut dec,
+                                        &mut renderer,
+                                        gain_linear,
+                                        cur_gain_db,
+                                        &mut sample_rate,
+                                        &mut channels,
+                                        &mut chmap,
+                                        true,
+                                    ),
+                                    Err(err) => Err(err.to_string()),
+                                }
+                            }
+                        }
                         Ac4Cmd::Reset => {
-                            dec =
-                                build_decoder(&extradata, presentation_id, dialogue_enhancement_db);
                             renderer.reset();
-                            channels = renderer.output_channels();
-                            chmap = renderer.chmap().to_string();
-                            Ok(renderer.make_empty_decoded(
-                                sample_rate,
-                                channels,
-                                &chmap,
-                                0,
-                                cur_gain_db,
-                            ))
+                            if let Some(ims) = ims_dec.as_mut() {
+                                let _ = ims.reset();
+                                ims_seq = 0;
+                                sample_rate = 48_000;
+                                channels = 2;
+                                chmap = String::from("fl-fr");
+                                Ok(make_ims_decoded(ims, Vec::new(), Vec::new(), cur_gain_db))
+                            } else {
+                                ims_checked = false;
+                                dec = build_decoder(
+                                    &extradata,
+                                    presentation_id,
+                                    dialogue_enhancement_db,
+                                );
+                                channels = renderer.output_channels();
+                                chmap = renderer.chmap().to_string();
+                                Ok(renderer.make_empty_decoded(
+                                    sample_rate,
+                                    channels,
+                                    &chmap,
+                                    0,
+                                    cur_gain_db,
+                                ))
+                            }
                         }
                         Ac4Cmd::SetGain(db) => {
                             if db.is_finite() {
                                 cur_gain_db = db.clamp(-60.0, 12.0) as f32;
                             }
                             gain_linear = gain_db_to_linear(f64::from(cur_gain_db));
-                            Ok(renderer.make_empty_decoded(
-                                sample_rate,
-                                channels,
-                                &chmap,
-                                dec.concealed_frames(),
-                                cur_gain_db,
-                            ))
+                            if let Some(ims) = ims_dec.as_ref() {
+                                Ok(make_ims_decoded(ims, Vec::new(), Vec::new(), cur_gain_db))
+                            } else {
+                                Ok(renderer.make_empty_decoded(
+                                    sample_rate,
+                                    channels,
+                                    &chmap,
+                                    dec.concealed_frames(),
+                                    cur_gain_db,
+                                ))
+                            }
                         }
                         Ac4Cmd::SetControls {
                             yaw,
@@ -2244,13 +2477,17 @@ impl Ac4Stream {
                             gains,
                         } => {
                             renderer.set_controls(yaw, pitch, roll, x, y, z, focus, height, gains);
-                            Ok(renderer.make_empty_decoded(
-                                sample_rate,
-                                channels,
-                                &chmap,
-                                dec.concealed_frames(),
-                                cur_gain_db,
-                            ))
+                            if let Some(ims) = ims_dec.as_ref() {
+                                Ok(make_ims_decoded(ims, Vec::new(), Vec::new(), cur_gain_db))
+                            } else {
+                                Ok(renderer.make_empty_decoded(
+                                    sample_rate,
+                                    channels,
+                                    &chmap,
+                                    dec.concealed_frames(),
+                                    cur_gain_db,
+                                ))
+                            }
                         }
                         Ac4Cmd::SetHeadTracking {
                             mode,
@@ -2258,13 +2495,108 @@ impl Ac4Stream {
                             recenter_now,
                         } => {
                             renderer.set_head_tracking(mode, recenter_sec, recenter_now);
-                            Ok(renderer.make_empty_decoded(
-                                sample_rate,
-                                channels,
-                                &chmap,
-                                dec.concealed_frames(),
-                                cur_gain_db,
-                            ))
+                            if let Some(ims) = ims_dec.as_ref() {
+                                Ok(make_ims_decoded(ims, Vec::new(), Vec::new(), cur_gain_db))
+                            } else {
+                                Ok(renderer.make_empty_decoded(
+                                    sample_rate,
+                                    channels,
+                                    &chmap,
+                                    dec.concealed_frames(),
+                                    cur_gain_db,
+                                ))
+                            }
+                        }
+                        Ac4Cmd::SetImsProfile(profile_name) => {
+                            let trimmed = profile_name.trim();
+                            let lower = trimmed.to_ascii_lowercase();
+                            if lower.ends_with(".sofa")
+                                || lower.ends_with(".jochrtf")
+                                || lower == "none"
+                                || lower == "off"
+                            {
+                                ims_hrtf = if lower == "none" || lower == "off" {
+                                    String::new()
+                                } else {
+                                    trimmed.to_string()
+                                };
+                                if let Some(ims) = ims_dec.as_mut() {
+                                    match ims.set_hrtf(&ims_hrtf) {
+                                        Ok(_) => Ok(make_ims_decoded(
+                                            ims,
+                                            Vec::new(),
+                                            Vec::new(),
+                                            cur_gain_db,
+                                        )),
+                                        Err(err) => Err(err),
+                                    }
+                                } else {
+                                    Ok(renderer.make_empty_decoded(
+                                        sample_rate,
+                                        channels,
+                                        &chmap,
+                                        dec.concealed_frames(),
+                                        cur_gain_db,
+                                    ))
+                                }
+                            } else {
+                                ims_profile = profile_name;
+                                ims_hrtf.clear();
+                                if let Some(ims) = ims_dec.as_mut() {
+                                    let opt = if ims_profile.is_empty() {
+                                        None
+                                    } else {
+                                        Some(ims_profile.as_str())
+                                    };
+                                    match ims.set_profile(opt) {
+                                        Ok(_) => Ok(make_ims_decoded(
+                                            ims,
+                                            Vec::new(),
+                                            Vec::new(),
+                                            cur_gain_db,
+                                        )),
+                                        Err(err) => Err(err),
+                                    }
+                                } else {
+                                    Ok(renderer.make_empty_decoded(
+                                        sample_rate,
+                                        channels,
+                                        &chmap,
+                                        dec.concealed_frames(),
+                                        cur_gain_db,
+                                    ))
+                                }
+                            }
+                        }
+                        Ac4Cmd::SetImsMode(enabled) => {
+                            ims_binaural = enabled;
+                            if let Some(ims) = ims_dec.as_mut() {
+                                ims.set_binaural(ims_binaural);
+                                Ok(make_ims_decoded(ims, Vec::new(), Vec::new(), cur_gain_db))
+                            } else {
+                                Ok(renderer.make_empty_decoded(
+                                    sample_rate,
+                                    channels,
+                                    &chmap,
+                                    dec.concealed_frames(),
+                                    cur_gain_db,
+                                ))
+                            }
+                        }
+                        Ac4Cmd::SetImsTuning(tuning) => {
+                            ims_tuning = tuning;
+                            if let Some(ims) = ims_dec.as_mut() {
+                                ims.set_tuning(ims_tuning);
+                                Ok(make_ims_decoded(ims, Vec::new(), Vec::new(), cur_gain_db))
+                            } else {
+                                Ok(renderer.make_empty_decoded(
+                                    sample_rate,
+                                    channels,
+                                    &chmap,
+                                    dec.concealed_frames(),
+                                    cur_gain_db,
+                                ))
+                            }
                         }
                         Ac4Cmd::Shutdown => break,
                     };
@@ -2312,6 +2644,8 @@ impl Ac4Stream {
                     last_speaker_count: init.speaker_count,
                     non_spatial: false,
                     non_spatial_emit_cooldown: 0,
+                    ims_active: false,
+                    ims_binaural: output_mode == 2,
                 })
             }
             Ok(Err(e)) => Err(e),
@@ -2336,6 +2670,12 @@ impl Ac4Stream {
             }
             None => {}
         }
+        self.ims_active = decoded.ims_active;
+        self.ims_binaural = decoded.ims_binaural;
+        self.hrtf_name = decoded.hrtf_name;
+        self.hrtf_fallback = decoded.hrtf_fallback;
+        self.hrtf_sample_rate = decoded.hrtf_sample_rate;
+        self.hrtf_taps = decoded.hrtf_taps;
         self.non_finite_samples = decoded.non_finite_samples;
         self.concealed_frames = decoded.concealed_frames;
         self.base_delay_samples = decoded.base_delay_samples;
@@ -2495,7 +2835,7 @@ impl Drop for Ac4Stream {
 
 #[no_mangle]
 pub extern "C" fn ac4_version() -> u32 {
-    5
+    6
 }
 
 #[no_mangle]
@@ -2809,6 +3149,103 @@ pub unsafe extern "C" fn ac4_set_head_tracking(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ac4_is_ims(stream: *const Ac4Stream) -> u32 {
+    match stream.as_ref() {
+        Some(stream) if stream.ims_active => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ac4_set_ims_profile(
+    stream: *mut Ac4Stream,
+    profile_path: *const c_char,
+) -> i32 {
+    let Some(stream) = stream.as_mut() else {
+        return report_ac4("null stream");
+    };
+    let name = if profile_path.is_null() {
+        String::new()
+    } else {
+        match CStr::from_ptr(profile_path).to_str() {
+            Ok(s) => s.trim().to_string(),
+            Err(_) => return report_ac4("invalid UTF-8 in ims profile"),
+        }
+    };
+    match stream.send_cmd(Ac4Cmd::SetImsProfile(name)) {
+        Ok(decoded) => {
+            stream.apply_decoded(decoded);
+            0
+        }
+        Err(err) => report_ac4(err),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ac4_set_ims_mode(stream: *mut Ac4Stream, binaural: u32) -> i32 {
+    let Some(stream) = stream.as_mut() else {
+        return report_ac4("null stream");
+    };
+    match stream.send_cmd(Ac4Cmd::SetImsMode(binaural != 0)) {
+        Ok(decoded) => {
+            stream.apply_decoded(decoded);
+            0
+        }
+        Err(err) => report_ac4(err),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ac4_set_ims_tuning(
+    stream: *mut Ac4Stream,
+    room_mix: f32,
+    direct_mix: f32,
+    room_tilt: f32,
+    room_size: f32,
+    decay: f32,
+    hf_damp: f32,
+    diffusion: f32,
+    predelay: i32,
+) -> i32 {
+    let Some(stream) = stream.as_mut() else {
+        return report_ac4("null stream");
+    };
+    let tuning = Ac4ImsTuning {
+        room_mix: if room_mix.is_finite() { room_mix } else { 1.0 },
+        direct_mix: if direct_mix.is_finite() {
+            direct_mix
+        } else {
+            1.0
+        },
+        room_tilt: if room_tilt.is_finite() {
+            room_tilt
+        } else {
+            0.0
+        },
+        room_size: if room_size.is_finite() {
+            room_size
+        } else {
+            1.0
+        },
+        decay: if decay.is_finite() { decay } else { 1.0 },
+        hf_damp: if hf_damp.is_finite() { hf_damp } else { 0.0 },
+        diffusion: if diffusion.is_finite() {
+            diffusion
+        } else {
+            -1.0
+        },
+        predelay,
+    };
+    match stream.send_cmd(Ac4Cmd::SetImsTuning(tuning)) {
+        Ok(decoded) => {
+            stream.apply_decoded(decoded);
+            0
+        }
+        Err(err) => report_ac4(err),
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ac4_scene_v3(
     stream: *mut Ac4Stream,
     out: *mut f32,
@@ -3007,7 +3444,14 @@ pub unsafe extern "C" fn ac4_pack_scene(
         speaker_rms: entry.meta.speaker_rms,
         hrtf_name: &stream.hrtf_name,
     };
-    let mut flags = if binaural != 0 {
+    let mut flags = if entry.meta.ims_active {
+        JOC_SCENE_FLAG_IMS
+            | if entry.meta.ims_binaural {
+                JOC_SCENE_FLAG_BINAURAL
+            } else {
+                0
+            }
+    } else if binaural != 0 {
         JOC_SCENE_FLAG_BINAURAL
     } else {
         0
@@ -3101,7 +3545,14 @@ pub unsafe extern "C" fn ac4_pack_reset_scene(
         hrtf_name: &stream.hrtf_name,
     };
     let mut flags = JOC_SCENE_FLAG_RESET
-        | if binaural != 0 {
+        | if stream.ims_active {
+            JOC_SCENE_FLAG_IMS
+                | if stream.ims_binaural {
+                    JOC_SCENE_FLAG_BINAURAL
+                } else {
+                    0
+                }
+        } else if binaural != 0 {
             JOC_SCENE_FLAG_BINAURAL
         } else {
             0

@@ -66,6 +66,8 @@ typedef struct Ac4SceneInfo {
 #define AC4_ENGINE_LEGACY  1u
 #define AC4_ENGINE_OPENJOC 2u
 
+#define AC4_SCENE_FLAG_IMS (1u << 6)
+
 Ac4Stream *ac4_open(const uint8_t *extradata,
                     size_t extradata_size,
                     int32_t presentation_id,
@@ -133,6 +135,18 @@ int32_t ac4_set_head_tracking(Ac4Stream *stream,
                               uint32_t mode,
                               double recenter_sec,
                               uint32_t recenter_now);
+uint32_t ac4_is_ims(const Ac4Stream *stream);
+int32_t ac4_set_ims_profile(Ac4Stream *stream, const char *profile_path);
+int32_t ac4_set_ims_mode(Ac4Stream *stream, uint32_t binaural);
+int32_t ac4_set_ims_tuning(Ac4Stream *stream,
+                           float room_mix,
+                           float direct_mix,
+                           float room_tilt,
+                           float room_size,
+                           float decay,
+                           float hf_damp,
+                           float diffusion,
+                           int32_t predelay);
 int32_t ac4_scene(Ac4Stream *stream, float *out);
 int32_t ac4_scene_v2(Ac4Stream *stream, float *out, Ac4SceneInfo *info);
 int32_t ac4_scene_v3(Ac4Stream *stream, float *out, Ac4SceneInfo *info);

@@ -681,7 +681,7 @@ fn make_base_openjoc_config() -> OpenJocConfig {
     OpenJocConfig {
         downmix: DownmixPolicy::Auto,
         drc: DrcPolicy::Disabled,
-        dialnorm: DialnormMode::Default,
+        dialnorm: DialnormMode::Analog,
         validation_profile: ValidationProfile::Auto,
         ..OpenJocConfig::default()
     }
@@ -713,6 +713,7 @@ pub struct OpenJocEngine {
     gain_db: f64,
     gain_linear: f32,
     cur_gain_linear: f32,
+    lim_gain: f64,
     walk: [f64; 3],
     focus: f64,
     height: f64,
@@ -893,6 +894,7 @@ impl OpenJocEngine {
             gain_db: clamped_gain_db,
             gain_linear,
             cur_gain_linear: gain_linear,
+            lim_gain: 1.0,
             walk: [0.0; 3],
             focus: 0.0,
             height: 1.0,
@@ -1018,21 +1020,57 @@ impl OpenJocEngine {
         } else {
             1.0
         };
+        const KNEE: f64 = 0.88;
+        const CEIL: f64 = 0.985;
+        const SPAN: f64 = CEIL - KNEE;
+        const ATTACK: f64 = 0.15;
+        const RELEASE: f64 = 0.0004;
+
         self.pcm_buf.reserve(count);
         for (idx, chunk) in frame.interleaved_f32.chunks(ch).enumerate() {
             let g = if do_ramp && idx < ramp_len {
-                start_g + delta_g * ((idx + 1) as f32 * inv_ramp)
+                f64::from(start_g + delta_g * ((idx + 1) as f32 * inv_ramp))
             } else {
-                self.gain_linear
+                f64::from(self.gain_linear)
             };
-            for (c_idx, &raw) in chunk.iter().enumerate() {
-                let v = raw * g;
+            let row_start = self.pcm_buf.len();
+            let mut frame_peak = 0.0_f64;
+            for &raw in chunk {
+                let v = f64::from(raw) * g;
                 if !v.is_finite() {
                     self.non_finite = self.non_finite.saturating_add(1);
                     self.pcm_buf.push(0.0);
                     continue;
                 }
-                let av = f64::from(v.abs());
+                let av = v.abs();
+                if av > frame_peak {
+                    frame_peak = av;
+                }
+                self.pcm_buf.push(v as f32);
+            }
+            let target_lim = if frame_peak > KNEE {
+                let soft_peak = KNEE + SPAN * ((frame_peak - KNEE) / SPAN).tanh();
+                soft_peak / frame_peak
+            } else {
+                1.0
+            };
+            if target_lim < self.lim_gain {
+                self.lim_gain += (target_lim - self.lim_gain) * ATTACK;
+            } else {
+                self.lim_gain += (target_lim - self.lim_gain) * RELEASE;
+            }
+            let lim_g = self.lim_gain;
+            for (c_idx, s) in self.pcm_buf[row_start..].iter_mut().enumerate() {
+                let mut v = f64::from(*s);
+                if lim_g < 0.999999 {
+                    v *= lim_g;
+                    let a = v.abs();
+                    if a > CEIL {
+                        v = v.signum() * (KNEE + SPAN * ((a - KNEE) / SPAN).tanh());
+                    }
+                    *s = v as f32;
+                }
+                let av = v.abs();
                 if av > self.peak {
                     self.peak = av;
                 }
@@ -1043,7 +1081,6 @@ impl OpenJocEngine {
                 if c_idx < 16 {
                     ch_sq[c_idx] += av * av;
                 }
-                self.pcm_buf.push(v);
             }
         }
         self.cur_gain_linear = self.gain_linear;
@@ -1303,6 +1340,7 @@ impl OpenJocEngine {
         }
         self.head_track.reset();
         self.cur_gain_linear = self.gain_linear;
+        self.lim_gain = 1.0;
         self.pcm_buf.clear();
         self.pcm_offset = 0;
         self.frames_in = 0;

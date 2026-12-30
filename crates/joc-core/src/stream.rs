@@ -14,6 +14,8 @@ use crate::qmf::Renderer as JocKernel;
 use crate::speaker::{SpeakerLayout, SpeakerRenderer};
 use crate::{fail, ErrorKind, Result, FRAME_SAMPLES, OUTPUT_CHANNELS};
 
+const LEGACY_BINAURAL_REF_GAIN: f64 = 1.9054607;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Speaker20,
@@ -131,11 +133,17 @@ pub struct Stream {
     objects16: Vec<f32>,
     output: Vec<f32>,
     read_offset: usize,
+    lim_gain: f64,
     info: StreamInfo,
 }
 
 impl Stream {
-    pub fn new(config: StreamConfig) -> Result<Self> {
+    pub fn new(mut config: StreamConfig) -> Result<Self> {
+        config.gain_db = if config.gain_db.is_finite() {
+            config.gain_db.clamp(-60.0, 12.0)
+        } else {
+            0.0
+        };
         let gain = 10f64.powf(config.gain_db / 20.0) as f32;
         let speaker_layout = match config.mode {
             Mode::Speaker => SpeakerLayout::parse(&config.speaker_layout)?,
@@ -184,6 +192,7 @@ impl Stream {
             objects16: vec![0.0; OUTPUT_CHANNELS * FRAME_SAMPLES],
             output: Vec::new(),
             read_offset: 0,
+            lim_gain: 1.0,
             info: StreamInfo { output_channels, ..StreamInfo::default() },
         })
     }
@@ -201,8 +210,10 @@ impl Stream {
     }
 
     pub fn set_gain_db(&mut self, gain_db: f64) {
-        self.config.gain_db = gain_db;
-        self.gain = 10f64.powf(gain_db / 20.0) as f32;
+        if gain_db.is_finite() {
+            self.config.gain_db = gain_db.clamp(-60.0, 12.0);
+            self.gain = 10f64.powf(self.config.gain_db / 20.0) as f32;
+        }
     }
 
     pub fn set_controls(&mut self, controls: &Controls) {
@@ -241,6 +252,7 @@ impl Stream {
         self.bed_read_offset = 0;
         self.output.clear();
         self.read_offset = 0;
+        self.lim_gain = 1.0;
         self.objects16.fill(0.0);
         self.kernel.reset();
         self.speaker.reset();
@@ -495,6 +507,57 @@ impl Stream {
         }
     }
 
+    fn push_limited_interleaved(&mut self, samples: &[f64], chs: usize, scale: f64) {
+        if chs == 0 || samples.is_empty() {
+            return;
+        }
+        const KNEE: f64 = 0.88;
+        const CEIL: f64 = 0.985;
+        const SPAN: f64 = CEIL - KNEE;
+        const ATTACK: f64 = 0.15;
+        const RELEASE: f64 = 0.0004;
+
+        self.output.reserve(samples.len());
+        for frame in samples.chunks_exact(chs) {
+            let row_start = self.output.len();
+            let mut peak = 0.0_f64;
+            for &raw in frame {
+                let v = raw * scale;
+                if !v.is_finite() {
+                    self.output.push(0.0);
+                    continue;
+                }
+                let a = v.abs();
+                if a > peak {
+                    peak = a;
+                }
+                self.output.push(v as f32);
+            }
+            let target_lim = if peak > KNEE {
+                let soft_peak = KNEE + SPAN * ((peak - KNEE) / SPAN).tanh();
+                soft_peak / peak
+            } else {
+                1.0
+            };
+            if target_lim < self.lim_gain {
+                self.lim_gain += (target_lim - self.lim_gain) * ATTACK;
+            } else {
+                self.lim_gain += (target_lim - self.lim_gain) * RELEASE;
+            }
+            if self.lim_gain < 0.999999 {
+                let g = self.lim_gain;
+                for s in &mut self.output[row_start..] {
+                    let mut v = f64::from(*s) * g;
+                    let a = v.abs();
+                    if a > CEIL {
+                        v = v.signum() * (KNEE + SPAN * ((a - KNEE) / SPAN).tanh());
+                    }
+                    *s = v as f32;
+                }
+            }
+        }
+    }
+
     fn render_objects(&mut self, entry: &FrameMetadata, params: &FrameParams) -> Result<()> {
         let _ = params;
         let update = if entry.has_update { Some(&entry.update) } else { None };
@@ -510,29 +573,25 @@ impl Stream {
             self.info.frames_out += 1;
             return Ok(());
         }
-        if let Some(binaural) = self.binaural.as_mut() {
-            binaural.submit_frame(
-                &self.objects16,
-                update,
-                frames_out as i64,
-                entry.outer_offset,
-                i64::from(self.config.object_delay_samples),
-            )?;
+        if self.binaural.is_some() {
             let mut rendered = Vec::new();
-            binaural.take_output(&mut rendered);
-            self.info.samples_out += (rendered.len() / 2) as u64;
-            self.output.reserve(rendered.len());
-            for value in rendered {
-                self.output.push(value as f32);
+            if let Some(binaural) = self.binaural.as_mut() {
+                binaural.submit_frame(
+                    &self.objects16,
+                    update,
+                    frames_out as i64,
+                    entry.outer_offset,
+                    i64::from(self.config.object_delay_samples),
+                )?;
+                binaural.take_output(&mut rendered);
             }
+            self.info.samples_out += (rendered.len() / 2) as u64;
+            self.push_limited_interleaved(&rendered, 2, LEGACY_BINAURAL_REF_GAIN);
         } else {
             let chs = self.speaker.channels();
             let mut buffer = vec![0.0f64; FRAME_SAMPLES * chs];
             self.speaker.process(&self.objects16, update, &mut buffer);
-            self.output.reserve(buffer.len());
-            for value in buffer {
-                self.output.push(value as f32);
-            }
+            self.push_limited_interleaved(&buffer, chs, 1.0);
             self.info.samples_out += FRAME_SAMPLES as u64;
         }
         self.info.frames_out += 1;
@@ -625,16 +684,13 @@ impl Stream {
     pub fn flush(&mut self) -> Result<()> {
         self.flush_pending_frame()?;
         self.process_ready_frames()?;
+        let mut tail = Vec::new();
         if let Some(binaural) = self.binaural.as_mut() {
             let capacity = binaural.finish_capacity(self.config.tail_seconds);
-            let mut tail = Vec::new();
             binaural.finish(capacity, &mut tail)?;
-            if !tail.is_empty() {
-                self.output.reserve(tail.len());
-                for value in tail {
-                    self.output.push(value as f32);
-                }
-            }
+        }
+        if !tail.is_empty() {
+            self.push_limited_interleaved(&tail, 2, LEGACY_BINAURAL_REF_GAIN);
         }
         self.info.ended = true;
         Ok(())

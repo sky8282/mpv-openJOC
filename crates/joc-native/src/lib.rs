@@ -10,6 +10,7 @@ mod embedded_hrtf {
 }
 
 mod ac4;
+mod ims;
 mod openjoc_backend;
 use openjoc_backend::{
     should_use_openjoc, OpenJocEngine, ENGINE_LEGACY, HEAD_TRACK_FIXED, HEAD_TRACK_OFF,
@@ -29,6 +30,7 @@ pub const JOC_SCENE_FLAG_CONFIRMED: u32 = 1 << 1;
 pub const JOC_SCENE_FLAG_RESET: u32 = 1 << 2;
 pub const JOC_SCENE_FLAG_HAS_EXT: u32 = 1 << 3;
 pub const JOC_SCENE_FLAG_HRTF_FALLBACK: u32 = 1 << 4;
+pub const JOC_SCENE_FLAG_IMS: u32 = 1 << 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

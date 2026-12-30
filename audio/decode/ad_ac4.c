@@ -36,6 +36,7 @@
 #include "filters/filter_internal.h"
 #include "options/m_config.h"
 #include "options/options.h"
+#include "options/path.h"
 
 #include "audio/decode/ac4_native.h"
 #include "audio/decode/ad_ac4.h"
@@ -64,6 +65,17 @@ const struct m_sub_options ad_ac4_conf = {
         {"gain-db", OPT_DOUBLE(gain_db), M_RANGE(-60.0, 12.0)},
         {"ctrl-port", OPT_INT(ctrl_port), M_RANGE(0, 65535)},
         {"scene-port", OPT_INT(scene_port), M_RANGE(0, 65535)},
+        {"ims-profile", OPT_STRING(ims_profile), .flags = M_OPT_FILE},
+        {"ims-mode", OPT_CHOICE(ims_mode,
+                                {"auto", 0}, {"headphones", 1}, {"core", 2})},
+        {"ims-room-mix", OPT_DOUBLE(ims_room_mix), M_RANGE(0.0, 2.5)},
+        {"ims-direct-mix", OPT_DOUBLE(ims_direct_mix), M_RANGE(0.0, 2.0)},
+        {"ims-room-tilt", OPT_DOUBLE(ims_room_tilt), M_RANGE(-1.0, 1.0)},
+        {"ims-room-size", OPT_DOUBLE(ims_room_size), M_RANGE(0.5, 2.5)},
+        {"ims-decay", OPT_DOUBLE(ims_decay), M_RANGE(0.25, 2.5)},
+        {"ims-hf-damp", OPT_DOUBLE(ims_hf_damp), M_RANGE(-1.0, 1.0)},
+        {"ims-diffusion", OPT_DOUBLE(ims_diffusion), M_RANGE(-1.0, 0.95)},
+        {"ims-predelay", OPT_INT(ims_predelay), M_RANGE(0, 63)},
         {0}
     },
     .size = sizeof(struct ad_ac4_params),
@@ -83,6 +95,16 @@ const struct m_sub_options ad_ac4_conf = {
         .gain_db = 0.0,
         .ctrl_port = 0,
         .scene_port = 0,
+        .ims_profile = "",
+        .ims_mode = 0,
+        .ims_room_mix = 1.0,
+        .ims_direct_mix = 1.0,
+        .ims_room_tilt = 0.0,
+        .ims_room_size = 1.0,
+        .ims_decay = 1.0,
+        .ims_hf_damp = 0.0,
+        .ims_diffusion = -1.0,
+        .ims_predelay = 0,
     },
 };
 
@@ -134,8 +156,34 @@ struct ac4_ctrl_packet_v2 {
     float gains[AC4_MAX_CHANNELS];
 };
 
+#define AC4_IMS_CTRL_MAGIC   0x43534D49u
+#define AC4_IMS_CTRL_VERSION 1u
+
+#define AC4_IMS_FLAG_TUNING  (1u << 0)
+#define AC4_IMS_FLAG_MODE    (1u << 1)
+#define AC4_IMS_FLAG_PROFILE (1u << 2)
+#define AC4_IMS_FLAG_RESET   (1u << 3)
+
+struct ac4_ims_ctrl_packet {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t flags;
+    uint32_t seq;
+    float room_mix;
+    float direct_mix;
+    float room_tilt;
+    float room_size;
+    float decay;
+    float hf_damp;
+    float diffusion;
+    int32_t predelay;
+    uint32_t mode;
+    char profile[64];
+};
+
 _Static_assert(sizeof(struct ac4_ctrl_packet) == 116, "ac4_ctrl_packet size mismatch");
 _Static_assert(sizeof(struct ac4_ctrl_packet_v2) == 180, "ac4_ctrl_packet_v2 size mismatch");
+_Static_assert(sizeof(struct ac4_ims_ctrl_packet) == 116, "ac4_ims_ctrl_packet size mismatch");
 
 #ifdef _WIN32
 typedef SOCKET ac4_sock_t;
@@ -172,6 +220,9 @@ struct ac4_udp_hub {
     int connected_scene_port;
     bool have_ctrl_seq;
     uint32_t last_ctrl_seq;
+    bool have_ims_seq;
+    uint32_t last_ims_seq;
+    uint32_t last_any_seq;
     uint64_t ctrl_gen;
     uint64_t gain_gen;
     uint64_t ht_gen;
@@ -188,6 +239,19 @@ struct ac4_udp_hub {
     double height;
     double gain_db;
     float gains[AC4_MAX_CHANNELS];
+    uint64_t ims_tuning_gen;
+    uint64_t ims_mode_gen;
+    uint64_t ims_profile_gen;
+    float ims_room_mix;
+    float ims_direct_mix;
+    float ims_room_tilt;
+    float ims_room_size;
+    float ims_decay;
+    float ims_hf_damp;
+    float ims_diffusion;
+    int32_t ims_predelay;
+    uint32_t ims_mode;
+    char ims_profile[64];
 };
 
 static struct ac4_udp_hub g_ac4_udp = {
@@ -201,6 +265,15 @@ static struct ac4_udp_hub g_ac4_udp = {
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     },
+    .ims_room_mix = 1.0f,
+    .ims_direct_mix = 1.0f,
+    .ims_room_tilt = 0.0f,
+    .ims_room_size = 1.0f,
+    .ims_decay = 1.0f,
+    .ims_hf_damp = 0.0f,
+    .ims_diffusion = -1.0f,
+    .ims_predelay = 0,
+    .ims_mode = 1,
 };
 
 static void ac4_udp_reset_state_locked(void)
@@ -270,6 +343,9 @@ static void ac4_udp_ensure_socket(struct mp_filter *log_f, int ctrl_port, int sc
                 g_ac4_udp.bound_ctrl_port = ctrl_port;
                 g_ac4_udp.have_ctrl_seq = false;
                 g_ac4_udp.last_ctrl_seq = 0;
+                g_ac4_udp.have_ims_seq = false;
+                g_ac4_udp.last_ims_seq = 0;
+                g_ac4_udp.last_any_seq = 0;
                 MP_VERBOSE(log_f, "ac4 udp control listening on 127.0.0.1:%d\n", ctrl_port);
             } else {
                 MP_WARN(log_f, "ac4 udp bind 127.0.0.1:%d failed\n", ctrl_port);
@@ -318,6 +394,9 @@ static void ac4_udp_release_socket(void)
             g_ac4_udp.bound_ctrl_port = -1;
             g_ac4_udp.have_ctrl_seq = false;
             g_ac4_udp.last_ctrl_seq = 0;
+            g_ac4_udp.have_ims_seq = false;
+            g_ac4_udp.last_ims_seq = 0;
+            g_ac4_udp.last_any_seq = 0;
         }
         if (g_ac4_udp.scene_fd != AC4_INVALID_SOCK) {
             ac4_close_sock(g_ac4_udp.scene_fd);
@@ -333,9 +412,12 @@ static void ac4_udp_drain_controls_locked(void)
     if (g_ac4_udp.ctrl_fd == AC4_INVALID_SOCK || g_ac4_udp.bound_ctrl_port <= 0)
         return;
 
-    struct ac4_ctrl_packet_v2 pkt;
+    union {
+        struct ac4_ctrl_packet_v2 v2;
+        struct ac4_ims_ctrl_packet ims;
+    } u;
     for (;;) {
-        int n = (int)recvfrom(g_ac4_udp.ctrl_fd, (char *)&pkt, (int)sizeof(pkt),
+        int n = (int)recvfrom(g_ac4_udp.ctrl_fd, (char *)&u, (int)sizeof(u),
                               AC4_UDP_MSG_FLAGS, NULL, NULL);
         if (n < 0) {
 #ifdef _WIN32
@@ -348,8 +430,56 @@ static void ac4_udp_drain_controls_locked(void)
 #endif
             break;
         }
+        if ((size_t)n >= sizeof(struct ac4_ims_ctrl_packet) &&
+            u.ims.magic == AC4_IMS_CTRL_MAGIC &&
+            u.ims.version == AC4_IMS_CTRL_VERSION)
+        {
+            bool ims_reset = (u.ims.flags & AC4_IMS_FLAG_RESET) != 0;
+            if (!ims_reset && u.ims.seq != 0 && g_ac4_udp.have_ims_seq) {
+                int32_t diff = (int32_t)(u.ims.seq - g_ac4_udp.last_ims_seq);
+                if (diff <= 0 && diff > -1024)
+                    continue;
+            }
+            if (u.ims.seq != 0) {
+                g_ac4_udp.last_ims_seq = u.ims.seq;
+                g_ac4_udp.have_ims_seq = true;
+                g_ac4_udp.last_any_seq = u.ims.seq;
+            }
+            if (ims_reset) {
+                g_ac4_udp.ims_room_mix = 1.0f;
+                g_ac4_udp.ims_direct_mix = 1.0f;
+                g_ac4_udp.ims_room_tilt = 0.0f;
+                g_ac4_udp.ims_room_size = 1.0f;
+                g_ac4_udp.ims_decay = 1.0f;
+                g_ac4_udp.ims_hf_damp = 0.0f;
+                g_ac4_udp.ims_diffusion = -1.0f;
+                g_ac4_udp.ims_predelay = 0;
+                g_ac4_udp.ims_tuning_gen++;
+            } else if (u.ims.flags & AC4_IMS_FLAG_TUNING) {
+                g_ac4_udp.ims_room_mix = u.ims.room_mix;
+                g_ac4_udp.ims_direct_mix = u.ims.direct_mix;
+                g_ac4_udp.ims_room_tilt = u.ims.room_tilt;
+                g_ac4_udp.ims_room_size = u.ims.room_size;
+                g_ac4_udp.ims_decay = u.ims.decay;
+                g_ac4_udp.ims_hf_damp = u.ims.hf_damp;
+                g_ac4_udp.ims_diffusion = u.ims.diffusion;
+                g_ac4_udp.ims_predelay = u.ims.predelay;
+                g_ac4_udp.ims_tuning_gen++;
+            }
+            if (u.ims.flags & AC4_IMS_FLAG_MODE) {
+                g_ac4_udp.ims_mode = u.ims.mode;
+                g_ac4_udp.ims_mode_gen++;
+            }
+            if (u.ims.flags & AC4_IMS_FLAG_PROFILE) {
+                memcpy(g_ac4_udp.ims_profile, u.ims.profile, sizeof(g_ac4_udp.ims_profile));
+                g_ac4_udp.ims_profile[sizeof(g_ac4_udp.ims_profile) - 1] = '\0';
+                g_ac4_udp.ims_profile_gen++;
+            }
+            continue;
+        }
         if ((size_t)n < sizeof(struct ac4_ctrl_packet))
             continue;
+        struct ac4_ctrl_packet_v2 pkt = u.v2;
         if (pkt.magic != AC4_CTRL_MAGIC)
             continue;
         bool is_v2 = (pkt.version == AC4_UDP_VERSION_V2 && (size_t)n >= sizeof(pkt));
@@ -365,6 +495,7 @@ static void ac4_udp_drain_controls_locked(void)
         if (pkt.seq != 0) {
             g_ac4_udp.last_ctrl_seq = pkt.seq;
             g_ac4_udp.have_ctrl_seq = true;
+            g_ac4_udp.last_any_seq = pkt.seq;
         }
 
         if (is_reset) {
@@ -433,12 +564,16 @@ struct priv {
     uint32_t profile;
     uint32_t head_track_mode;
     double recenter_sec;
+    double base_gain_db;
     int ctrl_port;
     int scene_port;
     bool udp_registered;
     uint64_t applied_ctrl_gen;
     uint64_t applied_gain_gen;
     uint64_t applied_ht_gen;
+    uint64_t applied_ims_tuning_gen;
+    uint64_t applied_ims_mode_gen;
+    uint64_t applied_ims_profile_gen;
     uint32_t applied_recenter_seq;
     uint32_t applied_ctrl_seq;
     bool logged_hrtf_fallback;
@@ -473,16 +608,24 @@ static void poll_and_apply_controls(struct priv *p)
     bool do_ctrl = false;
     bool do_gain = false;
     bool do_ht = false;
+    bool do_ims_tuning = false;
+    bool do_ims_mode = false;
+    bool do_ims_profile = false;
     uint32_t ht_mode = p->head_track_mode;
     uint32_t recenter_now = 0;
     double yaw = 0.0, pitch = 0.0, roll = 0.0;
     double x = 0.0, y = 0.0, z = 0.0;
     double focus = 0.0, height = 1.0, gain_db = 0.0;
     float gains[AC4_MAX_CHANNELS];
+    float ims_room_mix = 1.0f, ims_direct_mix = 1.0f, ims_room_tilt = 0.0f;
+    float ims_room_size = 1.0f, ims_decay = 1.0f, ims_hf_damp = 0.0f, ims_diffusion = -1.0f;
+    int32_t ims_predelay = 0;
+    uint32_t ims_mode = 1;
+    char ims_profile[64] = {0};
 
     ac4_mutex_lock(&g_ac4_udp.lock);
     ac4_udp_drain_controls_locked();
-    p->applied_ctrl_seq = g_ac4_udp.last_ctrl_seq;
+    p->applied_ctrl_seq = g_ac4_udp.last_any_seq;
     if (g_ac4_udp.ctrl_gen != p->applied_ctrl_gen) {
         p->applied_ctrl_gen = g_ac4_udp.ctrl_gen;
         yaw = g_ac4_udp.yaw;
@@ -525,6 +668,28 @@ static void poll_and_apply_controls(struct priv *p)
         }
         do_ht = true;
     }
+    if (g_ac4_udp.ims_tuning_gen != p->applied_ims_tuning_gen) {
+        p->applied_ims_tuning_gen = g_ac4_udp.ims_tuning_gen;
+        ims_room_mix = g_ac4_udp.ims_room_mix;
+        ims_direct_mix = g_ac4_udp.ims_direct_mix;
+        ims_room_tilt = g_ac4_udp.ims_room_tilt;
+        ims_room_size = g_ac4_udp.ims_room_size;
+        ims_decay = g_ac4_udp.ims_decay;
+        ims_hf_damp = g_ac4_udp.ims_hf_damp;
+        ims_diffusion = g_ac4_udp.ims_diffusion;
+        ims_predelay = g_ac4_udp.ims_predelay;
+        do_ims_tuning = true;
+    }
+    if (g_ac4_udp.ims_mode_gen != p->applied_ims_mode_gen) {
+        p->applied_ims_mode_gen = g_ac4_udp.ims_mode_gen;
+        ims_mode = g_ac4_udp.ims_mode;
+        do_ims_mode = true;
+    }
+    if (g_ac4_udp.ims_profile_gen != p->applied_ims_profile_gen) {
+        p->applied_ims_profile_gen = g_ac4_udp.ims_profile_gen;
+        memcpy(ims_profile, g_ac4_udp.ims_profile, sizeof(ims_profile));
+        do_ims_profile = true;
+    }
     ac4_mutex_unlock(&g_ac4_udp.lock);
 
     if (do_ctrl) {
@@ -537,7 +702,34 @@ static void poll_and_apply_controls(struct priv *p)
     if (do_ht)
         ac4_set_head_tracking(p->stream, ht_mode, p->recenter_sec, recenter_now);
     if (do_gain)
-        ac4_set_gain(p->stream, gain_db);
+        ac4_set_gain(p->stream, p->base_gain_db + gain_db);
+    if (do_ims_profile) {
+        char *expanded = (ims_profile[0] && p->public.f)
+            ? mp_get_user_path(NULL, p->public.f->global, ims_profile)
+            : NULL;
+        const char *target = expanded ? expanded : ims_profile;
+        if (ac4_set_ims_profile(p->stream, target) != 0) {
+            MP_WARN(p->public.f, "ac4 ims udp profile '%s' failed: %s\n",
+                    target, ac4_last_error_cstr());
+        } else {
+            MP_VERBOSE(p->public.f, "ac4 ims udp profile applied (seq=%u): '%s'\n",
+                       p->applied_ctrl_seq, target);
+        }
+        talloc_free(expanded);
+    }
+    if (do_ims_mode) {
+        ac4_set_ims_mode(p->stream, ims_mode != 0 ? 1u : 0u);
+        MP_VERBOSE(p->public.f, "ac4 ims udp mode applied (seq=%u): %s\n",
+                   p->applied_ctrl_seq, ims_mode != 0 ? "headphones" : "core");
+    }
+    if (do_ims_tuning) {
+        ac4_set_ims_tuning(p->stream, ims_room_mix, ims_direct_mix, ims_room_tilt,
+                           ims_room_size, ims_decay, ims_hf_damp, ims_diffusion, ims_predelay);
+        MP_VERBOSE(p->public.f,
+                   "ac4 ims udp tuning applied (seq=%u): room=%.2f direct=%.2f tilt=%.2f size=%.2f decay=%.2f hf=%.2f diff=%.2f predelay=%d\n",
+                   p->applied_ctrl_seq, ims_room_mix, ims_direct_mix, ims_room_tilt,
+                   ims_room_size, ims_decay, ims_hf_damp, ims_diffusion, ims_predelay);
+    }
 }
 
 static void ac4_send_scene_bytes(const uint8_t *buf, int len)
@@ -860,7 +1052,13 @@ static struct mp_decoder *create(struct mp_filter *parent,
     struct priv *p = da->priv;
     struct ad_ac4_params *opts = mp_get_config_group(p, da->global, &ad_ac4_conf);
     const char *layout = (opts->layout && opts->layout[0]) ? opts->layout : "5.1";
-    const char *hrtf = (opts->hrtf && opts->hrtf[0]) ? opts->hrtf : "";
+    char *hrtf_expanded = (opts->hrtf && opts->hrtf[0])
+        ? mp_get_user_path(p, da->global, opts->hrtf)
+        : NULL;
+    const char *hrtf = hrtf_expanded ? hrtf_expanded : "";
+    char *ims_profile_expanded = (opts->ims_profile && opts->ims_profile[0])
+        ? mp_get_user_path(p, da->global, opts->ims_profile)
+        : NULL;
 
     uint32_t eff_mode = (uint32_t)opts->output_mode;
     if (eff_mode == AC4_MODE_AUTO)
@@ -886,6 +1084,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->profile = profile;
     p->head_track_mode = (uint32_t)opts->head_track_mode;
     p->recenter_sec = opts->recenter_sec;
+    p->base_gain_db = opts->gain_db;
     p->ctrl_port = opts->ctrl_port;
     p->scene_port = opts->scene_port;
     if (p->ctrl_port > 0 || p->scene_port > 0) {
@@ -912,6 +1111,26 @@ static struct mp_decoder *create(struct mp_filter *parent,
         return NULL;
     }
 
+    if (ims_profile_expanded && ims_profile_expanded[0]) {
+        if (ac4_set_ims_profile(p->stream, ims_profile_expanded) != 0) {
+            MP_WARN(da, "ac4 ims profile '%s' failed: %s\n",
+                    ims_profile_expanded, ac4_last_error_cstr());
+        }
+    }
+    if (opts->ims_mode == 1)
+        ac4_set_ims_mode(p->stream, 1u);
+    else if (opts->ims_mode == 2)
+        ac4_set_ims_mode(p->stream, 0u);
+    ac4_set_ims_tuning(p->stream,
+                       (float)opts->ims_room_mix,
+                       (float)opts->ims_direct_mix,
+                       (float)opts->ims_room_tilt,
+                       (float)opts->ims_room_size,
+                       (float)opts->ims_decay,
+                       (float)opts->ims_hf_damp,
+                       (float)opts->ims_diffusion,
+                       (int32_t)opts->ims_predelay);
+
     p->pool = mp_aframe_pool_create(p);
     p->public.f = da;
     p->next_pts = MP_NOPTS_VALUE;
@@ -921,6 +1140,9 @@ static struct mp_decoder *create(struct mp_filter *parent,
     g_ac4_udp.ht_mode_set = false;
     p->applied_ht_gen = g_ac4_udp.ht_gen;
     p->applied_recenter_seq = g_ac4_udp.ht_recenter_seq;
+    p->applied_ims_tuning_gen = g_ac4_udp.ims_tuning_gen;
+    p->applied_ims_mode_gen = g_ac4_udp.ims_mode_gen;
+    p->applied_ims_profile_gen = g_ac4_udp.ims_profile_gen;
     ac4_mutex_unlock(&g_ac4_udp.lock);
     poll_and_apply_controls(p);
     if (!ensure_format(da)) {
@@ -931,9 +1153,11 @@ static struct mp_decoder *create(struct mp_filter *parent,
     const char *engine_name = opts->engine == 1 ? "legacy" :
                               (opts->engine == 2 ? "openjoc" : "auto");
     codec->codec_desc = "Dolby AC-4 (ac4_native decoder)";
-    MP_VERBOSE(da, "ac4_native v%u: %dHz, %dch, mode=%s, engine=%s, layout=%s, pres=%d, extradata=%zu\n",
+    MP_VERBOSE(da, "ac4_native v%u: %dHz, %dch, mode=%s, engine=%s, layout=%s, hrtf=%s, ims_profile=%s, pres=%d, extradata=%zu\n",
                ac4_version(), p->samplerate, p->out_channels,
                p->binaural ? "binaural" : "speaker", engine_name, layout,
+               hrtf[0] ? hrtf : "default",
+               (ims_profile_expanded && ims_profile_expanded[0]) ? ims_profile_expanded : "builtin",
                opts->presentation, extradata_size);
     return &p->public;
 }

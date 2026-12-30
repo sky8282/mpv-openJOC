@@ -20,6 +20,16 @@ struct ad_ac4_params {
     double gain_db;
     int ctrl_port;
     int scene_port;
+    char *ims_profile;
+    int ims_mode;
+    double ims_room_mix;
+    double ims_direct_mix;
+    double ims_room_tilt;
+    double ims_room_size;
+    double ims_decay;
+    double ims_hf_damp;
+    double ims_diffusion;
+    int ims_predelay;
 };
 
 extern const struct m_sub_options ad_ac4_conf;

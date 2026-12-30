@@ -448,6 +448,7 @@ struct priv {
     uint32_t out_mode;
     uint32_t head_track_mode;
     double recenter_sec;
+    double base_gain_db;
     bool int24;
     int ctrl_port;
     int scene_port;
@@ -549,7 +550,7 @@ static void poll_and_apply_controls(struct priv *p)
         joc_set_controls(p->stream, eff_yaw, eff_pitch, eff_roll, x, y, z, focus, height, gains);
     }
     if (do_gain) {
-        joc_set_gain(p->stream, gain_db);
+        joc_set_gain(p->stream, p->base_gain_db + gain_db);
     }
 }
 
@@ -1255,6 +1256,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->out_mode = mode;
     p->head_track_mode = (uint32_t)opts->head_track_mode;
     p->recenter_sec = opts->recenter_sec;
+    p->base_gain_db = opts->gain_db;
     p->codec = codec;
     p->path = PATH_UNDECIDED;
     p->int24 = opts->int24;

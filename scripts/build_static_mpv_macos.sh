@@ -70,7 +70,7 @@ if [ ! -f "$MPV_SRC/audio/decode/joc_native.h" ]; then
         exit 1
     fi
 fi
-if [ ! -f "$MPV_SRC/audio/decode/ac4_native.h" ] \vert{}\vert{} ! grep -q "ac4_open_v2" "$MPV_SRC/audio/decode/ac4_native.h"; then
+if [ ! -f "$MPV_SRC/audio/decode/ac4_native.h" ] || ! grep -q "ac4_open_v2" "$MPV_SRC/audio/decode/ac4_native.h"; then
     echo "错误: 缺少新版 $MPV_SRC/audio/decode/ac4_native.h（未找到 ac4_open_v2 声明）" >&2
     exit 1
 fi

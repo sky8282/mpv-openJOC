@@ -89,13 +89,6 @@ jobs:
           rm -rf dist/hrtf
           cp -RL hrtf dist/hrtf
           find dist/hrtf -name '.DS_Store' -delete
-          if [ ! -d "crates/joc-native/ac4ims/rosella" ]; then
-            echo "错误: 未找到 crates/joc-native/ac4ims/rosella 文件夹" >&2
-            exit 1
-          fi
-          rm -rf dist/rosella
-          cp -RL crates/joc-native/ac4ims/rosella dist/rosella
-          find dist/rosella -name '.DS_Store' -delete
 
       - name: Upload mpv-windows-x64 artifact
         uses: actions/upload-artifact@v4
@@ -190,13 +183,6 @@ jobs:
           rm -rf dist/hrtf
           cp -RL hrtf dist/hrtf
           find dist/hrtf -name '.DS_Store' -delete
-          if [ ! -d "crates/joc-native/ac4ims/rosella" ]; then
-            echo "错误: 未找到 crates/joc-native/ac4ims/rosella 文件夹" >&2
-            exit 1
-          fi
-          rm -rf dist/rosella
-          cp -RL crates/joc-native/ac4ims/rosella dist/rosella
-          find dist/rosella -name '.DS_Store' -delete
 
       - name: Upload ${{ matrix.artifact_name }} artifact
         uses: actions/upload-artifact@v4
@@ -317,13 +303,6 @@ jobs:
           rm -rf dist/hrtf
           cp -RL hrtf dist/hrtf
           find dist/hrtf -name '.DS_Store' -delete
-          if [ ! -d "crates/joc-native/ac4ims/rosella" ]; then
-            echo "错误: 未找到 crates/joc-native/ac4ims/rosella 文件夹" >&2
-            exit 1
-          fi
-          rm -rf dist/rosella
-          cp -RL crates/joc-native/ac4ims/rosella dist/rosella
-          find dist/rosella -name '.DS_Store' -delete
 
       - name: Upload ${{ matrix.artifact_name }} artifact
         uses: actions/upload-artifact@v4

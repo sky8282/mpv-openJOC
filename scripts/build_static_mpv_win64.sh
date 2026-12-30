@@ -13,8 +13,7 @@ PREFIX="/c/mpv-static-prefix"
 PREFIX_WIN="C:/mpv-static-prefix"
 JOBS="$(nproc)"
 
-CARGO_BIN="$(cygpath -u "$USERPROFILE")/.cargo/bin"
-export PATH="/mingw64/bin:/usr/bin:$CARGO_BIN:$PATH"
+export PATH="/ucrt64/bin:/usr/bin:$PATH"
 
 export CC="gcc"
 export CXX="g++"

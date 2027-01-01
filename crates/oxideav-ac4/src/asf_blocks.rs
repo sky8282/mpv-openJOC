@@ -262,15 +262,25 @@ impl AsfLayout {
     /// Pseudocode 25: reorder a bitstream-order spectrum into window
     /// order.
     pub fn ungroup(&self, coded: &[f32]) -> Vec<f32> {
-        let mut out = vec![0.0f32; self.out_len()];
+        let out_len = self.out_len();
+        let mut out = vec![0.0f32; out_len];
+        if self.is_single_block() {
+            let take = out_len.min(coded.len());
+            out[..take].copy_from_slice(&coded[..take]);
+            return out;
+        }
         let mut k = 0usize;
         for (g, grp) in self.groups.iter().enumerate() {
             for sfb in 0..grp.max_sfb as usize {
                 for r in self.band_ranges(g, sfb) {
-                    for o in &mut out[r] {
-                        *o = coded.get(k).copied().unwrap_or(0.0);
-                        k += 1;
+                    let len = r.len();
+                    if k + len <= coded.len() {
+                        out[r].copy_from_slice(&coded[k..k + len]);
+                    } else if k < coded.len() {
+                        let avail = coded.len() - k;
+                        out[r.start..r.start + avail].copy_from_slice(&coded[k..k + avail]);
                     }
+                    k += len;
                 }
             }
         }
@@ -464,21 +474,20 @@ pub fn reset_snf_rng(sequence_counter: u32) {
 
 /// Mean power of a band as `log2` (the `1,44269504 · log(band_rms)` of
 /// Pseudocodes 22 / 23), or `None` for an all-zero band.
+#[inline]
 fn band_level(coded: &[f32]) -> Option<f32> {
-    let p: f64 = coded.iter().map(|&v| v as f64 * v as f64).sum();
+    let mut p = 0.0f64;
+    for &v in coded {
+        let vf = v as f64;
+        p += vf * vf;
+    }
     (p > 0.0).then(|| (p / coded.len().max(1) as f64).log2() as f32)
 }
 
-/// `delta` escape of `dpcm_snf` (index 0): no noise fill, level kept.
 pub const SNF_NO_FILL_IDX: i32 = 0;
-/// Offset between a `dpcm_snf` codeword index and its level delta.
 pub const SNF_DELTA_OFFSET: i32 = 17;
 
-/// §5.1.4.2 spectral noise fill (Pseudocodes 22 + 23) on a
-/// bitstream-order spectrum.
 pub fn apply_snf(coded: &mut [f32], layout: &AsfLayout, dpcm_snf: &[Vec<i32>]) {
-    // Pseudocode 22: the reference level is the first band with a
-    // non-zero line.
     let mut previous = -1000.0f32;
     'find: for (g, grp) in layout.groups.iter().enumerate() {
         for sfb in 0..grp.max_sfb as usize {
@@ -491,14 +500,14 @@ pub fn apply_snf(coded: &mut [f32], layout: &AsfLayout, dpcm_snf: &[Vec<i32>]) {
     SNF_RNG.with(|rng| {
         let mut rng = rng.borrow_mut();
         for (g, grp) in layout.groups.iter().enumerate() {
+            let snf_row = dpcm_snf.get(g);
             for sfb in 0..grp.max_sfb as usize {
                 let r = layout.coded_band(g, sfb);
                 if let Some(l) = band_level(&coded[r.clone()]) {
                     previous = l;
                     continue;
                 }
-                let idx = dpcm_snf
-                    .get(g)
+                let idx = snf_row
                     .and_then(|v| v.get(sfb))
                     .copied()
                     .unwrap_or(SNF_NO_FILL_IDX);
@@ -506,7 +515,7 @@ pub fn apply_snf(coded: &mut [f32], layout: &AsfLayout, dpcm_snf: &[Vec<i32>]) {
                     continue;
                 }
                 previous += (idx - SNF_DELTA_OFFSET) as f32;
-                let amp = 2.0f32.powf(0.5 * previous);
+                let amp = (0.5 * previous).exp2();
                 for v in &mut coded[r] {
                     *v = rng.random_noise_value() * amp;
                 }
@@ -532,22 +541,41 @@ pub struct AsfCoded {
 
 /// Parse one `sf_data(ASF)` body (Tables 39 – 42) on `layout`.
 pub fn parse_sf_data(br: &mut BitReader<'_>, layout: &AsfLayout) -> Option<AsfCoded> {
-    let mut sections = Vec::with_capacity(layout.groups.len());
+    let n_groups = layout.groups.len();
+    let mut sections = Vec::with_capacity(n_groups);
     for g in &layout.groups {
         sections.push(asf_data::parse_asf_section_data(br, g.tl_code, g.tl, g.max_sfb).ok()?);
     }
-    let mut quant = Vec::with_capacity(layout.groups.len());
-    let mut mqi = Vec::with_capacity(layout.groups.len());
+    let mut quant = Vec::with_capacity(n_groups);
+    let mut mqi = Vec::with_capacity(n_groups);
     for (g, s) in layout.groups.iter().zip(&sections) {
         let (q, m) = asf_data::parse_asf_spectral_data(br, s, &g.sect_offs, g.max_sfb).ok()?;
         quant.push(q);
         mqi.push(m);
     }
-    let grid = layout.grid();
-    let tls: Vec<u32> = layout.groups.iter().map(|g| g.tl).collect();
-    let sf_gain =
-        asf_data::parse_asf_scalefac_data_grouped(br, &sections, &mqi, &grid, &tls).ok()?;
-    let dpcm_snf = asf_data::parse_asf_snf_data_grouped(br, &sections, &mqi, &grid, &tls).ok()?;
+    let mut grid_arr = [0u32; 8];
+    let mut tls_arr = [0u32; 8];
+    let (sf_gain, dpcm_snf) = if n_groups <= 8 {
+        for (i, g) in layout.groups.iter().enumerate() {
+            grid_arr[i] = g.max_sfb;
+            tls_arr[i] = g.tl;
+        }
+        let grid = &grid_arr[..n_groups];
+        let tls = &tls_arr[..n_groups];
+        let sf_gain =
+            asf_data::parse_asf_scalefac_data_grouped(br, &sections, &mqi, grid, tls).ok()?;
+        let dpcm_snf =
+            asf_data::parse_asf_snf_data_grouped(br, &sections, &mqi, grid, tls).ok()?;
+        (sf_gain, dpcm_snf)
+    } else {
+        let grid = layout.grid();
+        let tls: Vec<u32> = layout.groups.iter().map(|g| g.tl).collect();
+        let sf_gain =
+            asf_data::parse_asf_scalefac_data_grouped(br, &sections, &mqi, &grid, &tls).ok()?;
+        let dpcm_snf =
+            asf_data::parse_asf_snf_data_grouped(br, &sections, &mqi, &grid, &tls).ok()?;
+        (sf_gain, dpcm_snf)
+    };
     Some(AsfCoded {
         quant,
         max_quant_idx: mqi,
@@ -557,29 +585,81 @@ pub fn parse_sf_data(br: &mut BitReader<'_>, layout: &AsfLayout) -> Option<AsfCo
     })
 }
 
-/// Reconstruct a parsed body: §5.1.3 dequantisation + scaling, §5.1.4
-/// noise fill, §5.1.5 ungrouping. Returns the window-order spectrum
-/// ([`AsfLayout::out_len`] lines).
 pub fn reconstruct(layout: &AsfLayout, coded: &AsfCoded) -> Vec<f32> {
-    let mut flat = Vec::with_capacity(layout.coded_len());
+    let mut flat = vec![0.0f32; layout.coded_len()];
     for (g, grp) in layout.groups.iter().enumerate() {
-        flat.extend(asf_data::dequantise_and_scale(
+        let len = *grp.sect_offs.last().unwrap_or(&0) as usize;
+        asf_data::dequantise_and_scale_into(
             &coded.quant[g],
             &coded.sf_gain[g],
             &grp.sect_offs,
             grp.max_sfb,
-        ));
+            &mut flat[grp.offset..grp.offset + len],
+        );
     }
     if let Some(snf) = coded.dpcm_snf.as_ref() {
         apply_snf(&mut flat, layout, snf);
     }
+    if layout.is_single_block() {
+        return flat;
+    }
     layout.ungroup(&flat)
 }
 
-/// Decode one `sf_data(ASF)` body to its window-order spectrum.
 pub fn decode_sf_data(br: &mut BitReader<'_>, layout: &AsfLayout) -> Option<Vec<f32>> {
-    let coded = parse_sf_data(br, layout)?;
-    Some(reconstruct(layout, &coded))
+    let n_groups = layout.groups.len();
+    let mut sections = Vec::with_capacity(n_groups);
+    for g in &layout.groups {
+        sections.push(asf_data::parse_asf_section_data(br, g.tl_code, g.tl, g.max_sfb).ok()?);
+    }
+    let mut quant = Vec::with_capacity(n_groups);
+    let mut mqi = Vec::with_capacity(n_groups);
+    for (g, s) in layout.groups.iter().zip(&sections) {
+        let (q, m) = asf_data::parse_asf_spectral_data(br, s, &g.sect_offs, g.max_sfb).ok()?;
+        quant.push(q);
+        mqi.push(m);
+    }
+    let mut grid_arr = [0u32; 8];
+    let mut tls_arr = [0u32; 8];
+    let (sf_gain, dpcm_snf) = if n_groups <= 8 {
+        for (i, g) in layout.groups.iter().enumerate() {
+            grid_arr[i] = g.max_sfb;
+            tls_arr[i] = g.tl;
+        }
+        let grid = &grid_arr[..n_groups];
+        let tls = &tls_arr[..n_groups];
+        let sf_gain =
+            asf_data::parse_asf_scalefac_data_grouped(br, &sections, &mqi, grid, tls).ok()?;
+        let dpcm_snf =
+            asf_data::parse_asf_snf_data_grouped(br, &sections, &mqi, grid, tls).ok()?;
+        (sf_gain, dpcm_snf)
+    } else {
+        let grid = layout.grid();
+        let tls: Vec<u32> = layout.groups.iter().map(|g| g.tl).collect();
+        let sf_gain =
+            asf_data::parse_asf_scalefac_data_grouped(br, &sections, &mqi, &grid, &tls).ok()?;
+        let dpcm_snf =
+            asf_data::parse_asf_snf_data_grouped(br, &sections, &mqi, &grid, &tls).ok()?;
+        (sf_gain, dpcm_snf)
+    };
+    let mut flat = vec![0.0f32; layout.coded_len()];
+    for (g, grp) in layout.groups.iter().enumerate() {
+        let len = *grp.sect_offs.last().unwrap_or(&0) as usize;
+        asf_data::dequantise_and_scale_into(
+            &quant[g],
+            &sf_gain[g],
+            &grp.sect_offs,
+            grp.max_sfb,
+            &mut flat[grp.offset..grp.offset + len],
+        );
+    }
+    if let Some(snf) = dpcm_snf.as_ref() {
+        apply_snf(&mut flat, layout, snf);
+    }
+    if layout.is_single_block() {
+        return Some(flat);
+    }
+    Some(layout.ungroup(&flat))
 }
 
 #[cfg(test)]

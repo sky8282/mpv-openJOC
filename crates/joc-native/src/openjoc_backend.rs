@@ -1,3 +1,4 @@
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,6 +6,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use joc_core::sofa_binaural::{head_rotation, source_offset};
+use joc_core::speaker::SpeakerLayout as CoreSpeakerLayout;
+use joc_core::stream::{
+    BinauralProfile, Mode as CoreMode, Stream as CoreStream, StreamConfig as CoreStreamConfig,
+};
 use openjoc_api::admission::{
     inspect_complete_access_unit, AdmissionPolicy, JocClassification,
 };
@@ -12,6 +18,10 @@ use openjoc_api::{
     BinauralConfig, BinauralLfePolicy, BuiltinHrtf, DialnormMode, DownmixPolicy, DrcPolicy,
     ListenerOrientation, ListenerOrientationPreparer, OpenJocConfig, OpenJocPacket,
     OpenJocPcmFrame, OpenJocSession, PreparedBinauralUpdate, RenderMode, ValidationProfile,
+};
+use openjoc_render::{
+    BinauralSourceBlock, DynamicBinauralRenderer, DynamicBinauralSource, SampleDelay, SourceId,
+    DEFAULT_DYNAMIC_BINAURAL_TRANSITION_SAMPLES, MAX_DYNAMIC_BINAURAL_BLOCK_SAMPLES,
 };
 use openjoc_scene::{SpeakerGeometry, SpeakerLayout};
 
@@ -709,8 +719,427 @@ fn open_binaural_session(
     }
 }
 
+const FAST_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+fn run_on_big_stack<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let handle = thread::Builder::new()
+        .name("openjoc-core-stack".into())
+        .stack_size(FAST_STACK_BYTES)
+        .spawn(f)
+        .map_err(|e| format!("failed to spawn big-stack thread: {e}"))?;
+    handle
+        .join()
+        .map_err(|_| "big-stack thread panicked".to_string())
+}
+
+struct SendCorePtr(*mut CoreStream);
+unsafe impl Send for SendCorePtr {}
+
+fn resolve_fast_binaural_vlayout(layout_trimmed: &str) -> Option<&'static str> {
+    if layout_trimmed.is_empty() || layout_trimmed == "2.0" {
+        return Some("7.1.4");
+    }
+    match layout_trimmed {
+        "5.1" => Some("5.1"),
+        "5.1.2" => Some("5.1.2"),
+        "5.1.4" => Some("5.1.4"),
+        "7.1" => Some("7.1"),
+        "7.1.2" => Some("7.1.2"),
+        "7.1.4" => Some("7.1.4"),
+        "9.1.4" => Some("9.1.4"),
+        _ => None,
+    }
+}
+
+fn virtual_speaker_positions(vlayout: &str, ch_count: usize) -> Vec<Option<[f64; 3]>> {
+    let mut pos = vec![None; ch_count];
+    if ch_count >= 3 {
+        pos[0] = Some([-1.0, 1.0, 0.0]);
+        pos[1] = Some([1.0, 1.0, 0.0]);
+        pos[2] = Some([0.0, 1.0, 0.0]);
+    }
+    match vlayout {
+        "5.1" | "5.1.2" | "5.1.4" => {
+            if ch_count > 5 {
+                pos[4] = Some([-1.0, -0.5, 0.0]);
+                pos[5] = Some([1.0, -0.5, 0.0]);
+            }
+            if ch_count > 7 {
+                pos[6] = Some([-1.0, 0.5, 1.0]);
+                pos[7] = Some([1.0, 0.5, 1.0]);
+            }
+            if ch_count > 9 {
+                pos[8] = Some([-1.0, -0.5, 1.0]);
+                pos[9] = Some([1.0, -0.5, 1.0]);
+            }
+        }
+        "9.1.4" => {
+            if ch_count > 9 {
+                pos[4] = Some([-1.0, -1.0, 0.0]);
+                pos[5] = Some([1.0, -1.0, 0.0]);
+                pos[6] = Some([-1.0, 0.0, 0.0]);
+                pos[7] = Some([1.0, 0.0, 0.0]);
+                pos[8] = Some([-1.0, 0.5, 0.0]);
+                pos[9] = Some([1.0, 0.5, 0.0]);
+            }
+            if ch_count > 13 {
+                pos[10] = Some([-1.0, 0.5, 1.0]);
+                pos[11] = Some([1.0, 0.5, 1.0]);
+                pos[12] = Some([-1.0, -0.5, 1.0]);
+                pos[13] = Some([1.0, -0.5, 1.0]);
+            }
+        }
+        _ => {
+            if ch_count > 7 {
+                pos[4] = Some([-1.0, -1.0, 0.0]);
+                pos[5] = Some([1.0, -1.0, 0.0]);
+                pos[6] = Some([-1.0, 0.0, 0.0]);
+                pos[7] = Some([1.0, 0.0, 0.0]);
+            }
+            if ch_count > 9 {
+                pos[8] = Some([-1.0, 0.5, 1.0]);
+                pos[9] = Some([1.0, 0.5, 1.0]);
+            }
+            if ch_count > 11 {
+                pos[10] = Some([-1.0, -0.5, 1.0]);
+                pos[11] = Some([1.0, -0.5, 1.0]);
+            }
+        }
+    }
+    pos
+}
+
+struct FastBinauralCore {
+    core: Box<CoreStream>,
+    preparer: ListenerOrientationPreparer,
+    engine: DynamicBinauralRenderer,
+    mappings: Vec<(usize, SourceId)>,
+    lfe_index: Option<usize>,
+    lfe_delay_samples: usize,
+    lfe_delay: SampleDelay,
+    vch: usize,
+    ch_positions: Vec<Option<[f64; 3]>>,
+    prev_ch_weights: Vec<f64>,
+    vspk_buf: Vec<f32>,
+    planar: Vec<Vec<f64>>,
+    left_buf: Vec<f64>,
+    right_buf: Vec<f64>,
+    has_real_levels: bool,
+}
+
+impl FastBinauralCore {
+    fn build(bcfg: &BinauralConfig, vlayout: &str) -> Result<(Self, u32, u32, OrientationWorker), String> {
+        let core_layout = CoreSpeakerLayout::parse(vlayout).map_err(|e| e.to_string())?;
+        let vch = core_layout.channels;
+        let preparer = ListenerOrientationPreparer::new(bcfg).map_err(|e| e.to_string())?;
+        let initial = preparer
+            .prepare(ListenerOrientation::IDENTITY, 0, 0)
+            .map_err(|e| e.to_string())?;
+        let dynamic_sources = initial
+            .kernels()
+            .iter()
+            .map(|kernel| DynamicBinauralSource::new(kernel.source_id(), 1.0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mappings: Vec<(usize, SourceId)> = preparer
+            .source_mappings()
+            .map(|(ch_idx, src_id)| (ch_idx, SourceId::new(src_id)))
+            .collect();
+        if mappings.iter().any(|&(ch_idx, _)| ch_idx >= vch) {
+            return Err("openjoc binaural layout channel index out of range".into());
+        }
+        let lfe_index = preparer.lfe_channel_index().filter(|&idx| idx < vch);
+        let lfe_delay_samples = preparer.lfe_alignment_delay_samples();
+        let hrtf_taps = preparer.max_filter_taps() as u32;
+        let max_block = MAX_DYNAMIC_BINAURAL_BLOCK_SAMPLES.min(1024);
+        let engine = DynamicBinauralRenderer::new(
+            48_000,
+            initial,
+            dynamic_sources,
+            preparer.max_filter_taps(),
+            max_block,
+            DEFAULT_DYNAMIC_BINAURAL_TRANSITION_SAMPLES,
+        )
+        .map_err(|e| e.to_string())?;
+        let vlayout_owned = vlayout.to_string();
+        let core = run_on_big_stack(move || {
+            let cfg = CoreStreamConfig {
+                mode: CoreMode::Speaker,
+                speaker_layout: vlayout_owned,
+                gain_db: 0.0,
+                object_delay_samples: 1473,
+                tail_seconds: 5.0,
+                binaural_profile: BinauralProfile::Mid,
+                hrtf: None,
+            };
+            CoreStream::new(cfg).map(Box::new).map_err(|e| e.to_string())
+        })??;
+        let worker = OrientationWorker::new(preparer.clone(), 0);
+        let ch_positions = virtual_speaker_positions(vlayout, vch);
+        let fb = Self {
+            core,
+            preparer,
+            engine,
+            mappings,
+            lfe_index,
+            lfe_delay_samples,
+            lfe_delay: SampleDelay::new(lfe_delay_samples),
+            vch,
+            ch_positions,
+            prev_ch_weights: vec![1.0; vch],
+            vspk_buf: vec![0.0; max_block * vch],
+            planar: vec![vec![0.0; max_block]; vch],
+            left_buf: vec![0.0; max_block],
+            right_buf: vec![0.0; max_block],
+            has_real_levels: false,
+        };
+        Ok((fb, hrtf_taps, lfe_delay_samples as u32, worker))
+    }
+
+    fn channel_interaction_weight(
+        &self,
+        ch_idx: usize,
+        head: &[[f64; 3]; 3],
+        walk: [f64; 3],
+        focus: f64,
+        height: f64,
+    ) -> f64 {
+        let has_walk = walk[0] != 0.0 || walk[1] != 0.0 || walk[2] != 0.0;
+        let has_focus = focus > 0.0;
+        if !has_walk && !has_focus {
+            return 1.0;
+        }
+        let Some(base_pos) = self.ch_positions.get(ch_idx).and_then(|p| *p) else {
+            return 1.0;
+        };
+        let pos = [base_pos[0], base_pos[1], (base_pos[2] * height).clamp(-1.0, 1.0)];
+        let offset = source_offset(&pos, 1);
+        let vx = offset[0] - walk[0];
+        let vy = offset[1] - walk[1];
+        let vz = offset[2] - walk[2];
+        let dist = (vx * vx + vy * vy + vz * vz).sqrt();
+        let dist_gain = if has_walk {
+            let base_dist = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2])
+                .sqrt()
+                .max(0.25);
+            (base_dist / dist.max(0.35)).clamp(0.25, 2.5)
+        } else {
+            1.0
+        };
+        let focus_gain = if has_focus {
+            if dist < 1.0e-9 {
+                10.0_f64.powf(6.0 * focus / 20.0)
+            } else {
+                let face = head[1];
+                let cosine =
+                    ((face[0] * vx + face[1] * vy + face[2] * vz) / dist).clamp(-1.0, 1.0);
+                let weight = ((cosine + 1.0) * 0.5).powi(4);
+                10.0_f64.powf(focus * (-15.0 + 21.0 * weight) / 20.0)
+            }
+        } else {
+            1.0
+        };
+        dist_gain * focus_gain
+    }
+
+    fn reset(&mut self, worker: Option<&OrientationWorker>) -> Result<(), String> {
+        let ptr = SendCorePtr(self.core.as_mut() as *mut CoreStream);
+        run_on_big_stack(move || unsafe {
+            let ptr = ptr;
+            (*ptr.0).reset();
+        })?;
+        let next_epoch = self.engine.stream_epoch().saturating_add(1);
+        let initial = self
+            .preparer
+            .prepare(ListenerOrientation::IDENTITY, next_epoch, 0)
+            .map_err(|e| e.to_string())?;
+        let dynamic_sources = initial
+            .kernels()
+            .iter()
+            .map(|kernel| DynamicBinauralSource::new(kernel.source_id(), 1.0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let max_block = self.left_buf.len();
+        self.engine = DynamicBinauralRenderer::new(
+            48_000,
+            initial,
+            dynamic_sources,
+            self.preparer.max_filter_taps(),
+            max_block,
+            DEFAULT_DYNAMIC_BINAURAL_TRANSITION_SAMPLES,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(worker) = worker {
+            worker.reset_epoch(next_epoch);
+        }
+        self.lfe_delay = SampleDelay::new(self.lfe_delay_samples);
+        self.prev_ch_weights.fill(1.0);
+        self.has_real_levels = false;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_stereo_f64(
+    left: &[f64],
+    right: &[f64],
+    gain_linear: f32,
+    cur_gain_linear: &mut f32,
+    lim_gain: &mut f64,
+    pcm_buf: &mut Vec<f32>,
+    pcm_offset: &mut usize,
+    peak: &mut f64,
+    over_unity: &mut u64,
+    non_finite: &mut u64,
+    speaker_rms: &mut [f32; 16],
+    speaker_count: &mut u32,
+    last_rms: &mut f32,
+) {
+    let frames = left.len().min(right.len());
+    if frames == 0 {
+        return;
+    }
+    if *pcm_offset > 0 && *pcm_offset >= pcm_buf.len() {
+        pcm_buf.clear();
+        *pcm_offset = 0;
+    }
+    let ramp_len = frames.min(256);
+    let start_g = *cur_gain_linear;
+    let delta_g = gain_linear - start_g;
+    let do_ramp = ramp_len > 0 && delta_g.abs() > 1.0e-6;
+    let inv_ramp = if ramp_len > 0 { 1.0 / (ramp_len as f32) } else { 1.0 };
+
+    const KNEE: f64 = 0.88;
+    const CEIL: f64 = 0.985;
+    const SPAN: f64 = CEIL - KNEE;
+    const ATTACK: f64 = 0.15;
+    const RELEASE: f64 = 0.0004;
+
+    let mut l_sq = 0.0_f64;
+    let mut r_sq = 0.0_f64;
+    pcm_buf.reserve(frames * 2);
+
+    if !do_ramp && *lim_gain >= 0.999999 {
+        let g = f64::from(gain_linear);
+        let thresh = KNEE / g.abs().max(1.0e-12);
+        let mut fast_ok = true;
+        for i in 0..frames {
+            let l = left[i];
+            let r = right[i];
+            fast_ok &= l.abs() <= thresh && r.abs() <= thresh;
+        }
+        if fast_ok {
+            let mut max_a = *peak;
+            for i in 0..frames {
+                let lv = left[i] * g;
+                let rv = right[i] * g;
+                pcm_buf.push(lv as f32);
+                pcm_buf.push(rv as f32);
+                let al = lv.abs();
+                let ar = rv.abs();
+                if al > max_a {
+                    max_a = al;
+                }
+                if ar > max_a {
+                    max_a = ar;
+                }
+                l_sq += lv * lv;
+                r_sq += rv * rv;
+            }
+            *peak = max_a;
+            *cur_gain_linear = gain_linear;
+            *speaker_count = 2;
+            let inv_f = 1.0 / (frames as f64);
+            speaker_rms[0] = (l_sq * inv_f).sqrt() as f32;
+            speaker_rms[1] = (r_sq * inv_f).sqrt() as f32;
+            speaker_rms[2..16].fill(0.0);
+            let rms = ((l_sq + r_sq) * (0.5 * inv_f)).sqrt() as f32;
+            *last_rms = *last_rms * 0.6 + rms * 0.4;
+            return;
+        }
+    }
+
+    for i in 0..frames {
+        let g = if do_ramp && i < ramp_len {
+            f64::from(start_g + delta_g * ((i + 1) as f32 * inv_ramp))
+        } else {
+            f64::from(gain_linear)
+        };
+        let mut lv = left[i] * g;
+        let mut rv = right[i] * g;
+        if !lv.is_finite() {
+            *non_finite = non_finite.saturating_add(1);
+            lv = 0.0;
+        }
+        if !rv.is_finite() {
+            *non_finite = non_finite.saturating_add(1);
+            rv = 0.0;
+        }
+        let frame_peak = lv.abs().max(rv.abs());
+        let target_lim = if frame_peak > KNEE {
+            let soft_peak = KNEE + SPAN * ((frame_peak - KNEE) / SPAN).tanh();
+            soft_peak / frame_peak
+        } else {
+            1.0
+        };
+        if target_lim < *lim_gain {
+            *lim_gain += (target_lim - *lim_gain) * ATTACK;
+        } else {
+            *lim_gain += (target_lim - *lim_gain) * RELEASE;
+        }
+        let lim_g = *lim_gain;
+        if lim_g < 0.999999 {
+            lv *= lim_g;
+            rv *= lim_g;
+            let al = lv.abs();
+            if al > CEIL {
+                lv = lv.signum() * (KNEE + SPAN * ((al - KNEE) / SPAN).tanh());
+            }
+            let ar = rv.abs();
+            if ar > CEIL {
+                rv = rv.signum() * (KNEE + SPAN * ((ar - KNEE) / SPAN).tanh());
+            }
+        }
+        let al = lv.abs();
+        let ar = rv.abs();
+        if al > *peak {
+            *peak = al;
+        }
+        if ar > *peak {
+            *peak = ar;
+        }
+        if al > 1.0 {
+            *over_unity = over_unity.saturating_add(1);
+        }
+        if ar > 1.0 {
+            *over_unity = over_unity.saturating_add(1);
+        }
+        l_sq += lv * lv;
+        r_sq += rv * rv;
+        pcm_buf.push(lv as f32);
+        pcm_buf.push(rv as f32);
+    }
+    *cur_gain_linear = gain_linear;
+    *speaker_count = 2;
+    let inv_f = 1.0 / (frames as f64);
+    speaker_rms[0] = (l_sq * inv_f).sqrt() as f32;
+    speaker_rms[1] = (r_sq * inv_f).sqrt() as f32;
+    speaker_rms[2..16].fill(0.0);
+    let rms = ((l_sq + r_sq) * (0.5 * inv_f)).sqrt() as f32;
+    *last_rms = *last_rms * 0.6 + rms * 0.4;
+}
+
+enum OpenJocInner {
+    Full(Box<OpenJocSession>),
+    FastBinaural(Box<FastBinauralCore>),
+}
+
 pub struct OpenJocEngine {
-    session: OpenJocSession,
+    inner: OpenJocInner,
     worker: Option<OrientationWorker>,
     head_track: HeadTrackState,
     is_dynamic_binaural: bool,
@@ -779,66 +1208,151 @@ impl OpenJocEngine {
             });
 
         let is_binaural = mode == MODE_BINAURAL;
-        let is_dynamic_binaural = is_binaural && head_track_mode != HEAD_TRACK_OFF;
+        let mut is_dynamic_binaural = is_binaural && head_track_mode != HEAD_TRACK_OFF;
         let mut hrtf_name = String::new();
         let mut hrtf_fallback = false;
         let mut hrtf_sample_rate = 0u32;
+        let mut hrtf_taps = 0u32;
+        let mut delay_samples = 0u32;
+        let profiler = StageProfiler::from_env();
 
-        let mut session = if is_binaural {
-            let vlayout = if layout_trimmed.is_empty() || layout_trimmed == "2.0" {
-                "7.1.4".to_string()
-            } else if layout_trimmed.eq_ignore_ascii_case("stereo") {
-                "2.0".to_string()
-            } else {
-                layout_trimmed.to_string()
-            };
-            let hq = hrtf_query.trim();
-            let lower_hq = hq.to_ascii_lowercase();
-            let wants_sofa = !hq.is_empty() && lower_hq.ends_with(".sofa");
-            hrtf_sample_rate = 48_000;
-            if wants_sofa {
-                let sofa_try = if Path::new(hq).is_file() {
-                    std::fs::read(hq)
-                        .map_err(|e| format!("failed to read SOFA file '{hq}': {e}"))
-                        .and_then(|sofa_bytes| {
-                            let bcfg = BinauralConfig::from_sofa_bytes(
-                                sofa_bytes,
-                                vlayout.clone(),
-                                BinauralLfePolicy::EqualPowerDualMono,
+        let (inner, worker, output_channels, chmap_cstr) = if is_binaural && json_path.is_none() {
+            if let Some(fast_vlayout) = resolve_fast_binaural_vlayout(layout_trimmed) {
+                let hq = hrtf_query.trim();
+                let lower_hq = hq.to_ascii_lowercase();
+                let wants_sofa = !hq.is_empty() && lower_hq.ends_with(".sofa");
+                hrtf_sample_rate = 48_000;
+                let (fb, taps, delay, w) = if wants_sofa {
+                    let sofa_try = if Path::new(hq).is_file() {
+                        std::fs::read(hq)
+                            .map_err(|e| format!("failed to read SOFA file '{hq}': {e}"))
+                            .and_then(|sofa_bytes| {
+                                let bcfg = BinauralConfig::from_sofa_bytes(
+                                    sofa_bytes,
+                                    fast_vlayout.to_string(),
+                                    BinauralLfePolicy::EqualPowerDualMono,
+                                );
+                                FastBinauralCore::build(&bcfg, fast_vlayout)
+                            })
+                    } else {
+                        Err(format!("SOFA file '{hq}' not found"))
+                    };
+                    match sofa_try {
+                        Ok(res) => {
+                            hrtf_name = Path::new(hq)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(hq)
+                                .to_string();
+                            res
+                        }
+                        Err(err) => {
+                            eprintln!("[openjoc] custom SOFA '{hq}' failed ({err}), falling back to builtin D2");
+                            let mut fb_cfg = BinauralConfig::builtin(
+                                BuiltinHrtf::SadieD2Kemar,
+                                fast_vlayout.to_string(),
                             );
-                            open_binaural_session(&vlayout, bcfg, is_dynamic_binaural)
-                        })
+                            fb_cfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
+                            hrtf_fallback = true;
+                            hrtf_name = "D2 (fallback)".to_string();
+                            FastBinauralCore::build(&fb_cfg, fast_vlayout)?
+                        }
+                    }
                 } else {
-                    Err(format!("SOFA file '{hq}' not found"))
+                    let (builtin, name) = match lower_hq.as_str() {
+                        "d2" | "kemar" | "d2.jochrtf" => (BuiltinHrtf::SadieD2Kemar, "D2"),
+                        _ => (BuiltinHrtf::SadieD1Ku100, "D1"),
+                    };
+                    let mut bcfg = BinauralConfig::builtin(builtin, fast_vlayout.to_string());
+                    bcfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
+                    hrtf_name = name.to_string();
+                    FastBinauralCore::build(&bcfg, fast_vlayout)?
                 };
-                match sofa_try {
-                    Ok(s) => {
-                        hrtf_name = Path::new(hq)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(hq)
-                            .to_string();
-                        s
-                    }
-                    Err(err) => {
-                        eprintln!("[openjoc] custom SOFA '{hq}' failed ({err}), falling back to builtin D2");
-                        let mut fb_cfg =
-                            BinauralConfig::builtin(BuiltinHrtf::SadieD2Kemar, vlayout.clone());
-                        fb_cfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
-                        hrtf_fallback = true;
-                        hrtf_name = "D2 (fallback)".to_string();
-                        open_binaural_session(&vlayout, fb_cfg, is_dynamic_binaural)?
-                    }
-                }
+                is_dynamic_binaural = true;
+                hrtf_taps = taps;
+                delay_samples = delay;
+                (
+                    OpenJocInner::FastBinaural(Box::new(fb)),
+                    Some(w),
+                    2usize,
+                    CString::new("fl-fr").unwrap_or_default(),
+                )
             } else {
-                let (builtin, name) = match lower_hq.as_str() {
-                    "d2" | "kemar" | "d2.jochrtf" => (BuiltinHrtf::SadieD2Kemar, "D2"),
-                    _ => (BuiltinHrtf::SadieD1Ku100, "D1"),
+                let vlayout = if layout_trimmed.eq_ignore_ascii_case("stereo") {
+                    "2.0".to_string()
+                } else {
+                    layout_trimmed.to_string()
                 };
-                let mut bcfg = BinauralConfig::builtin(builtin, vlayout.clone());
-                bcfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
-                hrtf_name = name.to_string();
-                open_binaural_session(&vlayout, bcfg, is_dynamic_binaural)?
+                let hq = hrtf_query.trim();
+                let lower_hq = hq.to_ascii_lowercase();
+                let wants_sofa = !hq.is_empty() && lower_hq.ends_with(".sofa");
+                hrtf_sample_rate = 48_000;
+                let mut session = if wants_sofa {
+                    let sofa_try = if Path::new(hq).is_file() {
+                        std::fs::read(hq)
+                            .map_err(|e| format!("failed to read SOFA file '{hq}': {e}"))
+                            .and_then(|sofa_bytes| {
+                                let bcfg = BinauralConfig::from_sofa_bytes(
+                                    sofa_bytes,
+                                    vlayout.clone(),
+                                    BinauralLfePolicy::EqualPowerDualMono,
+                                );
+                                open_binaural_session(&vlayout, bcfg, is_dynamic_binaural)
+                            })
+                    } else {
+                        Err(format!("SOFA file '{hq}' not found"))
+                    };
+                    match sofa_try {
+                        Ok(s) => {
+                            hrtf_name = Path::new(hq)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(hq)
+                                .to_string();
+                            s
+                        }
+                        Err(err) => {
+                            eprintln!("[openjoc] custom SOFA '{hq}' failed ({err}), falling back to builtin D2");
+                            let mut fb_cfg = BinauralConfig::builtin(
+                                BuiltinHrtf::SadieD2Kemar,
+                                vlayout.clone(),
+                            );
+                            fb_cfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
+                            hrtf_fallback = true;
+                            hrtf_name = "D2 (fallback)".to_string();
+                            open_binaural_session(&vlayout, fb_cfg, is_dynamic_binaural)?
+                        }
+                    }
+                } else {
+                    let (builtin, name) = match lower_hq.as_str() {
+                        "d2" | "kemar" | "d2.jochrtf" => (BuiltinHrtf::SadieD2Kemar, "D2"),
+                        _ => (BuiltinHrtf::SadieD1Ku100, "D1"),
+                    };
+                    let mut bcfg = BinauralConfig::builtin(builtin, vlayout.clone());
+                    bcfg.lfe_policy = BinauralLfePolicy::EqualPowerDualMono;
+                    hrtf_name = name.to_string();
+                    open_binaural_session(&vlayout, bcfg, is_dynamic_binaural)?
+                };
+                session.enable_object_positions();
+                if profiler.enabled {
+                    session.enable_decode_stage_timing();
+                    session.enable_render_stage_timing();
+                }
+                let worker = if is_dynamic_binaural {
+                    let preparer = session
+                        .listener_orientation_preparer()
+                        .ok_or_else(|| "OpenJOC orientation preparer unavailable".to_string())?;
+                    hrtf_taps = preparer.max_filter_taps() as u32;
+                    delay_samples = preparer.lfe_alignment_delay_samples() as u32;
+                    let epoch = session.listener_orientation_stream_epoch().unwrap_or(0);
+                    Some(OrientationWorker::new(preparer, epoch))
+                } else {
+                    None
+                };
+                let out_info = session.output_info();
+                let ch = out_info.channel_count.max(2);
+                let chmap = build_mpv_chmap(out_info.render_mode, &out_info.channel_labels);
+                (OpenJocInner::Full(Box::new(session)), worker, ch, chmap)
             }
         } else {
             let mut config = make_base_openjoc_config();
@@ -856,33 +1370,18 @@ impl OpenJocEngine {
                     layout_trimmed.to_string()
                 };
             }
-            OpenJocSession::new(config).map_err(|e| e.to_string())?
+            let mut session = OpenJocSession::new(config).map_err(|e| e.to_string())?;
+            session.enable_object_positions();
+            if profiler.enabled {
+                session.enable_decode_stage_timing();
+                session.enable_render_stage_timing();
+            }
+            let out_info = session.output_info();
+            let ch = out_info.channel_count.max(2);
+            let chmap = build_mpv_chmap(out_info.render_mode, &out_info.channel_labels);
+            (OpenJocInner::Full(Box::new(session)), None, ch, chmap)
         };
 
-        session.enable_object_positions();
-        let profiler = StageProfiler::from_env();
-        if profiler.enabled {
-            session.enable_decode_stage_timing();
-            session.enable_render_stage_timing();
-        }
-
-        let mut hrtf_taps = 0u32;
-        let mut delay_samples = 0u32;
-        let worker = if is_dynamic_binaural {
-            let preparer = session
-                .listener_orientation_preparer()
-                .ok_or_else(|| "OpenJOC orientation preparer unavailable".to_string())?;
-            hrtf_taps = preparer.max_filter_taps() as u32;
-            delay_samples = preparer.lfe_alignment_delay_samples() as u32;
-            let epoch = session.listener_orientation_stream_epoch().unwrap_or(0);
-            Some(OrientationWorker::new(preparer, epoch))
-        } else {
-            None
-        };
-
-        let out_info = session.output_info();
-        let output_channels = out_info.channel_count.max(2);
-        let chmap_cstr = build_mpv_chmap(out_info.render_mode, &out_info.channel_labels);
         let clamped_gain_db = if gain_db.is_finite() {
             gain_db.clamp(-60.0, 12.0)
         } else {
@@ -891,7 +1390,7 @@ impl OpenJocEngine {
         let gain_linear = 10.0_f64.powf(clamped_gain_db / 20.0) as f32;
 
         Ok(Self {
-            session,
+            inner,
             worker,
             head_track: HeadTrackState::new(head_track_mode, recenter_sec),
             is_dynamic_binaural,
@@ -941,6 +1440,16 @@ impl OpenJocEngine {
 
     pub fn chmap_cstr(&self) -> *const std::os::raw::c_char {
         self.chmap_cstr.as_ptr()
+    }
+
+    pub fn needs_bed_pcm(&self) -> bool {
+        matches!(self.inner, OpenJocInner::FastBinaural(_))
+    }
+
+    pub fn set_object_gains(&mut self, gains: &[f64; 16]) {
+        if let OpenJocInner::FastBinaural(fb) = &mut self.inner {
+            fb.core.set_object_gains(gains);
+        }
     }
 
     pub fn set_gain_db(&mut self, gain_db: f64) {
@@ -993,15 +1502,32 @@ impl OpenJocEngine {
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
-        let epoch = self.session.listener_orientation_stream_epoch().unwrap_or(0);
-        if let Some(orientation) = self.head_track.step_and_orientation(dt_sec) {
-            worker.request(orientation, epoch);
-            self.profiler.hrir_requests += 1;
-        }
-        if let Some(prepared) = worker.take_ready(epoch) {
-            if let Ok(accepted) = self.session.apply_prepared_listener_orientation(prepared) {
-                drop(accepted.retired_kernels);
-                self.profiler.hrir_applied += 1;
+        match &mut self.inner {
+            OpenJocInner::Full(session) => {
+                let epoch = session.listener_orientation_stream_epoch().unwrap_or(0);
+                if let Some(orientation) = self.head_track.step_and_orientation(dt_sec) {
+                    worker.request(orientation, epoch);
+                    self.profiler.hrir_requests += 1;
+                }
+                if let Some(prepared) = worker.take_ready(epoch) {
+                    if let Ok(accepted) = session.apply_prepared_listener_orientation(prepared) {
+                        drop(accepted.retired_kernels);
+                        self.profiler.hrir_applied += 1;
+                    }
+                }
+            }
+            OpenJocInner::FastBinaural(fb) => {
+                let epoch = fb.engine.stream_epoch();
+                if let Some(orientation) = self.head_track.step_and_orientation(dt_sec) {
+                    worker.request(orientation, epoch);
+                    self.profiler.hrir_requests += 1;
+                }
+                if let Some(prepared) = worker.take_ready(epoch) {
+                    if let Ok(accepted) = fb.engine.apply_prepared(prepared) {
+                        drop(accepted.retired_kernels);
+                        self.profiler.hrir_applied += 1;
+                    }
+                }
             }
         }
     }
@@ -1112,15 +1638,180 @@ impl OpenJocEngine {
     }
 
     fn drain_output_frames(&mut self) {
-        while let Some(frame) = self.session.receive_frame() {
+        let mut drained = Vec::new();
+        if let OpenJocInner::Full(session) = &mut self.inner {
+            while let Some(frame) = session.receive_frame() {
+                drained.push(frame);
+            }
+        }
+        for frame in drained {
             self.frames_out = self.frames_out.saturating_add(1);
             self.ingest_pcm_frame(frame);
         }
     }
 
+    fn drain_fast_binaural(&mut self) -> Result<(), String> {
+        let OpenJocInner::FastBinaural(fb) = &mut self.inner else {
+            return Ok(());
+        };
+        let vch = fb.vch;
+        let max_chunk = fb.left_buf.len();
+        let sr = f64::from(self.sample_rate.max(1));
+        let interactive =
+            self.walk[0] != 0.0 || self.walk[1] != 0.0 || self.walk[2] != 0.0 || self.focus > 0.0;
+        while fb.core.buffered_frames() > 0 {
+            let pulled = fb
+                .core
+                .pull(&mut fb.vspk_buf[..max_chunk * vch], max_chunk)
+                .map_err(|e| e.to_string())?;
+            if pulled == 0 {
+                break;
+            }
+            let dt_sec = pulled as f64 / sr;
+            if self.is_dynamic_binaural {
+                if let Some(worker) = self.worker.as_ref() {
+                    let epoch = fb.engine.stream_epoch();
+                    if let Some(orientation) = self.head_track.step_and_orientation(dt_sec) {
+                        worker.request(orientation, epoch);
+                        self.profiler.hrir_requests += 1;
+                    }
+                    if let Some(prepared) = worker.take_ready(epoch) {
+                        if let Ok(accepted) = fb.engine.apply_prepared(prepared) {
+                            drop(accepted.retired_kernels);
+                            self.profiler.hrir_applied += 1;
+                        }
+                    }
+                }
+            }
+            let all_unity =
+                !interactive && fb.prev_ch_weights.iter().all(|&w| (w - 1.0).abs() <= 1.0e-6);
+            if all_unity {
+                for (i, frame) in fb.vspk_buf[..pulled * vch].chunks_exact(vch).enumerate() {
+                    for c in 0..vch {
+                        let v = f64::from(frame[c]);
+                        fb.planar[c][i] = if v.is_finite() { v } else { 0.0 };
+                    }
+                }
+            } else {
+                let head = if self.focus > 0.0 {
+                    head_rotation(
+                        self.head_track.eff_yaw,
+                        self.head_track.eff_pitch,
+                        self.head_track.eff_roll,
+                    )
+                } else {
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+                };
+                let inv_chunk = 1.0 / (pulled as f64);
+                for c in 0..vch {
+                    let target_w = if interactive {
+                        fb.channel_interaction_weight(c, &head, self.walk, self.focus, self.height)
+                    } else {
+                        1.0
+                    };
+                    let prev_w = fb.prev_ch_weights[c];
+                    let delta_w = target_w - prev_w;
+                    let plane = &mut fb.planar[c][..pulled];
+                    if delta_w.abs() > 1.0e-6 {
+                        let step = delta_w * inv_chunk;
+                        let mut w = prev_w;
+                        for i in 0..pulled {
+                            w += step;
+                            let v = f64::from(fb.vspk_buf[i * vch + c]);
+                            plane[i] = if v.is_finite() { v * w } else { 0.0 };
+                        }
+                    } else if (target_w - 1.0).abs() > 1.0e-6 {
+                        for i in 0..pulled {
+                            let v = f64::from(fb.vspk_buf[i * vch + c]);
+                            plane[i] = if v.is_finite() { v * target_w } else { 0.0 };
+                        }
+                    } else {
+                        for i in 0..pulled {
+                            let v = f64::from(fb.vspk_buf[i * vch + c]);
+                            plane[i] = if v.is_finite() { v } else { 0.0 };
+                        }
+                    }
+                    fb.prev_ch_weights[c] = target_w;
+                }
+            }
+            let left = &mut fb.left_buf[..pulled];
+            let right = &mut fb.right_buf[..pulled];
+            let rendered_ok = if fb.mappings.len() <= 32 {
+                let mut blocks = [BinauralSourceBlock::new(SourceId::new(0), &[]); 32];
+                for (dst, &(ch_idx, src_id)) in blocks.iter_mut().zip(&fb.mappings) {
+                    *dst = BinauralSourceBlock::new(src_id, &fb.planar[ch_idx][..pulled]);
+                }
+                fb.engine
+                    .render_block(&blocks[..fb.mappings.len()], left, right)
+                    .is_ok()
+            } else {
+                let mut blocks = Vec::with_capacity(fb.mappings.len());
+                for &(ch_idx, src_id) in &fb.mappings {
+                    blocks.push(BinauralSourceBlock::new(
+                        src_id,
+                        &fb.planar[ch_idx][..pulled],
+                    ));
+                }
+                fb.engine.render_block(&blocks, left, right).is_ok()
+            };
+            if rendered_ok {
+                if let Some(lfe_ch) = fb.lfe_index {
+                    let lfe_plane = &fb.planar[lfe_ch][..pulled];
+                    for i in 0..pulled {
+                        let lfe_v = fb.lfe_delay.process_sample(lfe_plane[i]) * FRAC_1_SQRT_2;
+                        left[i] += lfe_v;
+                        right[i] += lfe_v;
+                    }
+                }
+                ingest_stereo_f64(
+                    left,
+                    right,
+                    self.gain_linear,
+                    &mut self.cur_gain_linear,
+                    &mut self.lim_gain,
+                    &mut self.pcm_buf,
+                    &mut self.pcm_offset,
+                    &mut self.peak,
+                    &mut self.over_unity,
+                    &mut self.non_finite,
+                    &mut self.speaker_rms,
+                    &mut self.speaker_count,
+                    &mut self.last_rms,
+                );
+            }
+        }
+        let info = fb.core.info();
+        self.frames_in = info.frames_in;
+        self.frames_out = info.frames_out;
+        self.samples_in = info.samples_in;
+        self.missing_joc_frames = info.missing_joc_frames as u32;
+        self.oamd_payloads = info.oamd_payloads as u32;
+        if let Some((positions, levels)) = fb.core.take_speaker_scene() {
+            let g = self.gain_linear.abs();
+            for i in 0..15 {
+                self.scene_positions[i] = [
+                    positions[i][0] as f32,
+                    positions[i][1] as f32,
+                    positions[i][2] as f32,
+                ];
+                let lv = (levels[1 + i] as f32) * g;
+                self.scene_levels[1 + i] = lv;
+                self.scene_active[i] = lv > 1.0e-6;
+            }
+            self.scene_levels[0] = (levels[0] as f32) * g;
+            fb.has_real_levels = true;
+            self.scene_dirty = true;
+        }
+        Ok(())
+    }
+
     pub fn push_eac3(&mut self, bytes: &[u8]) -> Result<(), String> {
         if bytes.is_empty() {
             return Ok(());
+        }
+        if let OpenJocInner::FastBinaural(fb) = &mut self.inner {
+            fb.core.push_eac3(bytes).map_err(|e| e.to_string())?;
+            return self.drain_fast_binaural();
         }
         self.frames_in = self.frames_in.saturating_add(1);
         self.samples_in = self.samples_in.saturating_add(u64::from(self.last_block_samples.max(1)));
@@ -1147,11 +1838,10 @@ impl OpenJocEngine {
             discontinuity: false,
             preroll: false,
         };
-        let _ = self
-            .session
-            .push_packet(packet)
-            .map_err(|e| e.to_string())?;
-        self.profiler.record_push(&mut self.session);
+        if let OpenJocInner::Full(session) = &mut self.inner {
+            let _ = session.push_packet(packet).map_err(|e| e.to_string())?;
+            self.profiler.record_push(session);
+        }
         if self.profiler.sample_rate > 0 {
             self.sample_rate = self.profiler.sample_rate;
         }
@@ -1161,8 +1851,29 @@ impl OpenJocEngine {
         Ok(())
     }
 
+    pub fn flush_pending(&mut self) -> Result<(), String> {
+        if let OpenJocInner::FastBinaural(fb) = &mut self.inner {
+            fb.core.flush_pending().map_err(|e| e.to_string())?;
+            return self.drain_fast_binaural();
+        }
+        Ok(())
+    }
+
+    pub fn push_pcm(&mut self, samples: &[f32], channels: usize) -> Result<(), String> {
+        if let OpenJocInner::FastBinaural(fb) = &mut self.inner {
+            fb.core
+                .push_pcm(samples, channels)
+                .map_err(|e| e.to_string())?;
+            return self.drain_fast_binaural();
+        }
+        Ok(())
+    }
+
     fn update_scene_positions(&mut self) {
-        let updates = self.session.take_object_positions();
+        let OpenJocInner::Full(session) = &mut self.inner else {
+            return;
+        };
+        let updates = session.take_object_positions();
         if updates.is_empty() {
             return;
         }
@@ -1186,11 +1897,17 @@ impl OpenJocEngine {
             return 0;
         }
         self.scene_dirty = false;
-        let active_count = self.scene_active.iter().filter(|&&a| a).count().max(1) as f32;
-        let per_obj = (self.last_rms / active_count.sqrt()).clamp(0.0, 1.0);
-        self.scene_levels[0] = (self.last_rms * 0.5).clamp(0.0, 1.0);
-        for i in 0..15 {
-            self.scene_levels[1 + i] = if self.scene_active[i] { per_obj } else { 0.0 };
+        let has_real_levels = matches!(
+            &self.inner,
+            OpenJocInner::FastBinaural(fb) if fb.has_real_levels
+        );
+        if !has_real_levels {
+            let active_count = self.scene_active.iter().filter(|&&a| a).count().max(1) as f32;
+            let per_obj = (self.last_rms / active_count.sqrt()).clamp(0.0, 1.0);
+            self.scene_levels[0] = (self.last_rms * 0.5).clamp(0.0, 1.0);
+            for i in 0..15 {
+                self.scene_levels[1 + i] = if self.scene_active[i] { per_obj } else { 0.0 };
+            }
         }
         let rot = if self.head_track.mode == HEAD_TRACK_AIRPODS {
             self.head_track.ref_yaw
@@ -1216,9 +1933,9 @@ impl OpenJocEngine {
         for (i, lvl) in self.scene_levels.iter().enumerate() {
             out[45 + i] = *lvl;
         }
-        out[61] = 0.0;
-        out[62] = 0.0;
-        out[63] = 0.0;
+        out[61] = self.walk[0] as f32;
+        out[62] = self.walk[1] as f32;
+        out[63] = self.walk[2] as f32;
         1
     }
 
@@ -1331,18 +2048,75 @@ impl OpenJocEngine {
         if self.ended {
             return Ok(());
         }
-        self.drain_output_frames();
-        let _ = self.session.drain().map_err(|e| e.to_string())?;
-        self.drain_output_frames();
+        match &mut self.inner {
+            OpenJocInner::Full(session) => {
+                let mut drained = Vec::new();
+                while let Some(frame) = session.receive_frame() {
+                    drained.push(frame);
+                }
+                let _ = session.drain().map_err(|e| e.to_string())?;
+                while let Some(frame) = session.receive_frame() {
+                    drained.push(frame);
+                }
+                for frame in drained {
+                    self.frames_out = self.frames_out.saturating_add(1);
+                    self.ingest_pcm_frame(frame);
+                }
+            }
+            OpenJocInner::FastBinaural(_) => {
+                if let OpenJocInner::FastBinaural(fb) = &mut self.inner {
+                    fb.core.flush().map_err(|e| e.to_string())?;
+                }
+                self.drain_fast_binaural()?;
+                if let OpenJocInner::FastBinaural(fb) = &mut self.inner {
+                    let _ = fb.engine.begin_drain();
+                    let max_chunk = fb.left_buf.len();
+                    loop {
+                        let rem = fb.engine.remaining_tail_samples();
+                        if rem == 0 {
+                            break;
+                        }
+                        let chunk = rem.min(max_chunk);
+                        let left = &mut fb.left_buf[..chunk];
+                        let right = &mut fb.right_buf[..chunk];
+                        if fb.engine.drain_tail_block(left, right).is_err() {
+                            break;
+                        }
+                        ingest_stereo_f64(
+                            left,
+                            right,
+                            self.gain_linear,
+                            &mut self.cur_gain_linear,
+                            &mut self.lim_gain,
+                            &mut self.pcm_buf,
+                            &mut self.pcm_offset,
+                            &mut self.peak,
+                            &mut self.over_unity,
+                            &mut self.non_finite,
+                            &mut self.speaker_rms,
+                            &mut self.speaker_count,
+                            &mut self.last_rms,
+                        );
+                    }
+                }
+            }
+        }
         self.ended = true;
         Ok(())
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
-        self.session.try_reset().map_err(|e| e.to_string())?;
-        if let Some(worker) = self.worker.as_ref() {
-            let epoch = self.session.listener_orientation_stream_epoch().unwrap_or(0);
-            worker.reset_epoch(epoch);
+        match &mut self.inner {
+            OpenJocInner::Full(session) => {
+                session.try_reset().map_err(|e| e.to_string())?;
+                if let Some(worker) = self.worker.as_ref() {
+                    let epoch = session.listener_orientation_stream_epoch().unwrap_or(0);
+                    worker.reset_epoch(epoch);
+                }
+            }
+            OpenJocInner::FastBinaural(fb) => {
+                fb.reset(self.worker.as_ref())?;
+            }
         }
         self.head_track.reset();
         self.cur_gain_linear = self.gain_linear;
@@ -1372,6 +2146,27 @@ impl OpenJocEngine {
     }
 
     pub fn status(&self) -> JocStatus {
+        if let OpenJocInner::FastBinaural(fb) = &self.inner {
+            let info = fb.core.info();
+            return JocStatus {
+                frames_in: info.frames_in,
+                frames_out: info.frames_out,
+                samples_in: info.samples_in,
+                samples_out: self.samples_out,
+                output_channels: self.output_channels as u32,
+                missing_joc_frames: info.missing_joc_frames as u32,
+                objects_clamped_frames: info.objects_clamped_frames as u32,
+                chanmap_pair_mismatch_frames: info.chanmap_pair_mismatch_frames as u32,
+                bed_mask_mismatch_frames: info.bed_mask_mismatch_frames as u32,
+                oamd_payloads: info.oamd_payloads as u32,
+                peak: self.peak,
+                over_unity: self.over_unity,
+                non_finite: self.non_finite.saturating_add(info.non_finite),
+                ended: u32::from(self.ended),
+                buffered_frames: self.buffered_frames() as u32,
+                tail_capacity: 0,
+            };
+        }
         JocStatus {
             frames_in: self.frames_in,
             frames_out: self.frames_out,

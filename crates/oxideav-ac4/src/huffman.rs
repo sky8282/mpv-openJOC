@@ -38,13 +38,13 @@ pub struct Hcb {
 /// Binary decode tree of one `(lens, cws)` codebook: `nodes[n][bit]`
 /// is `0` for "no codeword continues here", a positive node index, or
 /// `−(index + 1)` for the codeword `index` ending on that bit.
-struct HuffTree {
-    nodes: Vec<[i32; 2]>,
+pub(crate) struct HuffTree {
+    nodes: Vec<[i16; 2]>,
 }
 
 impl HuffTree {
-    fn build(lens: &[u8], cws: &[u32]) -> Self {
-        let mut nodes: Vec<[i32; 2]> = vec![[0, 0]];
+    pub(crate) fn build(lens: &[u8], cws: &[u32]) -> Self {
+        let mut nodes: Vec<[i16; 2]> = vec![[0, 0]];
         for (i, (&l, &cw)) in lens.iter().zip(cws).enumerate() {
             if l == 0 || l > 32 {
                 continue;
@@ -54,20 +54,15 @@ impl HuffTree {
                 let bit = ((cw >> depth) & 1) as usize;
                 let slot = nodes[n][bit];
                 if depth == 0 {
-                    // The shortest match wins, and among equal
-                    // codewords the first entry: a leaf already here
-                    // stays; a longer codeword routed through here
-                    // gives way.
                     if slot >= 0 {
-                        nodes[n][bit] = -(i as i32 + 1);
+                        nodes[n][bit] = -(i as i16 + 1);
                     }
                 } else if slot < 0 {
-                    // A shorter codeword ends on this prefix.
                     break;
                 } else if slot == 0 {
                     nodes.push([0, 0]);
                     let next = nodes.len() - 1;
-                    nodes[n][bit] = next as i32;
+                    nodes[n][bit] = next as i16;
                     n = next;
                 } else {
                     n = slot as usize;
@@ -76,62 +71,72 @@ impl HuffTree {
         }
         Self { nodes }
     }
+
+    #[inline(always)]
+    pub(crate) fn decode(&self, br: &mut BitReader<'_>) -> Result<u32> {
+        let nodes = self.nodes.as_slice();
+        let mut n = 0usize;
+        loop {
+            let b = usize::from(br.read_bit()?);
+            let slot = nodes[n][b];
+            if slot < 0 {
+                return Ok((-slot - 1) as u32);
+            }
+            if slot == 0 {
+                return Err(Error::invalid("ac4: no matching Huffman codeword"));
+            }
+            n = slot as usize;
+        }
+    }
+}
+
+struct HuffCache {
+    last_key: HuffKey,
+    last_idx: usize,
+    entries: Vec<(HuffKey, HuffTree)>,
+}
+
+impl HuffCache {
+    const fn new() -> Self {
+        Self {
+            last_key: (0, 0, 0),
+            last_idx: 0,
+            entries: Vec::new(),
+        }
+    }
 }
 
 thread_local! {
-    /// Decode trees by codebook identity (the address of its static
-    /// codeword table), built on first use.
-    static TREES: std::cell::RefCell<Vec<(HuffKey, std::rc::Rc<HuffTree>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static TREES: std::cell::RefCell<HuffCache> =
+        const { std::cell::RefCell::new(HuffCache::new()) };
 }
 
-/// Identity of a static codebook: the addresses of its codeword and
-/// length tables and their length.
 type HuffKey = (usize, usize, usize);
 
-fn tree_for(lens: &'static [u8], cws: &'static [u32]) -> std::rc::Rc<HuffTree> {
-    let key: HuffKey = (cws.as_ptr() as usize, lens.as_ptr() as usize, cws.len());
-    TREES.with(|t| {
-        let mut t = t.borrow_mut();
-        if let Some((_, tree)) = t.iter().find(|(k, _)| *k == key) {
-            return tree.clone();
-        }
-        let tree = std::rc::Rc::new(HuffTree::build(lens, cws));
-        t.push((key, tree.clone()));
-        tree
-    })
-}
-
-/// Decode the shortest matching codeword from `br` against `(lens, cws)`.
-///
-/// Reference algorithm (Pseudocode 19 of §5.1.2.2): accumulate bits
-/// MSB-first until an entry of the accumulated length matches; returns
-/// the index of that entry. The search walks a per-codebook binary
-/// tree (one step per bit) instead of scanning the table after every
-/// bit; the codebooks are static tables, so a tree is built once per
-/// thread and codebook.
 pub fn huff_decode(
     br: &mut BitReader<'_>,
     lens: &'static [u8],
     cws: &'static [u32],
 ) -> Result<u32> {
     debug_assert_eq!(lens.len(), cws.len());
-    let tree = tree_for(lens, cws);
-    let mut n = 0usize;
-    // Max Huffman length across all AC-4 tables is 17 (SCALEFAC); the
-    // tree is at most 32 deep.
-    for _ in 0..32 {
-        let b = br.read_u32(1)? as usize;
-        let slot = tree.nodes[n][b];
-        if slot < 0 {
-            return Ok((-slot - 1) as u32);
-        }
-        if slot == 0 {
-            break;
-        }
-        n = slot as usize;
-    }
-    Err(Error::invalid("ac4: no matching Huffman codeword"))
+    let key: HuffKey = (cws.as_ptr() as usize, lens.as_ptr() as usize, cws.len());
+    TREES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let idx = if cache.last_key == key && cache.last_idx < cache.entries.len() {
+            cache.last_idx
+        } else if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == key) {
+            cache.last_key = key;
+            cache.last_idx = pos;
+            pos
+        } else {
+            let pos = cache.entries.len();
+            cache.entries.push((key, HuffTree::build(lens, cws)));
+            cache.last_key = key;
+            cache.last_idx = pos;
+            pos
+        };
+        cache.entries[idx].1.decode(br)
+    })
 }
 
 /// Table-scan form of [`huff_decode`] — the reference the tree walk is
@@ -174,12 +179,79 @@ pub fn asf_hcb(cb_idx: u32) -> Option<&'static Hcb> {
     }
 }
 
+pub(crate) struct AsfHcbFast {
+    pub(crate) tree: HuffTree,
+    pub(crate) qspec_lut: Vec<[i8; 4]>,
+}
+
+impl AsfHcbFast {
+    fn build(hcb: &Hcb) -> Self {
+        let tree = HuffTree::build(hcb.len, hcb.cw);
+        let mut qspec_lut = Vec::with_capacity(hcb.len.len());
+        for idx in 0..hcb.len.len() as u32 {
+            let mut tmp = [0i32; 4];
+            split_qspec(hcb, idx, &mut tmp);
+            qspec_lut.push([tmp[0] as i8, tmp[1] as i8, tmp[2] as i8, tmp[3] as i8]);
+        }
+        Self { tree, qspec_lut }
+    }
+}
+
+pub(crate) fn asf_fast_hcb(cb_idx: u32) -> Option<&'static AsfHcbFast> {
+    static TABLES: std::sync::OnceLock<[AsfHcbFast; 11]> = std::sync::OnceLock::new();
+    let idx = cb_idx.checked_sub(1)? as usize;
+    if idx >= 11 {
+        return None;
+    }
+    let arr = TABLES.get_or_init(|| {
+        [
+            AsfHcbFast::build(&HCB1),
+            AsfHcbFast::build(&HCB2),
+            AsfHcbFast::build(&HCB3),
+            AsfHcbFast::build(&HCB4),
+            AsfHcbFast::build(&HCB5),
+            AsfHcbFast::build(&HCB6),
+            AsfHcbFast::build(&HCB7),
+            AsfHcbFast::build(&HCB8),
+            AsfHcbFast::build(&HCB9),
+            AsfHcbFast::build(&HCB10),
+            AsfHcbFast::build(&HCB11),
+        ]
+    });
+    Some(&arr[idx])
+}
+
+pub(crate) fn scalefac_tree() -> &'static HuffTree {
+    static TREE: std::sync::OnceLock<HuffTree> = std::sync::OnceLock::new();
+    TREE.get_or_init(|| HuffTree::build(HCB_SCALEFAC_LEN, HCB_SCALEFAC_CW))
+}
+
+pub(crate) fn snf_tree() -> &'static HuffTree {
+    static TREE: std::sync::OnceLock<HuffTree> = std::sync::OnceLock::new();
+    TREE.get_or_init(|| HuffTree::build(HCB_SNF_LEN, HCB_SNF_CW))
+}
+
 /// Split one decoded spectral-codebook symbol into its N quantised
 /// lines per Pseudocode 19 in §5.1.2.2. Writes 2 or 4 outputs depending
 /// on `dim`.
+#[inline]
 pub fn split_qspec(hcb: &Hcb, mut cb_idx: u32, out: &mut [i32]) {
     if hcb.dim == 4 {
         debug_assert!(out.len() >= 4);
+        if hcb.cb_mod == 3 && hcb.cb_mod2 == 9 && hcb.cb_mod3 == 27 {
+            let off = hcb.cb_off;
+            let q1 = cb_idx / 27;
+            let r1 = cb_idx - q1 * 27;
+            let q2 = r1 / 9;
+            let r2 = r1 - q2 * 9;
+            let q3 = r2 / 3;
+            let q4 = r2 - q3 * 3;
+            out[0] = q1 as i32 - off;
+            out[1] = q2 as i32 - off;
+            out[2] = q3 as i32 - off;
+            out[3] = q4 as i32 - off;
+            return;
+        }
         let q1 = (cb_idx / hcb.cb_mod3) as i32 - hcb.cb_off;
         cb_idx -= (q1 + hcb.cb_off) as u32 * hcb.cb_mod3;
         let q2 = (cb_idx / hcb.cb_mod2) as i32 - hcb.cb_off;
@@ -193,11 +265,28 @@ pub fn split_qspec(hcb: &Hcb, mut cb_idx: u32, out: &mut [i32]) {
         out[3] = q4;
     } else {
         debug_assert!(out.len() >= 2);
-        let q1 = (cb_idx / hcb.cb_mod) as i32 - hcb.cb_off;
-        cb_idx -= (q1 + hcb.cb_off) as u32 * hcb.cb_mod;
-        let q2 = cb_idx as i32 - hcb.cb_off;
-        out[0] = q1;
-        out[1] = q2;
+        let off = hcb.cb_off;
+        let (q1, q2) = match hcb.cb_mod {
+            8 => (cb_idx >> 3, cb_idx & 7),
+            9 => {
+                let q = cb_idx / 9;
+                (q, cb_idx - q * 9)
+            }
+            13 => {
+                let q = cb_idx / 13;
+                (q, cb_idx - q * 13)
+            }
+            17 => {
+                let q = cb_idx / 17;
+                (q, cb_idx - q * 17)
+            }
+            m => {
+                let q = cb_idx / m;
+                (q, cb_idx - q * m)
+            }
+        };
+        out[0] = q1 as i32 - off;
+        out[1] = q2 as i32 - off;
     }
 }
 
@@ -206,11 +295,7 @@ pub fn split_qspec(hcb: &Hcb, mut cb_idx: u32, out: &mut [i32]) {
 /// 2^(N_ext+4) + ext_val.
 pub fn ext_decode(br: &mut BitReader<'_>) -> Result<u32> {
     let mut n_ext: u32 = 0;
-    loop {
-        let b = br.read_u32(1)?;
-        if b == 0 {
-            break;
-        }
+    while br.read_bit()? {
         n_ext += 1;
     }
     // The escape prefix is a unary run; a hostile stream can run it

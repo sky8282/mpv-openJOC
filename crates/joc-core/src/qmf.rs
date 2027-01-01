@@ -79,9 +79,13 @@ impl ObjectDescriptor {
     }
 }
 
+const RADIX4_PERM16: [usize; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
 pub struct Renderer {
-    analysis_fifo: [[[f64; 64]; 9]; MAX_CORE_CHANNELS],
+    analysis_fifo: [[[f64; 64]; 16]; MAX_CORE_CHANNELS],
+    analysis_fifo_head: [usize; MAX_CORE_CHANNELS],
     analysis_delay: [[[f32; 64]; 10]; 5],
+    analysis_delay_head: [usize; 5],
     analysis_phase: f32,
     surround_delay: [[[Complex; 64]; 10]; 2],
     surround_history: [[Complex; 20]; 2],
@@ -90,8 +94,7 @@ pub struct Renderer {
     synthesis_state: [[f64; 640]; MAX_OBJECTS],
     x: [[[Complex; TIMESLOTS]; SUBBANDS]; MAX_CORE_CHANNELS],
     z: [[[Complex; TIMESLOTS]; SUBBANDS]; MAX_OBJECTS],
-    bit_reverse: [u8; 64],
-    fft_twiddle: [Complex; 32],
+    fft_twiddle: [Complex; 64],
     rotation_sin: [f64; 64],
     rotation_cos: [f64; 64],
     core_channels: usize,
@@ -107,8 +110,10 @@ impl Default for Renderer {
 impl Renderer {
     pub fn new() -> Self {
         let mut renderer = Self {
-            analysis_fifo: [[[0.0; 64]; 9]; MAX_CORE_CHANNELS],
+            analysis_fifo: [[[0.0; 64]; 16]; MAX_CORE_CHANNELS],
+            analysis_fifo_head: [0; MAX_CORE_CHANNELS],
             analysis_delay: [[[0.0f32; 64]; 10]; 5],
+            analysis_delay_head: [0; 5],
             analysis_phase: -0.5,
             surround_delay: [[[Complex::default(); 64]; 10]; 2],
             surround_history: [[Complex::default(); 20]; 2],
@@ -117,8 +122,7 @@ impl Renderer {
             synthesis_state: [[0.0; 640]; MAX_OBJECTS],
             x: [[[Complex::default(); TIMESLOTS]; SUBBANDS]; MAX_CORE_CHANNELS],
             z: [[[Complex::default(); TIMESLOTS]; SUBBANDS]; MAX_OBJECTS],
-            bit_reverse: [0; 64],
-            fft_twiddle: [Complex::default(); 32],
+            fft_twiddle: [Complex::default(); 64],
             rotation_sin: [0.0; 64],
             rotation_cos: [0.0; 64],
             core_channels: 5,
@@ -131,81 +135,160 @@ impl Renderer {
 
     fn initialize_tables(&mut self) {
         for i in 0..64usize {
-            let mut value = i;
-            let mut reversed = 0usize;
-            for _ in 0..6 {
-                reversed = (reversed << 1) | (value & 1);
-                value >>= 1;
-            }
-            self.bit_reverse[i] = reversed as u8;
             let theta = PI * i as f64 / 128.0;
-            self.rotation_sin[i] = 0.5 * theta.sin();
-            self.rotation_cos[i] = 0.5 * theta.cos();
-        }
-        for i in 0..32 {
+            let (ts, tc) = theta.sin_cos();
+            self.rotation_sin[i] = 0.5 * ts;
+            self.rotation_cos[i] = 0.5 * tc;
             let angle = -2.0 * PI * i as f64 / 64.0;
-            self.fft_twiddle[i] = Complex { re: angle.cos(), im: angle.sin() };
+            let (im, re) = angle.sin_cos();
+            self.fft_twiddle[i] = Complex { re, im };
         }
     }
 
     pub fn reset(&mut self) {
-        self.analysis_fifo = [[[0.0; 64]; 9]; MAX_CORE_CHANNELS];
+        self.analysis_fifo = [[[0.0; 64]; 16]; MAX_CORE_CHANNELS];
+        self.analysis_fifo_head = [0; MAX_CORE_CHANNELS];
         self.analysis_delay = [[[0.0f32; 64]; 10]; 5];
+        self.analysis_delay_head = [0; 5];
         self.surround_delay = [[[Complex::default(); 64]; 10]; 2];
         self.surround_history = [[Complex::default(); 20]; 2];
-        self.lfe_delay = vec![0.0; LFE_DELAY_SAMPLES];
+        self.lfe_delay.fill(0.0);
         self.matrix_previous = [[[0.0; 64]; MAX_CORE_CHANNELS]; MAX_OBJECTS];
         self.synthesis_state = [[0.0; 640]; MAX_OBJECTS];
         self.x = [[[Complex::default(); TIMESLOTS]; SUBBANDS]; MAX_CORE_CHANNELS];
         self.z = [[[Complex::default(); TIMESLOTS]; SUBBANDS]; MAX_OBJECTS];
-        // Sentinel: the first frame after reset takes the new scalar directly,
-        // without an intra-frame transition.
         self.analysis_phase = -0.5;
     }
 
-    fn fft64_tables(reverse: &[u8; 64], twiddle: &[Complex; 32], values: &mut [Complex; 64]) {
-        for i in 0..64 {
-            let j = usize::from(reverse[i]);
-            if j > i {
-                values.swap(i, j);
-            }
+    fn fft64_radix4(twiddle: &[Complex; 64], src: &[Complex; 64], dst: &mut [Complex; 64]) {
+        for m in 0..16 {
+            let r = RADIX4_PERM16[m];
+            let a = src[r];
+            let b = src[r + 16];
+            let c = src[r + 32];
+            let d = src[r + 48];
+            let s0r = a.re + c.re;
+            let s0i = a.im + c.im;
+            let s1r = a.re - c.re;
+            let s1i = a.im - c.im;
+            let s2r = b.re + d.re;
+            let s2i = b.im + d.im;
+            let s3r = b.re - d.re;
+            let s3i = b.im - d.im;
+            let base = m * 4;
+            dst[base] = Complex { re: s0r + s2r, im: s0i + s2i };
+            dst[base + 1] = Complex { re: s1r + s3i, im: s1i - s3r };
+            dst[base + 2] = Complex { re: s0r - s2r, im: s0i - s2i };
+            dst[base + 3] = Complex { re: s1r - s3i, im: s1i + s3r };
         }
-        let mut length = 2usize;
-        while length <= 64 {
-            let half = length >> 1;
-            let twiddle_step = 64 / length;
-            let mut base = 0usize;
-            while base < 64 {
-                for j in 0..half {
-                    let even = values[base + j];
-                    let odd = cmul(values[base + j + half], twiddle[j * twiddle_step]);
-                    values[base + j] = Complex { re: even.re + odd.re, im: even.im + odd.im };
-                    values[base + j + half] =
-                        Complex { re: even.re - odd.re, im: even.im - odd.im };
-                }
-                base += length;
+        let mut base = 0usize;
+        while base < 64 {
+            let a = dst[base];
+            let b = dst[base + 4];
+            let c = dst[base + 8];
+            let d = dst[base + 12];
+            let s0r = a.re + c.re;
+            let s0i = a.im + c.im;
+            let s1r = a.re - c.re;
+            let s1i = a.im - c.im;
+            let s2r = b.re + d.re;
+            let s2i = b.im + d.im;
+            let s3r = b.re - d.re;
+            let s3i = b.im - d.im;
+            dst[base] = Complex { re: s0r + s2r, im: s0i + s2i };
+            dst[base + 4] = Complex { re: s1r + s3i, im: s1i - s3r };
+            dst[base + 8] = Complex { re: s0r - s2r, im: s0i - s2i };
+            dst[base + 12] = Complex { re: s1r - s3i, im: s1i + s3r };
+            for k in 1..4 {
+                let i0 = base + k;
+                let i1 = i0 + 4;
+                let i2 = i0 + 8;
+                let i3 = i0 + 12;
+                let a = dst[i0];
+                let b = cmul(dst[i1], twiddle[k * 4]);
+                let c = cmul(dst[i2], twiddle[k * 8]);
+                let d = cmul(dst[i3], twiddle[k * 12]);
+                let s0r = a.re + c.re;
+                let s0i = a.im + c.im;
+                let s1r = a.re - c.re;
+                let s1i = a.im - c.im;
+                let s2r = b.re + d.re;
+                let s2i = b.im + d.im;
+                let s3r = b.re - d.re;
+                let s3i = b.im - d.im;
+                dst[i0] = Complex { re: s0r + s2r, im: s0i + s2i };
+                dst[i1] = Complex { re: s1r + s3i, im: s1i - s3r };
+                dst[i2] = Complex { re: s0r - s2r, im: s0i - s2i };
+                dst[i3] = Complex { re: s1r - s3i, im: s1i + s3r };
             }
-            length <<= 1;
+            base += 16;
+        }
+        {
+            let a = dst[0];
+            let b = dst[16];
+            let c = dst[32];
+            let d = dst[48];
+            let s0r = a.re + c.re;
+            let s0i = a.im + c.im;
+            let s1r = a.re - c.re;
+            let s1i = a.im - c.im;
+            let s2r = b.re + d.re;
+            let s2i = b.im + d.im;
+            let s3r = b.re - d.re;
+            let s3i = b.im - d.im;
+            dst[0] = Complex { re: s0r + s2r, im: s0i + s2i };
+            dst[16] = Complex { re: s1r + s3i, im: s1i - s3r };
+            dst[32] = Complex { re: s0r - s2r, im: s0i - s2i };
+            dst[48] = Complex { re: s1r - s3i, im: s1i + s3r };
+        }
+        for k in 1..16 {
+            let a = dst[k];
+            let b = cmul(dst[k + 16], twiddle[k]);
+            let c = cmul(dst[k + 32], twiddle[k * 2]);
+            let d = cmul(dst[k + 48], twiddle[k * 3]);
+            let s0r = a.re + c.re;
+            let s0i = a.im + c.im;
+            let s1r = a.re - c.re;
+            let s1i = a.im - c.im;
+            let s2r = b.re + d.re;
+            let s2i = b.im + d.im;
+            let s3r = b.re - d.re;
+            let s3i = b.im - d.im;
+            dst[k] = Complex { re: s0r + s2r, im: s0i + s2i };
+            dst[k + 16] = Complex { re: s1r + s3i, im: s1i - s3r };
+            dst[k + 32] = Complex { re: s0r - s2r, im: s0i - s2i };
+            dst[k + 48] = Complex { re: s1r - s3i, im: s1i + s3r };
         }
     }
 
     fn analysis_slot(&mut self, channel: usize, ring: &[f32; 64], timeslot: usize) {
         let mut v36 = [0.0f64; 64];
         let mut v40 = [0.0f64; 64];
+        let mut freq_in = [Complex::default(); 64];
         let mut frequency = [Complex::default(); 64];
+        let h = self.analysis_fifo_head[channel];
+        let fifo = &self.analysis_fifo[channel];
+        let f0 = &fifo[h];
+        let f1 = &fifo[(h + 15) & 15];
+        let f2 = &fifo[(h + 14) & 15];
+        let f3 = &fifo[(h + 13) & 15];
+        let f4 = &fifo[(h + 12) & 15];
+        let f5 = &fifo[(h + 11) & 15];
+        let f6 = &fifo[(h + 10) & 15];
+        let f7 = &fifo[(h + 9) & 15];
+        let f8 = &fifo[(h + 8) & 15];
+        let w = &tables::ANALYSIS_WINDOW;
         for sample in 0..64 {
-            v36[sample] = self.analysis_fifo[channel][0][sample]
-                * tables::ANALYSIS_WINDOW[8 * 64 + sample]
-                + self.analysis_fifo[channel][2][sample] * tables::ANALYSIS_WINDOW[6 * 64 + sample]
-                + self.analysis_fifo[channel][4][sample] * tables::ANALYSIS_WINDOW[4 * 64 + sample]
-                + self.analysis_fifo[channel][6][sample] * tables::ANALYSIS_WINDOW[2 * 64 + sample]
-                + self.analysis_fifo[channel][8][sample] * tables::ANALYSIS_WINDOW[sample];
-            v40[sample] = self.analysis_fifo[channel][1][sample]
-                * tables::ANALYSIS_WINDOW[7 * 64 + sample]
-                + self.analysis_fifo[channel][3][sample] * tables::ANALYSIS_WINDOW[5 * 64 + sample]
-                + self.analysis_fifo[channel][5][sample] * tables::ANALYSIS_WINDOW[3 * 64 + sample]
-                + self.analysis_fifo[channel][7][sample] * tables::ANALYSIS_WINDOW[64 + sample]
-                + f64::from(ring[sample]) * tables::ANALYSIS_WINDOW[9 * 64 + sample];
+            v36[sample] = f0[sample] * w[8 * 64 + sample]
+                + f2[sample] * w[6 * 64 + sample]
+                + f4[sample] * w[4 * 64 + sample]
+                + f6[sample] * w[2 * 64 + sample]
+                + f8[sample] * w[sample];
+            v40[sample] = f1[sample] * w[7 * 64 + sample]
+                + f3[sample] * w[5 * 64 + sample]
+                + f5[sample] * w[3 * 64 + sample]
+                + f7[sample] * w[64 + sample]
+                + f64::from(ring[sample]) * w[9 * 64 + sample];
         }
         for k in 0..64 {
             let source = 63 - k;
@@ -213,9 +296,9 @@ impl Renderer {
             let im = v36[source];
             let a = self.rotation_sin[k];
             let b = self.rotation_cos[k];
-            frequency[k] = Complex { re: im * a - re * b, im: im * b + re * a };
+            freq_in[k] = Complex { re: im * a - re * b, im: im * b + re * a };
         }
-        Self::fft64_tables(&self.bit_reverse, &self.fft_twiddle, &mut frequency);
+        Self::fft64_radix4(&self.fft_twiddle, &freq_in, &mut frequency);
         const SCALE: f64 = 1.0 / 64.0;
         for k in 0..32 {
             self.x[channel][2 * k][timeslot] =
@@ -223,11 +306,11 @@ impl Renderer {
             self.x[channel][2 * k + 1][timeslot] =
                 Complex { re: frequency[63 - k].re * SCALE, im: frequency[63 - k].im * SCALE };
         }
-        for history in (1..9).rev() {
-            self.analysis_fifo[channel][history] = self.analysis_fifo[channel][history - 1];
-        }
+        let next = (h + 1) & 15;
+        self.analysis_fifo_head[channel] = next;
+        let dst = &mut self.analysis_fifo[channel][next];
         for sample in 0..64 {
-            self.analysis_fifo[channel][0][sample] = f64::from(ring[sample]);
+            dst[sample] = f64::from(ring[sample]);
         }
     }
 
@@ -320,11 +403,10 @@ impl Renderer {
             let delay_lane = if channel < 3 { channel } else { channel - 2 };
             let use_delay = !(3..5).contains(&channel);
             let ring: [f32; 64] = if use_delay {
-                let delayed = self.analysis_delay[delay_lane][0];
-                for slot in 0..9 {
-                    self.analysis_delay[delay_lane][slot] = self.analysis_delay[delay_lane][slot + 1];
-                }
-                self.analysis_delay[delay_lane][9] = scaled;
+                let pos = self.analysis_delay_head[delay_lane];
+                let delayed = self.analysis_delay[delay_lane][pos];
+                self.analysis_delay[delay_lane][pos] = scaled;
+                self.analysis_delay_head[delay_lane] = if pos == 9 { 0 } else { pos + 1 };
                 delayed
             } else {
                 scaled
@@ -349,104 +431,155 @@ impl Renderer {
 
     fn matrix_object(&mut self, object: usize, descriptors: &ObjectDescriptor) {
         self.z[object] = [[Complex::default(); TIMESLOTS]; SUBBANDS];
-        let bands = descriptors.n_bands as usize;
         let points = descriptors.n_dpoints as usize;
         let slope = descriptors.slope_idx;
         let Some(pb_map) = parameter_band_map(descriptors.n_bands) else {
             return;
         };
+        let off0_raw = descriptors.offset_ts[0] as usize;
+        let off1_raw = descriptors.offset_ts[1] as usize;
+        let z_obj = &mut self.z[object];
+        let prev_obj = &mut self.matrix_previous[object];
+        let x_all = &self.x;
         for channel in 0..self.core_channels {
+            let x_ch = &x_all[channel];
+            let prev_ch = &mut prev_obj[channel];
             for subband in 0..64 {
                 let parameter_band = pb_map[subband] as usize;
-                let previous = self.matrix_previous[object][channel][subband];
+                let previous = prev_ch[subband];
                 let target0 = descriptors.dq(object, 0, channel, parameter_band);
                 let target1 = if points == 2 {
                     descriptors.dq(object, 1, channel, parameter_band)
                 } else {
                     target0
                 };
-                let mut last = previous;
-                for timeslot in 0..TIMESLOTS {
-                    let coefficient = if slope == 0 {
-                        if points == 1 {
-                            let alpha = (timeslot + 1) as f64 / 24.0;
-                            previous * (1.0 - alpha) + target0 * alpha
-                        } else if timeslot < 12 {
-                            let alpha = (timeslot + 1) as f64 / 12.0;
-                            previous * (1.0 - alpha) + target0 * alpha
-                        } else {
-                            let alpha = (timeslot - 11) as f64 / 12.0;
-                            target0 * (1.0 - alpha) + target1 * alpha
-                        }
-                    } else if points == 1 {
-                        if timeslot < descriptors.offset_ts[0] as usize {
-                            previous
-                        } else {
-                            target0
-                        }
-                    } else {
-                        let mut coefficient = if timeslot < descriptors.offset_ts[0] as usize {
-                            previous
-                        } else {
-                            target0
-                        };
-                        if timeslot >= descriptors.offset_ts[1] as usize {
-                            coefficient = target1;
-                        }
-                        coefficient
-                    };
-                    self.z[object][subband][timeslot].re +=
-                        self.x[channel][subband][timeslot].re * coefficient;
-                    self.z[object][subband][timeslot].im +=
-                        self.x[channel][subband][timeslot].im * coefficient;
-                    last = coefficient;
+                if previous == 0.0 && target0 == 0.0 && target1 == 0.0 {
+                    continue;
                 }
-                self.matrix_previous[object][channel][subband] = last;
+                let x_row = &x_ch[subband];
+                let z_row = &mut z_obj[subband];
+                if previous == target0 && target0 == target1 {
+                    for ts in 0..TIMESLOTS {
+                        z_row[ts].re += x_row[ts].re * target0;
+                        z_row[ts].im += x_row[ts].im * target0;
+                    }
+                    prev_ch[subband] = target0;
+                    continue;
+                }
+                if slope == 0 {
+                    if points == 1 {
+                        let step = (target0 - previous) * (1.0 / 24.0);
+                        for ts in 0..TIMESLOTS {
+                            let c = previous + (ts + 1) as f64 * step;
+                            z_row[ts].re += x_row[ts].re * c;
+                            z_row[ts].im += x_row[ts].im * c;
+                        }
+                        prev_ch[subband] = target0;
+                    } else {
+                        let step0 = (target0 - previous) * (1.0 / 12.0);
+                        for ts in 0..12 {
+                            let c = previous + (ts + 1) as f64 * step0;
+                            z_row[ts].re += x_row[ts].re * c;
+                            z_row[ts].im += x_row[ts].im * c;
+                        }
+                        let step1 = (target1 - target0) * (1.0 / 12.0);
+                        for ts in 12..TIMESLOTS {
+                            let c = target0 + (ts - 11) as f64 * step1;
+                            z_row[ts].re += x_row[ts].re * c;
+                            z_row[ts].im += x_row[ts].im * c;
+                        }
+                        prev_ch[subband] = target1;
+                    }
+                } else if points == 1 {
+                    let off0 = off0_raw.min(TIMESLOTS);
+                    if previous != 0.0 {
+                        for ts in 0..off0 {
+                            z_row[ts].re += x_row[ts].re * previous;
+                            z_row[ts].im += x_row[ts].im * previous;
+                        }
+                    }
+                    if target0 != 0.0 {
+                        for ts in off0..TIMESLOTS {
+                            z_row[ts].re += x_row[ts].re * target0;
+                            z_row[ts].im += x_row[ts].im * target0;
+                        }
+                    }
+                    prev_ch[subband] = if off0 < TIMESLOTS { target0 } else { previous };
+                } else {
+                    let off1 = off1_raw.min(TIMESLOTS);
+                    let off0 = off0_raw.min(off1);
+                    if previous != 0.0 {
+                        for ts in 0..off0 {
+                            z_row[ts].re += x_row[ts].re * previous;
+                            z_row[ts].im += x_row[ts].im * previous;
+                        }
+                    }
+                    if target0 != 0.0 {
+                        for ts in off0..off1 {
+                            z_row[ts].re += x_row[ts].re * target0;
+                            z_row[ts].im += x_row[ts].im * target0;
+                        }
+                    }
+                    if target1 != 0.0 {
+                        for ts in off1..TIMESLOTS {
+                            z_row[ts].re += x_row[ts].re * target1;
+                            z_row[ts].im += x_row[ts].im * target1;
+                        }
+                    }
+                    prev_ch[subband] = if off1 < TIMESLOTS {
+                        target1
+                    } else if off0 < TIMESLOTS {
+                        target0
+                    } else {
+                        previous
+                    };
+                }
             }
         }
-        let _ = bands;
     }
 
     fn qmf5_step(state: &mut [f64; 640], rotated: &[f64; 128], output: &mut [f64; 64]) {
+        let w = &tables::QMF5_WINDOW;
         for block in 0..16 {
+            let st = &mut state[block * 36..block * 36 + 36];
             for lane in 0..4 {
                 let sample = block * 4 + lane;
-                let base = block * 36 + lane;
                 let even = rotated[block * 8 + lane * 2];
                 let odd = rotated[block * 8 + lane * 2 + 1];
-                output[sample] =
-                    2.0 * (tables::QMF5_WINDOW[sample] * even + state[base]);
-                state[base] = tables::QMF5_WINDOW[64 + sample] * odd + state[base + 4];
-                for slot in 0..7 {
-                    let alternating = if slot & 1 == 0 { even } else { odd };
-                    state[base + (slot + 1) * 4] =
-                        tables::QMF5_WINDOW[(slot + 2) * 64 + sample] * alternating
-                            + state[base + (slot + 2) * 4];
-                }
-                state[base + 8 * 4] = tables::QMF5_WINDOW[9 * 64 + sample] * odd;
+                output[sample] = 2.0 * (w[sample] * even + st[lane]);
+                st[lane] = w[64 + sample] * odd + st[lane + 4];
+                st[lane + 4] = w[128 + sample] * even + st[lane + 8];
+                st[lane + 8] = w[192 + sample] * odd + st[lane + 12];
+                st[lane + 12] = w[256 + sample] * even + st[lane + 16];
+                st[lane + 16] = w[320 + sample] * odd + st[lane + 20];
+                st[lane + 20] = w[384 + sample] * even + st[lane + 24];
+                st[lane + 24] = w[448 + sample] * odd + st[lane + 28];
+                st[lane + 28] = w[512 + sample] * even + st[lane + 32];
+                st[lane + 32] = w[576 + sample] * odd;
             }
         }
     }
 
     fn synthesis_object(&mut self, object: usize, output_scale: f32, output16: &mut [f32]) {
+        let mut freq_in = [Complex::default(); 64];
         let mut frequency = [Complex::default(); 64];
         let mut rotated = [0.0f64; 128];
         let mut pcm64 = [0.0f64; 64];
-        let sin_table = self.rotation_sin;
-        let cos_table = self.rotation_cos;
-        let reverse = self.bit_reverse;
-        let twiddle = self.fft_twiddle;
+        let sin_table = &self.rotation_sin;
+        let cos_table = &self.rotation_cos;
+        let twiddle = &self.fft_twiddle;
         let z = &self.z[object];
         let state = &mut self.synthesis_state[object];
         let destination = (object + 1) * FRAME_SAMPLES;
+        let scale_f64 = f64::from(output_scale);
         for timeslot in 0..TIMESLOTS {
             for k in 0..32 {
                 let even = z[2 * k][timeslot];
                 let odd = z[2 * k + 1][timeslot];
-                frequency[k] = Complex { re: even.re, im: -even.im };
-                frequency[63 - k] = Complex { re: odd.re, im: odd.im };
+                freq_in[k] = Complex { re: even.re, im: -even.im };
+                freq_in[63 - k] = Complex { re: odd.re, im: odd.im };
             }
-            Self::fft64_tables(&reverse, &twiddle, &mut frequency);
+            Self::fft64_radix4(twiddle, &freq_in, &mut frequency);
             for k in 0..64 {
                 let re = frequency[k].re;
                 let im = frequency[k].im;
@@ -456,10 +589,10 @@ impl Renderer {
                 rotated[2 * k + 1] = 2.0 * (im * cos_component - re * sin_component);
             }
             Self::qmf5_step(state, &rotated, &mut pcm64);
+            let dst = &mut output16[destination + timeslot * 64..destination + timeslot * 64 + 64];
             for sample in 0..64 {
                 let clipped = clamp_unit(16.0 * pcm64[sample]);
-                let value = (clipped * f64::from(output_scale)) as f32;
-                output16[destination + timeslot * 64 + sample] = value;
+                dst[sample] = (clipped * scale_f64) as f32;
             }
         }
     }

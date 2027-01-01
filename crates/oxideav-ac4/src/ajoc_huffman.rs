@@ -27,6 +27,8 @@
 //! encoder in [`write_ajoc_huff_data`] is exact and self-inverse.
 
 use crate::ajoc::{AjocDiffType, AjocMatrixKind, AjocQuantMode};
+use crate::huffman::HuffTree;
+#[cfg(test)]
 use crate::huffman::huff_decode;
 use oxideav_core::bits::{BitReader, BitWriter};
 use oxideav_core::{Error, Result};
@@ -145,22 +147,61 @@ pub fn get_ajoc_hcb(
     }
 }
 
-/// `huff_decode_diff(hcb, hcw)` — Part 1 §4.3.10.8.3: decode one
-/// codeword and return its index minus the codebook offset.
-pub fn huff_decode_diff(br: &mut BitReader<'_>, hcb: &AjocHcb) -> Result<i32> {
-    Ok(huff_decode(br, hcb.len, hcb.cw)? as i32 - hcb.cb_off)
+#[inline]
+fn ajoc_hcb_index(
+    data_type: AjocMatrixKind,
+    quant_mode: AjocQuantMode,
+    hcb_type: AjocHcbType,
+) -> usize {
+    use AjocHcbType::*;
+    use AjocMatrixKind::*;
+    use AjocQuantMode::*;
+    match (data_type, quant_mode, hcb_type) {
+        (Dry, Coarse, F0) => 0,
+        (Dry, Fine, F0) => 1,
+        (Dry, Coarse, Df) => 2,
+        (Dry, Fine, Df) => 3,
+        (Dry, Coarse, Dt) => 4,
+        (Dry, Fine, Dt) => 5,
+        (Wet, Coarse, F0) => 6,
+        (Wet, Fine, F0) => 7,
+        (Wet, Coarse, Df) => 8,
+        (Wet, Fine, Df) => 9,
+        (Wet, Coarse, Dt) => 10,
+        (Wet, Fine, Dt) => 11,
+    }
 }
 
-/// Decode one `ajoc_huff_data(data_type, data_bands, quant_select,
-/// b_dfonly)` element (§6.2.5.5): the `diff_type` bit (unless
-/// `b_dfonly`) followed by `data_bands` Huffman codewords.
-///
-/// Returns `(diff_type, a_huff_data)` where `a_huff_data[0]` is the
-/// absolute quantised index for the frequency path (F0 codebook) and
-/// the remaining entries are differences — exactly the `mix_mtx_*`
-/// input expected by the §5.7.3.2 Table 43 differential decoder
-/// ([`crate::ajoc::differential_decode_dry`] /
-/// [`crate::ajoc::differential_decode_wet`]).
+fn ajoc_huff_tree(
+    data_type: AjocMatrixKind,
+    quant_mode: AjocQuantMode,
+    hcb_type: AjocHcbType,
+) -> (&'static HuffTree, i32) {
+    static TREES: std::sync::OnceLock<[(HuffTree, i32); 12]> = std::sync::OnceLock::new();
+    let arr = TREES.get_or_init(|| {
+        [
+            (HuffTree::build(HCB_DRY_COARSE_F0.len, HCB_DRY_COARSE_F0.cw), HCB_DRY_COARSE_F0.cb_off),
+            (HuffTree::build(HCB_DRY_FINE_F0.len, HCB_DRY_FINE_F0.cw), HCB_DRY_FINE_F0.cb_off),
+            (HuffTree::build(HCB_DRY_COARSE_DF.len, HCB_DRY_COARSE_DF.cw), HCB_DRY_COARSE_DF.cb_off),
+            (HuffTree::build(HCB_DRY_FINE_DF.len, HCB_DRY_FINE_DF.cw), HCB_DRY_FINE_DF.cb_off),
+            (HuffTree::build(HCB_DRY_COARSE_DT.len, HCB_DRY_COARSE_DT.cw), HCB_DRY_COARSE_DT.cb_off),
+            (HuffTree::build(HCB_DRY_FINE_DT.len, HCB_DRY_FINE_DT.cw), HCB_DRY_FINE_DT.cb_off),
+            (HuffTree::build(HCB_WET_COARSE_F0.len, HCB_WET_COARSE_F0.cw), HCB_WET_COARSE_F0.cb_off),
+            (HuffTree::build(HCB_WET_FINE_F0.len, HCB_WET_FINE_F0.cw), HCB_WET_FINE_F0.cb_off),
+            (HuffTree::build(HCB_WET_COARSE_DF.len, HCB_WET_COARSE_DF.cw), HCB_WET_COARSE_DF.cb_off),
+            (HuffTree::build(HCB_WET_FINE_DF.len, HCB_WET_FINE_DF.cw), HCB_WET_FINE_DF.cb_off),
+            (HuffTree::build(HCB_WET_COARSE_DT.len, HCB_WET_COARSE_DT.cw), HCB_WET_COARSE_DT.cb_off),
+            (HuffTree::build(HCB_WET_FINE_DT.len, HCB_WET_FINE_DT.cw), HCB_WET_FINE_DT.cb_off),
+        ]
+    });
+    let (tree, off) = &arr[ajoc_hcb_index(data_type, quant_mode, hcb_type)];
+    (tree, *off)
+}
+
+pub fn huff_decode_diff(br: &mut BitReader<'_>, hcb: &AjocHcb) -> Result<i32> {
+    Ok(crate::huffman::huff_decode(br, hcb.len, hcb.cw)? as i32 - hcb.cb_off)
+}
+
 pub fn ajoc_huff_data(
     br: &mut BitReader<'_>,
     data_type: AjocMatrixKind,
@@ -177,18 +218,21 @@ pub fn ajoc_huff_data(
     match diff_type {
         AjocDiffType::Freq => {
             if data_bands > 0 {
-                let hcb = get_ajoc_hcb(data_type, quant_select, AjocHcbType::F0);
-                a_huff_data.push(huff_decode(br, hcb.len, hcb.cw)? as i32);
-                let hcb = get_ajoc_hcb(data_type, quant_select, AjocHcbType::Df);
-                for _ in 1..data_bands {
-                    a_huff_data.push(huff_decode_diff(br, hcb)?);
+                let (tree_f0, _) = ajoc_huff_tree(data_type, quant_select, AjocHcbType::F0);
+                a_huff_data.push(tree_f0.decode(br)? as i32);
+                if data_bands > 1 {
+                    let (tree_df, off_df) =
+                        ajoc_huff_tree(data_type, quant_select, AjocHcbType::Df);
+                    for _ in 1..data_bands {
+                        a_huff_data.push(tree_df.decode(br)? as i32 - off_df);
+                    }
                 }
             }
         }
         AjocDiffType::Time => {
-            let hcb = get_ajoc_hcb(data_type, quant_select, AjocHcbType::Dt);
+            let (tree_dt, off_dt) = ajoc_huff_tree(data_type, quant_select, AjocHcbType::Dt);
             for _ in 0..data_bands {
-                a_huff_data.push(huff_decode_diff(br, hcb)?);
+                a_huff_data.push(tree_dt.decode(br)? as i32 - off_dt);
             }
         }
     }

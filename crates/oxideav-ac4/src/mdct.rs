@@ -101,6 +101,8 @@ pub fn kbd_window(n: u32) -> Vec<f32> {
 struct MdctTables {
     xcos: Vec<f64>,
     xsin: Vec<f64>,
+    xcos_post: Vec<f64>,
+    xsin_post: Vec<f64>,
     plan: std::rc::Rc<crate::fft::FftPlan>,
     window: std::rc::Rc<Vec<f32>>,
 }
@@ -113,35 +115,61 @@ struct MdctScratch {
     fft: crate::fft::FftScratch,
 }
 
+#[derive(Default)]
+struct TablesCache {
+    last_n: usize,
+    last: Option<std::rc::Rc<MdctTables>>,
+    map: std::collections::HashMap<usize, std::rc::Rc<MdctTables>>,
+}
+
 thread_local! {
     static DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static TABLES: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<MdctTables>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TABLES: std::cell::RefCell<TablesCache> = std::cell::RefCell::new(TablesCache::default());
     static SCRATCH: std::cell::RefCell<MdctScratch> = std::cell::RefCell::new(MdctScratch::default());
 }
 
 fn tables(big_n: usize) -> std::rc::Rc<MdctTables> {
     TABLES.with(|t| {
-        t.borrow_mut()
+        let mut cache = t.borrow_mut();
+        if cache.last_n == big_n {
+            if let Some(rc) = cache.last.as_ref() {
+                return rc.clone();
+            }
+        }
+        let rc = cache
+            .map
             .entry(big_n)
             .or_insert_with(|| {
                 let fp_n = big_n as f64;
+                let inv_n = 1.0 / fp_n;
                 let half = big_n / 2;
                 let mut xcos = Vec::with_capacity(half);
                 let mut xsin = Vec::with_capacity(half);
+                let mut xcos_post = Vec::with_capacity(half);
+                let mut xsin_post = Vec::with_capacity(half);
                 for k in 0..half {
                     let a = 2.0 * std::f64::consts::PI * (8 * k + 1) as f64 / (16.0 * fp_n);
-                    xcos.push(-a.cos());
-                    xsin.push(-a.sin());
+                    let (s, c) = a.sin_cos();
+                    let xc = -c;
+                    let xs = -s;
+                    xcos.push(xc);
+                    xsin.push(xs);
+                    xcos_post.push(xc * inv_n);
+                    xsin_post.push(xs * inv_n);
                 }
                 std::rc::Rc::new(MdctTables {
                     xcos,
                     xsin,
+                    xcos_post,
+                    xsin_post,
                     plan: crate::fft::plan(half),
                     window: std::rc::Rc::new(kbd_window(big_n as u32)),
                 })
             })
-            .clone()
+            .clone();
+        cache.last_n = big_n;
+        cache.last = Some(rc.clone());
+        rc
     })
 }
 
@@ -159,8 +187,21 @@ fn direct_transforms() -> bool {
 
 /// The `2N`-sample KBD window for transform length `n`, computed once
 /// per thread and shared (same values as [`kbd_window`]).
-pub fn kbd_window_shared(n: u32) -> std::rc::Rc<Vec<f32>> {
-    tables(n as usize).window.clone()
+pub fn kbd_window_shared(n: u32) -> std::sync::Arc<Vec<f32>> {
+    static KBD_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<Vec<f32>>>>> =
+        std::sync::OnceLock::new();
+    let cache = KBD_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(arc) = guard.get(&n) {
+            return arc.clone();
+        }
+    }
+    let arc = std::sync::Arc::new(kbd_window(n));
+    if let Ok(mut guard) = cache.lock() {
+        guard.entry(n).or_insert_with(|| arc.clone()).clone()
+    } else {
+        arc
+    }
 }
 
 /// Forward MDCT of `2N` windowed samples into `N` coefficients:
@@ -232,53 +273,69 @@ pub fn mdct_forward(x: &[f32]) -> Vec<f32> {
 ///
 /// The output has length `2N` and uses the AC-4 sign convention (§5.5.2,
 /// Step 5 pseudocode).
-pub fn imdct(x: &[f32]) -> Vec<f32> {
+pub fn imdct_into(x: &[f32], out: &mut Vec<f32>) {
     let big_n = x.len();
     let half_n = big_n / 2;
     if big_n < 4 || !big_n.is_multiple_of(4) || direct_transforms() {
-        return imdct_direct(x);
+        *out = imdct_direct(x);
+        return;
     }
     let t = tables(big_n);
-    let fp_n = big_n as f64;
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let sc = &mut *guard;
-        sc.re.clear();
-        sc.im.clear();
-        // Step 2: pre-IFFT complex multiply (Pseudocode 60).
+        if sc.re.len() != half_n {
+            sc.re.resize(half_n, 0.0);
+            sc.im.resize(half_n, 0.0);
+        }
+        let xcos = t.xcos.as_slice();
+        let xsin = t.xsin.as_slice();
         for k in 0..half_n {
-            let (xc, xs) = (t.xcos[k], t.xsin[k]);
+            let xc = xcos[k];
+            let xs = xsin[k];
             let a = x[big_n - 2 * k - 1] as f64;
             let b = x[2 * k] as f64;
-            sc.re.push(a * xc - b * xs);
-            sc.im.push(b * xc + a * xs);
+            sc.re[k] = a * xc - b * xs;
+            sc.im[k] = b * xc + a * xs;
         }
-        // Step 3: N/2-point complex IFFT (Pseudocode 61).
         t.plan.inverse(&mut sc.re, &mut sc.im, &mut sc.fft);
-        // Step 4: post-IFFT complex multiply (Pseudocode 62).
+        let xcos_p = t.xcos_post.as_slice();
+        let xsin_p = t.xsin_post.as_slice();
         for n in 0..half_n {
-            let (xc, xs) = (t.xcos[n], t.xsin[n]);
-            let (zr, zi) = (sc.re[n], sc.im[n]);
-            sc.re[n] = (zr * xc - zi * xs) / fp_n;
-            sc.im[n] = (zi * xc + zr * xs) / fp_n;
+            let xc = xcos_p[n];
+            let xs = xsin_p[n];
+            let zr = sc.re[n];
+            let zi = sc.im[n];
+            sc.re[n] = zr * xc - zi * xs;
+            sc.im[n] = zi * xc + zr * xs;
         }
-        let (yr, yi) = (&sc.re, &sc.im);
-        // Step 5 (unfolding / de-interleave, Pseudocode 63 without the
-        // window factors).
-        let mut out = vec![0.0_f32; 2 * big_n];
+        let (yr, yi) = (sc.re.as_slice(), sc.im.as_slice());
+        let two_n = 2 * big_n;
+        if out.len() != two_n {
+            out.resize(two_n, 0.0);
+        }
         let quarter = big_n / 4;
+        let off1 = big_n / 2;
+        let off2 = big_n;
+        let off3 = 3 * big_n / 2;
         for n in 0..quarter {
-            out[2 * n] = yi[quarter + n] as f32;
-            out[2 * n + 1] = (-yr[quarter - n - 1]) as f32;
-            out[big_n / 2 + 2 * n] = yr[n] as f32;
-            out[big_n / 2 + 2 * n + 1] = (-yi[big_n / 2 - n - 1]) as f32;
-            out[big_n + 2 * n] = yr[quarter + n] as f32;
-            out[big_n + 2 * n + 1] = (-yi[quarter - n - 1]) as f32;
-            out[3 * big_n / 2 + 2 * n] = (-yi[n]) as f32;
-            out[3 * big_n / 2 + 2 * n + 1] = yr[big_n / 2 - n - 1] as f32;
+            let n2 = 2 * n;
+            out[n2] = yi[quarter + n] as f32;
+            out[n2 + 1] = (-yr[quarter - n - 1]) as f32;
+            out[off1 + n2] = yr[n] as f32;
+            out[off1 + n2 + 1] = (-yi[half_n - n - 1]) as f32;
+            out[off2 + n2] = yr[quarter + n] as f32;
+            out[off2 + n2 + 1] = (-yi[quarter - n - 1]) as f32;
+            out[off3 + n2] = (-yi[n]) as f32;
+            out[off3 + n2 + 1] = yr[half_n - n - 1] as f32;
         }
-        out
-    })
+    });
+}
+
+pub fn imdct(x: &[f32]) -> Vec<f32> {
+    let mut out = Vec::new();
+    imdct_into(x, &mut out);
+    out
 }
 
 /// Direct-summation form of [`imdct`] (Pseudocodes 60-62 as written,
@@ -381,25 +438,21 @@ pub fn imdct_olap_symmetric(x_unwindowed: &[f32], window: &[f32], overlap: &mut 
 pub struct BlockOverlap {
     buf: Vec<f32>,
     n_prev: usize,
+    cached_nw: usize,
+    cached_kbd: Option<std::sync::Arc<Vec<f32>>>,
 }
 
 impl BlockOverlap {
-    /// Fresh (silent) state.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Feed the `2N` unfolded IMDCT samples `x` of a block of length
-    /// `N` in a frame of `n_full` samples; appends the block's `N`
-    /// output samples to `out`.
     pub fn block(&mut self, x: &[f32], n_full: usize, out: &mut Vec<f32>) {
         let n = x.len() / 2;
         if n == 0 || n > n_full {
             return;
         }
         if self.buf.len() != n_full || self.n_prev == 0 || self.n_prev > n_full {
-            // First block, or the frame length changed: silent history
-            // shaped like a block of this length.
             self.buf.clear();
             self.buf.resize(n_full, 0.0);
             self.n_prev = n;
@@ -408,7 +461,20 @@ impl BlockOverlap {
         let nskip = (n_full - n) / 2;
         let nskip_prev = (n_full - n_prev) / 2;
         let nw = n.min(n_prev);
-        let kbd = kbd_window_shared(nw as u32);
+        let kbd = if self.cached_nw == nw {
+            if let Some(arc) = self.cached_kbd.as_ref() {
+                arc.clone()
+            } else {
+                let arc = kbd_window_shared(nw as u32);
+                self.cached_kbd = Some(arc.clone());
+                arc
+            }
+        } else {
+            let arc = kbd_window_shared(nw as u32);
+            self.cached_nw = nw;
+            self.cached_kbd = Some(arc.clone());
+            arc
+        };
         // Right-half window on the previous block's stored half.
         let rs = (n_prev - nw) / 2;
         let prev = &mut self.buf[nskip_prev..nskip_prev + n_prev];

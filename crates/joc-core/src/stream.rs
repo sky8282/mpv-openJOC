@@ -109,13 +109,30 @@ impl FrameMetadata {
             syncframe_size: 0,
         }
     }
+
+    fn reset(&mut self) {
+        self.streams.clear();
+        self.core_frame = None;
+        self.has_core = false;
+        self.has_dependent = false;
+        self.has_chanmap = false;
+        self.chanmap = 0;
+        self.has_joc = false;
+        self.has_update = false;
+        self.bed_assignments.clear();
+        self.outer_offset = 0;
+        self.syncframe_offset = 0;
+        self.syncframe_size = 0;
+    }
 }
 
 pub struct Stream {
     config: StreamConfig,
     reader: FrameReader,
-    pending_frame: FrameMetadata,
-    metadata: VecDeque<FrameMetadata>,
+    pending_frame: Box<FrameMetadata>,
+    metadata: VecDeque<Box<FrameMetadata>>,
+    metadata_pool: Vec<Box<FrameMetadata>>,
+    frame_buf: Vec<u8>,
     bed_pending: Vec<f32>,
     bed_read_offset: usize,
     bed_plan: BedPlan,
@@ -175,8 +192,10 @@ impl Stream {
         Ok(Self {
             config,
             reader: FrameReader::new(),
-            pending_frame: FrameMetadata::new(),
+            pending_frame: Box::new(FrameMetadata::new()),
             metadata: VecDeque::new(),
+            metadata_pool: Vec::new(),
+            frame_buf: Vec::with_capacity(4096),
             bed_pending: Vec::new(),
             bed_read_offset: 0,
             bed_plan: BedPlan::default(),
@@ -244,8 +263,14 @@ impl Stream {
 
     pub fn reset(&mut self) {
         self.reader = FrameReader::new();
-        self.metadata.clear();
-        self.pending_frame = FrameMetadata::new();
+        while let Some(mut entry) = self.metadata.pop_front() {
+            if self.metadata_pool.len() < 8 {
+                entry.reset();
+                self.metadata_pool.push(entry);
+            }
+        }
+        self.pending_frame.reset();
+        self.frame_buf.clear();
         self.bed_plan = BedPlan::default();
         self.bed_channels = 0;
         self.config_idx = -1;
@@ -275,18 +300,24 @@ impl Stream {
     /// Feeds one E-AC-3 syncframe (the metadata stream).
     pub fn push_eac3(&mut self, data: &[u8]) -> Result<()> {
         self.reader.push(data);
-        loop {
-            let next = self.reader.next_frame();
-            let frame = match next {
-                Next::End => break,
-                Next::Fail(error) => return Err(error),
-                Next::Frame(frame) => frame,
-            };
-            let bytes = self.reader.frame_at(&frame).to_vec();
-            self.accept_frame(&frame, &bytes)?;
-        }
-        self.process_ready_frames()?;
-        Ok(())
+        let mut buf = core::mem::take(&mut self.frame_buf);
+        let result = (|| -> Result<()> {
+            loop {
+                let next = self.reader.next_frame();
+                let frame = match next {
+                    Next::End => break,
+                    Next::Fail(error) => return Err(error),
+                    Next::Frame(frame) => frame,
+                };
+                buf.clear();
+                buf.extend_from_slice(self.reader.frame_at(&frame));
+                self.accept_frame(&frame, &buf)?;
+            }
+            self.process_ready_frames()?;
+            Ok(())
+        })();
+        self.frame_buf = buf;
+        result
     }
 
     fn accept_frame(&mut self, frame: &Frame, bytes: &[u8]) -> Result<()> {
@@ -316,10 +347,13 @@ impl Stream {
         if container.find(crate::emdf::ID_JOC).is_none() {
             return Ok(());
         }
-        let mut params = FrameParams::default();
+        self.pending_frame.params = FrameParams::default();
         let mut parsed_container = crate::emdf::Container::default();
-        id14::parse_eac3_frame(bytes, &mut params, Some(&mut parsed_container))?;
-        self.pending_frame.params = params;
+        id14::parse_eac3_frame(
+            bytes,
+            &mut self.pending_frame.params,
+            Some(&mut parsed_container),
+        )?;
         self.pending_frame.has_joc = true;
         self.pending_frame.syncframe_offset = frame.offset;
         self.pending_frame.syncframe_size = frame.size;
@@ -340,7 +374,11 @@ impl Stream {
         if self.pending_frame.streams.is_empty() {
             return Ok(());
         }
-        let mut entry = core::mem::replace(&mut self.pending_frame, FrameMetadata::new());
+        let fresh = self
+            .metadata_pool
+            .pop()
+            .unwrap_or_else(|| Box::new(FrameMetadata::new()));
+        let mut entry = core::mem::replace(&mut self.pending_frame, fresh);
         if entry.has_joc {
             let assignments = if entry.bed_assignments.is_empty() {
                 None
@@ -451,7 +489,7 @@ impl Stream {
         while self.bed_pending.len() - self.bed_read_offset >= FRAME_SAMPLES * self.bed_channels
             && !self.metadata.is_empty()
         {
-            let entry = self.metadata.pop_front().unwrap();
+            let mut entry = self.metadata.pop_front().unwrap();
             let core_channels = if entry.has_joc {
                 entry.params.n_channels as i32
             } else {
@@ -460,40 +498,53 @@ impl Stream {
             if core_channels <= 0 {
                 return fail(ErrorKind::State, "dsp", "the JOC core channel count is not known yet");
             }
-            let mut params = entry.params.clone();
             if !entry.has_joc {
-                params.dmx_config_idx = self.config_idx as u8;
-                params.n_channels = core_channels as u8;
+                entry.params.dmx_config_idx = self.config_idx as u8;
+                entry.params.n_channels = core_channels as u8;
             }
             let channels = self.bed_channels;
-            self.bed5.clear();
-            self.bed5.resize(core_channels as usize * FRAME_SAMPLES, 0.0);
-            self.lfe.clear();
-            self.lfe.resize(FRAME_SAMPLES, 0.0);
-            let bed = &self.bed_pending[self.bed_read_offset..];
-            for sample in 0..FRAME_SAMPLES {
-                for lane in 0..core_channels as usize {
-                    if let Some(source) = self.bed_plan.lane[lane] {
-                        self.bed5[lane * FRAME_SAMPLES + sample] =
-                            bed[sample * channels + source];
+            let core_ch = core_channels as usize;
+            let bed5_len = core_ch * FRAME_SAMPLES;
+            if self.bed5.len() != bed5_len {
+                self.bed5.resize(bed5_len, 0.0);
+            }
+            if self.lfe.len() != FRAME_SAMPLES {
+                self.lfe.resize(FRAME_SAMPLES, 0.0);
+            }
+            let bed = &self.bed_pending[self.bed_read_offset..self.bed_read_offset + FRAME_SAMPLES * channels];
+            for lane in 0..core_ch {
+                let dst = &mut self.bed5[lane * FRAME_SAMPLES..(lane + 1) * FRAME_SAMPLES];
+                if let Some(source) = self.bed_plan.lane[lane] {
+                    for sample in 0..FRAME_SAMPLES {
+                        dst[sample] = bed[sample * channels + source];
                     }
+                } else {
+                    dst.fill(0.0);
                 }
-                if let Some(channel) = self.bed_plan.lfe_channel {
+            }
+            if let Some(channel) = self.bed_plan.lfe_channel {
+                for sample in 0..FRAME_SAMPLES {
                     self.lfe[sample] = bed[sample * channels + channel];
                 }
+            } else {
+                self.lfe.fill(0.0);
             }
             self.bed_read_offset += FRAME_SAMPLES * channels;
             self.compact_bed_pending();
 
             objects16::rebuild(
                 &mut self.kernel,
-                &params,
+                &entry.params,
                 &self.bed5,
                 &self.lfe,
                 self.gain,
                 &mut self.objects16,
             )?;
-            self.render_objects(&entry, &params)?;
+            self.render_objects(&entry, &entry.params)?;
+            if self.metadata_pool.len() < 8 {
+                entry.reset();
+                self.metadata_pool.push(entry);
+            }
             self.info.frames_in += 1;
             self.info.samples_in += FRAME_SAMPLES as u64;
         }
@@ -530,6 +581,25 @@ impl Stream {
         const RELEASE: f64 = 0.0004;
 
         output.reserve(samples.len());
+        if *lim_gain >= 0.999999 {
+            let thresh = KNEE / scale.abs().max(1.0e-12);
+            let mut fast_ok = true;
+            for &raw in samples {
+                fast_ok &= raw.abs() <= thresh;
+            }
+            if fast_ok {
+                if (scale - 1.0).abs() < 1.0e-12 {
+                    for &raw in samples {
+                        output.push(raw as f32);
+                    }
+                } else {
+                    for &raw in samples {
+                        output.push((raw * scale) as f32);
+                    }
+                }
+                return;
+            }
+        }
         for frame in samples.chunks_exact(chs) {
             let row_start = output.len();
             let mut peak = 0.0_f64;
@@ -661,16 +731,32 @@ impl Stream {
             let samples = count * chs;
             let end = start + samples;
             out[..samples].copy_from_slice(&self.output[start..end]);
-            for value in &out[..samples] {
-                let magnitude = f64::from(value.abs());
-                if !value.is_finite() {
-                    self.info.non_finite += 1;
-                } else {
-                    if magnitude > self.info.peak {
-                        self.info.peak = magnitude;
-                    }
-                    if magnitude > 1.0 {
-                        self.info.over_unity += 1;
+            let mut max_abs = 0.0_f32;
+            let mut all_ok = true;
+            for &value in &out[..samples] {
+                let a = value.abs();
+                all_ok &= a <= 1.0;
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            if all_ok {
+                let peak = f64::from(max_abs);
+                if peak > self.info.peak {
+                    self.info.peak = peak;
+                }
+            } else {
+                for &value in &out[..samples] {
+                    let magnitude = f64::from(value.abs());
+                    if !value.is_finite() {
+                        self.info.non_finite += 1;
+                    } else {
+                        if magnitude > self.info.peak {
+                            self.info.peak = magnitude;
+                        }
+                        if magnitude > 1.0 {
+                            self.info.over_unity += 1;
+                        }
                     }
                 }
             }

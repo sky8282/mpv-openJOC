@@ -300,6 +300,9 @@ pub struct Ac4Decoder {
     ice_de_qmf: Vec<(qmf::QmfAnalysisBank, qmf::QmfSynthesisBank)>,
     preferred_presentation: i32,
     extradata: Vec<u8>,
+    ajoc_scene_only: bool,
+    imdct_in: Vec<f32>,
+    imdct_out: Vec<f32>,
 }
 
 /// Per-decoder immersive A-CPL state — see [`Ac4Decoder::ice_acpl`].
@@ -486,6 +489,9 @@ impl Ac4Decoder {
             ice_de_qmf: Vec::new(),
             preferred_presentation: -1,
             extradata: Vec::new(),
+            ajoc_scene_only: false,
+            imdct_in: Vec::new(),
+            imdct_out: Vec::new(),
         }
     }
 
@@ -496,6 +502,10 @@ impl Ac4Decoder {
     pub fn set_extradata(&mut self, data: &[u8]) {
         self.extradata.clear();
         self.extradata.extend_from_slice(data);
+    }
+
+    pub fn set_ajoc_scene_only(&mut self, on: bool) {
+        self.ajoc_scene_only = on;
     }
 
     /// Select the §4.7 decoding mode (see [`DecodingMode`]). Switch
@@ -568,6 +578,7 @@ impl Ac4Decoder {
         fresh.de_gain_db = self.de_gain_db;
         fresh.preferred_presentation = self.preferred_presentation;
         fresh.extradata = self.extradata.clone();
+        fresh.ajoc_scene_only = self.ajoc_scene_only;
         fresh.eof = self.eof;
         fresh.latency_mode = self.latency_mode;
         fresh.latency_fifo = std::mem::take(&mut self.latency_fifo);
@@ -984,29 +995,6 @@ impl Ac4Decoder {
         if sbx == 0 || sbx >= NUM_QMF || sbz <= sbx || sbz > NUM_QMF {
             return None;
         }
-        let n_slots = pcm_in.len() / NUM_QMF;
-        // Forward QMF analysis on the low-band PCM through the
-        // channel's streaming bank (§5.7.6.2) — the delay line carries
-        // across frames so there is no per-frame warm-up transient.
-        // The A-SPX QMF domain runs at the spec's integer-PCM scale
-        // (see [`aspx::ASPX_QMF_PCM_SCALE`]); synthesis removes it.
-        let scaled: Vec<f32> = pcm_in
-            .iter()
-            .map(|&v| v * aspx::ASPX_QMF_PCM_SCALE)
-            .collect();
-        let slots = state.analysis.process_block(&scaled);
-        // Re-layout to q[sb][ts].
-        let mut q: Vec<Vec<(f32, f32)>> = (0..NUM_QMF)
-            .map(|_| vec![(0.0f32, 0.0f32); n_slots])
-            .collect();
-        for (ts, slot) in slots.iter().enumerate() {
-            for (sb, s) in slot.iter().enumerate() {
-                q[sb][ts] = *s;
-            }
-        }
-        // Derive patches from the master-freq-scale tables. 48 kHz
-        // family is the only base_samp_freq wired in the current
-        // TOC-driven pipeline; 44.1 kHz would pass `false` instead.
         let is_highres = matches!(cfg.master_freq_scale, aspx::AspxMasterFreqScale::HighRes);
         let patches = aspx::derive_patch_tables(
             &tables.sbg_master,
@@ -1020,12 +1008,22 @@ impl Ac4Decoder {
         if patches.num_sbg_patches == 0 {
             return None;
         }
-        // Truncate the high band (ASPX substreams only carry spectral
-        // data up to sbx in the core path; the bandwidth-extension
-        // tool is responsible for filling sbx..sbz).
-        for row in q.iter_mut().skip(sbx) {
-            for sample in row.iter_mut() {
-                *sample = (0.0, 0.0);
+        let n_slots = pcm_in.len() / NUM_QMF;
+        let mut q: Vec<Vec<(f32, f32)>> = (0..NUM_QMF)
+            .map(|_| vec![(0.0f32, 0.0f32); n_slots])
+            .collect();
+        let mut pcm_slot = [0.0f32; NUM_QMF];
+        let mut out_re = [0.0f32; NUM_QMF];
+        let mut out_im = [0.0f32; NUM_QMF];
+        for (ts, chunk) in pcm_in.chunks_exact(NUM_QMF).enumerate() {
+            for i in 0..NUM_QMF {
+                pcm_slot[i] = chunk[i] * aspx::ASPX_QMF_PCM_SCALE;
+            }
+            state
+                .analysis
+                .process_slot_soa(&pcm_slot, &mut out_re, &mut out_im);
+            for sb in 0..sbx {
+                q[sb][ts] = (out_re[sb], out_im[sb]);
             }
         }
         // HF generation: when the substream gave us aspx_tna_mode + a
@@ -1076,24 +1074,33 @@ impl Ac4Decoder {
             }
         }
         if !tns_used {
-            // Bare tile copy (§5.7.6.4.1.4 with chirp/α0/α1 = 0).
-            let q_high = aspx::hf_tile_copy(&q, &patches, tables.sbx, NUM_QMF as u32);
-            for (dst, src) in q.iter_mut().zip(q_high.iter()).take(sbz).skip(sbx) {
-                dst.clone_from(src);
+            let mut sum_sb_patches: u32 = 0;
+            for i in 0..patches.num_sbg_patches as usize {
+                let n = patches.sbg_patch_num_sb[i];
+                let start = patches.sbg_patch_start_sb[i];
+                for sb_off in 0..n {
+                    let sb_high = (tables.sbx + sum_sb_patches + sb_off) as usize;
+                    let sb_src = (start + sb_off) as usize;
+                    if sb_high >= sbz || sb_src >= sbx {
+                        continue;
+                    }
+                    let (lo, hi) = q.split_at_mut(sb_high);
+                    hi[0].copy_from_slice(&lo[sb_src]);
+                }
+                sum_sb_patches += n;
             }
         }
-        // Snapshot Q_low for the next interval's Pseudocode 86 prefix.
-        // Only snapshot the actual low-band (sb < sba); the high-band
-        // is what we just synthesised, not part of Q_low.
-        state.q_low_prev = (0..(tables.sba as usize))
-            .map(|sb| {
-                if sb < q.len() {
-                    q[sb].clone()
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect();
+        let sba = tables.sba as usize;
+        if state.q_low_prev.len() != sba {
+            state.q_low_prev.resize_with(sba, Vec::new);
+        }
+        for sb in 0..sba {
+            let dst = &mut state.q_low_prev[sb];
+            dst.clear();
+            if sb < q.len() {
+                dst.extend_from_slice(&q[sb]);
+            }
+        }
         // Per-envelope HF envelope adjustment (§5.7.6.4.2 Pseudocodes
         // 90 / 91 / 95) when the bitstream surface carried envelope
         // deltas, followed by noise + tone injection (§5.7.6.4.3 / .4 /
@@ -1153,10 +1160,10 @@ impl Ac4Decoder {
                     // substream), default to an all-false slice so
                     // only the noise floor contributes.
                     let num_sbg_sig_highres = tables.sbg_sig_highres.len().saturating_sub(1);
-                    let default_ah = vec![false; num_sbg_sig_highres];
+                    let default_ah = [false; 32];
                     let ah: &[bool] = match add_harmonic {
                         Some(s) if s.len() == num_sbg_sig_highres => s,
-                        _ => &default_ah,
+                        _ => &default_ah[..num_sbg_sig_highres.min(default_ah.len())],
                     };
                     // tsg_ptr: 0 for FIXFIX (§4.3.10.4.7), from
                     // framing.tsg_ptr for variable interval classes.
@@ -1287,7 +1294,6 @@ impl Ac4Decoder {
     /// slot ([`Self::queue_blocks`]), in which case it holds the
     /// frame's partial blocks in window order.
     fn imdct_channel_f32(&mut self, ch: usize, scaled: &[f32], n: usize) -> Vec<f32> {
-        // Frame-length change restarts every channel from silence.
         if self.prev_transform_length != n as u32 {
             self.overlap.clear();
             self.prev_transform_length = n as u32;
@@ -1295,25 +1301,39 @@ impl Ac4Decoder {
         while self.overlap.len() <= ch {
             self.overlap.push(mdct::BlockOverlap::new());
         }
-        let blocks = self
+        let custom_blocks = self
             .slot_blocks
             .get_mut(ch)
             .and_then(|b| b.take())
-            .filter(|b| b.iter().sum::<usize>() == n)
-            .unwrap_or_else(|| vec![n]);
+            .filter(|b| b.iter().sum::<usize>() == n);
         let mut out = Vec::with_capacity(n);
-        let mut pos = 0usize;
-        let mut x = Vec::new();
-        for &len in &blocks {
-            x.clear();
-            x.resize(len, 0.0f32);
-            if pos < scaled.len() {
-                let copy = (scaled.len() - pos).min(len);
-                x[..copy].copy_from_slice(&scaled[pos..pos + copy]);
+        if let Some(blocks) = custom_blocks {
+            let mut pos = 0usize;
+            for &len in &blocks {
+                if pos + len <= scaled.len() {
+                    mdct::imdct_into(&scaled[pos..pos + len], &mut self.imdct_out);
+                } else {
+                    self.imdct_in.clear();
+                    self.imdct_in.resize(len, 0.0f32);
+                    if pos < scaled.len() {
+                        let copy = (scaled.len() - pos).min(len);
+                        self.imdct_in[..copy].copy_from_slice(&scaled[pos..pos + copy]);
+                    }
+                    mdct::imdct_into(&self.imdct_in, &mut self.imdct_out);
+                }
+                pos += len;
+                self.overlap[ch].block(&self.imdct_out, n, &mut out);
             }
-            pos += len;
-            let y = mdct::imdct(&x);
-            self.overlap[ch].block(&y, n, &mut out);
+        } else {
+            if scaled.len() >= n {
+                mdct::imdct_into(&scaled[..n], &mut self.imdct_out);
+            } else {
+                self.imdct_in.clear();
+                self.imdct_in.resize(n, 0.0f32);
+                self.imdct_in[..scaled.len()].copy_from_slice(scaled);
+                mdct::imdct_into(&self.imdct_in, &mut self.imdct_out);
+            }
+            self.overlap[ch].block(&self.imdct_out, n, &mut out);
         }
         out
     }
@@ -4159,38 +4179,43 @@ impl Ac4Decoder {
                 *lfe_pcm = self.lfe_align[0].delay(lfe_pcm, self.route_delay);
             }
         }
-        let channels_out = if core_mode {
-            num_dmx + usize::from(desc.b_lfe)
+        let data = if self.ajoc_scene_only {
+            Vec::new()
         } else {
-            desc.n_umx_signals() as usize
-        };
-        let lfe_slot = if desc.b_lfe {
-            if channels_out >= 4 { 3 } else { 0 }
-        } else {
-            usize::MAX
-        };
-        let mut buf = vec![0u8; samples as usize * channels_out * 2];
-        let gain = if core_mode { 0.5_f32 } else { 0.25_f32 };
-        let write_channel = |buf: &mut [u8], c: usize, pcm: &[f32]| {
-            for (i, &v) in pcm.iter().take(samples as usize).enumerate() {
-                let s = if v.is_finite() {
-                    (v * gain * 32767.0).clamp(-32768.0, 32767.0) as i16
-                } else {
-                    0
-                };
-                let le = s.to_le_bytes();
-                let off = (i * channels_out + c) * 2;
-                buf[off] = le[0];
-                buf[off + 1] = le[1];
+            let channels_out = if core_mode {
+                num_dmx + usize::from(desc.b_lfe)
+            } else {
+                desc.n_umx_signals() as usize
+            };
+            let lfe_slot = if desc.b_lfe {
+                if channels_out >= 4 { 3 } else { 0 }
+            } else {
+                usize::MAX
+            };
+            let mut buf = vec![0u8; samples as usize * channels_out * 2];
+            let gain = if core_mode { 0.5_f32 } else { 0.25_f32 };
+            let write_channel = |buf: &mut [u8], c: usize, pcm: &[f32]| {
+                for (i, &v) in pcm.iter().take(samples as usize).enumerate() {
+                    let s = if v.is_finite() {
+                        (v * gain * 32767.0).clamp(-32768.0, 32767.0) as i16
+                    } else {
+                        0
+                    };
+                    let le = s.to_le_bytes();
+                    let off = (i * channels_out + c) * 2;
+                    buf[off] = le[0];
+                    buf[off + 1] = le[1];
+                }
+            };
+            if let (true, Some(lfe_pcm)) = (desc.b_lfe, lfe.as_ref()) {
+                write_channel(&mut buf, lfe_slot, lfe_pcm);
             }
+            for (o, pcm) in objects.iter().enumerate() {
+                let dst = if o < lfe_slot { o } else { o + 1 };
+                write_channel(&mut buf, dst, pcm);
+            }
+            vec![buf]
         };
-        if let (true, Some(lfe_pcm)) = (desc.b_lfe, lfe.as_ref()) {
-            write_channel(&mut buf, lfe_slot, lfe_pcm);
-        }
-        for (o, pcm) in objects.iter().enumerate() {
-            let dst = if o < lfe_slot { o } else { o + 1 };
-            write_channel(&mut buf, dst, pcm);
-        }
         let oamd_src = if core_mode {
             body.dmx_dyndata.as_ref().unwrap_or(&body.umx_dyndata)
         } else {
@@ -4214,7 +4239,11 @@ impl Ac4Decoder {
             .max()
             .unwrap_or(1)
             .max(1);
-        let mut subblocks = Vec::with_capacity(max_blks);
+        let mut subblocks = if max_blks > 1 {
+            Vec::with_capacity(max_blks)
+        } else {
+            Vec::new()
+        };
         for b_idx in 0..max_blks {
             let mut prev_gain = 1.0_f32;
             for (o, st) in self.ajoc_obj_states.iter_mut().enumerate() {
@@ -4281,7 +4310,9 @@ impl Ac4Decoder {
                 }
                 prev_gain = st.gain;
             }
-            subblocks.push(self.ajoc_obj_states.clone());
+            if max_blks > 1 {
+                subblocks.push(self.ajoc_obj_states.clone());
+            }
         }
         let sr = if info.sample_rate > 0 {
             info.sample_rate
@@ -4303,11 +4334,7 @@ impl Ac4Decoder {
             delay_samples: self.route_delay as u32,
         });
         self.last_info = Some(info);
-        Ok(Frame::Audio(AudioFrame {
-            samples,
-            pts,
-            data: vec![buf],
-        }))
+        Ok(Frame::Audio(AudioFrame { samples, pts, data }))
     }
 
     /// `out[i] = g * (a[i] + sign * b[i])` over `n` samples (Table 23
@@ -5741,29 +5768,43 @@ impl Ac4Decoder {
     fn decode_pending(&mut self, pkt: Packet) -> Result<Frame> {
         self.last_was_source_change = false;
         self.last_ajoc_scene = None;
-        // Sequence counter: peek at the TOC of an intact frame.
-        let toc = self
-            .extract_raw_frame(&pkt)
-            .ok()
-            .and_then(|(raw, _)| toc::parse_ac4_toc(raw).ok())
-            .map(|i| (i.sequence_counter, i.b_iframe_global));
-        if let Some((seq, _)) = toc {
-            if let Some(prev) = self.seq_prev
-                && !toc::sequence_counter_continues(prev, seq)
-            {
-                self.source_changes += 1;
-                self.last_was_source_change = true;
-                if self.concealment {
-                    self.reset_stream_state();
-                    self.await_iframe = true;
-                }
-            }
-            self.seq_prev = Some(seq);
+        if pkt.data.is_empty() {
+            return Ok(Frame::Audio(AudioFrame {
+                samples: 0,
+                pts: pkt.pts,
+                data: vec![Vec::new()],
+            }));
         }
-        if self.concealment {
-            match toc {
-                // Damaged frame: conceal it and wait for an I-frame.
-                None if !pkt.data.is_empty() => {
+        let parsed = self.extract_raw_frame(&pkt).and_then(|(raw, _)| {
+            toc::parse_ac4_toc(raw)
+                .map(|info| (raw, info))
+                .map_err(|e| Error::invalid(format!("ac4 decoder: TOC parse failed: {e}")))
+        });
+        let (raw, info) = match parsed {
+            Ok((raw, info)) => {
+                let seq = info.sequence_counter;
+                if let Some(prev) = self.seq_prev
+                    && !toc::sequence_counter_continues(prev, seq)
+                {
+                    self.source_changes += 1;
+                    self.last_was_source_change = true;
+                    if self.concealment {
+                        self.reset_stream_state();
+                        self.await_iframe = true;
+                    }
+                }
+                self.seq_prev = Some(seq);
+                if self.concealment && self.await_iframe {
+                    if info.b_iframe_global {
+                        self.await_iframe = false;
+                    } else if let Some(f) = self.concealment_frame(pkt.pts) {
+                        return Ok(f);
+                    }
+                }
+                (raw, info)
+            }
+            Err(err) => {
+                if self.concealment {
                     self.reset_stream_state();
                     self.await_iframe = true;
                     self.seq_prev = None;
@@ -5771,17 +5812,10 @@ impl Ac4Decoder {
                         return Ok(f);
                     }
                 }
-                Some((_, b_iframe)) if self.await_iframe => {
-                    if b_iframe {
-                        self.await_iframe = false;
-                    } else if let Some(f) = self.concealment_frame(pkt.pts) {
-                        return Ok(f);
-                    }
-                }
-                _ => {}
+                return Err(err);
             }
-        }
-        let frame = self.decode_frame(pkt)?;
+        };
+        let frame = self.decode_frame_parsed(raw, info, pkt.pts)?;
         if let Frame::Audio(af) = &frame
             && af.samples > 0
             && let Some(bytes) = af.data.first()
@@ -5791,54 +5825,30 @@ impl Ac4Decoder {
         Ok(frame)
     }
 
-    /// Decode one packet to the frame its tool chain delivers.
-    fn decode_frame(&mut self, pkt: Packet) -> Result<Frame> {
-        if pkt.data.is_empty() {
-            // Empty packet — emit a 0-sample frame so the pipeline
-            // continues rather than erroring.
-            return Ok(Frame::Audio(AudioFrame {
-                samples: 0,
-                pts: pkt.pts,
-                data: vec![Vec::new()],
-            }));
-        }
-        let (raw, _had_sync) = self.extract_raw_frame(&pkt)?;
-        let info = toc::parse_ac4_toc(raw)
-            .map_err(|e| Error::invalid(format!("ac4 decoder: TOC parse failed: {e}")))?;
-        // §5.1.4.2: the spectral-noise-fill generator restarts from the
-        // frame's sequence_counter (Pseudocode 24).
+    fn decode_frame_parsed(
+        &mut self,
+        raw: &[u8],
+        info: toc::Ac4FrameInfo,
+        pts: Option<i64>,
+    ) -> Result<Frame> {
         crate::asf_blocks::reset_snf_rng(info.sequence_counter as u32);
         self.last_frame_rate_index = info.frame_rate_index;
-        // A-JOC object substream (TS 103 190-2 §6.2.3.4): route to the
-        // dedicated object decode chain and emit the reconstructed
-        // objects as output channels.
         if !info.ajoc_substreams.is_empty() {
-            let raw_owned = raw.to_vec();
-            let pts = pkt.pts;
-            return self.receive_frame_ajoc(&raw_owned, info, pts);
+            return self.receive_frame_ajoc(raw, info, pts);
         }
-        // Immersive channel modes (TS 103 190-2 Table 78, ch_mode
-        // 11..=14): route `audio_data_chan()` to the
-        // `immersive_channel_element()` decode chain (§6.2.4.1).
         if info
             .first_chan_mode
             .map(|m| m.is_immersive())
             .unwrap_or(false)
         {
-            let raw_owned = raw.to_vec();
-            let pts = pkt.pts;
-            return self.receive_frame_ice(&raw_owned, info, pts);
+            return self.receive_frame_ice(raw, info, pts);
         }
-        // 22.2 (Table 78 ch_mode 15): route `audio_data_chan()` to the
-        // `22_2_channel_element()` decode chain (§6.2.4.3).
         if info
             .first_chan_mode
             .map(|m| m.ch_mode == 15)
             .unwrap_or(false)
         {
-            let raw_owned = raw.to_vec();
-            let pts = pkt.pts;
-            return self.receive_frame_22_2(&raw_owned, info, pts);
+            return self.receive_frame_22_2(raw, info, pts);
         }
         self.seven_x_layout = info.seven_x_layout.unwrap_or_default();
         // Resolve shape with fallbacks to the container hint when the
@@ -5947,7 +5957,7 @@ impl Ac4Decoder {
         };
         Ok(Frame::Audio(AudioFrame {
             samples,
-            pts: pkt.pts,
+            pts,
             data,
         }))
     }

@@ -543,85 +543,158 @@ pub fn region_coeffs(d: DecorrelatorId, sb: u32) -> &'static [f64] {
 /// Pseudocode 111. Sized to the maximum delay+filterLength = 12 + 2 =
 /// 14 in the worst region; we allocate 24 per subband for slack.
 #[derive(Debug, Clone)]
+struct DecorrBuf {
+    x_re: [[f32; NUM_QMF_SUBBANDS]; 16],
+    x_im: [[f32; NUM_QMF_SUBBANDS]; 16],
+    y_re: [[f32; NUM_QMF_SUBBANDS]; 8],
+    y_im: [[f32; NUM_QMF_SUBBANDS]; 8],
+    x_pos: [u8; NUM_QMF_SUBBANDS],
+    y_pos: [u8; NUM_QMF_SUBBANDS],
+}
+
+impl DecorrBuf {
+    fn new() -> Self {
+        Self {
+            x_re: [[0.0; NUM_QMF_SUBBANDS]; 16],
+            x_im: [[0.0; NUM_QMF_SUBBANDS]; 16],
+            y_re: [[0.0; NUM_QMF_SUBBANDS]; 8],
+            y_im: [[0.0; NUM_QMF_SUBBANDS]; 8],
+            x_pos: [0; NUM_QMF_SUBBANDS],
+            y_pos: [0; NUM_QMF_SUBBANDS],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct InputSignalModifier {
-    /// Decorrelator id (D0/D1/D2).
     pub which: DecorrelatorId,
-    /// `x_hist[sb][k]` = previous input sample at offset `k` slots in
-    /// the past for QMF subband `sb`. Complex (re, im) pair.
-    pub x_hist: Vec<Vec<(f32, f32)>>,
-    /// `y_hist[sb][k]` = previous output sample at offset `k` slots in
-    /// the past.
-    pub y_hist: Vec<Vec<(f32, f32)>>,
+    buf: Box<DecorrBuf>,
 }
 
 impl InputSignalModifier {
     pub fn new(which: DecorrelatorId) -> Self {
-        let depth = 24usize;
         Self {
             which,
-            x_hist: vec![vec![(0.0, 0.0); depth]; NUM_QMF_SUBBANDS],
-            y_hist: vec![vec![(0.0, 0.0); depth]; NUM_QMF_SUBBANDS],
+            buf: Box::new(DecorrBuf::new()),
         }
     }
 
-    /// Reset the running history (e.g. on substream restart).
     pub fn reset(&mut self) {
-        for h in &mut self.x_hist {
-            h.fill((0.0, 0.0));
-        }
-        for h in &mut self.y_hist {
-            h.fill((0.0, 0.0));
-        }
+        *self.buf = DecorrBuf::new();
     }
 
-    /// Process one (sb, ts) sample of the input matrix `x`. Returns the
-    /// decorrelated output `y[ts][sb]`. The caller pushes the input
-    /// (re, im) and receives the corresponding output.
     pub fn process_sample(&mut self, sb: u32, x_in: (f32, f32)) -> (f32, f32) {
         let sb_idx = sb as usize;
         let delay = region_delay(sb);
         let filter_length = region_filter_length(sb);
         let a = region_coeffs(self.which, sb);
-        // Push x_in into x_hist (offset 0 = brand-new sample).
-        let xh = &mut self.x_hist[sb_idx];
-        xh.rotate_right(1);
-        xh[0] = x_in;
-        let yh = &mut self.y_hist[sb_idx];
+        let buf = &mut *self.buf;
+        let xp = buf.x_pos[sb_idx].wrapping_add(1) & 15;
+        buf.x_pos[sb_idx] = xp;
+        buf.x_re[xp as usize][sb_idx] = x_in.0;
+        buf.x_im[xp as usize][sb_idx] = x_in.1;
 
-        // b[0] = a[filterLength], y = b[0] * x[ts-delay] / a[0]
+        let yp_prev = buf.y_pos[sb_idx];
+        let xd_idx = (xp.wrapping_sub(delay as u8) & 15) as usize;
         let b0 = a[filter_length];
-        let a0 = a[0];
-        let xd = if delay < xh.len() {
-            xh[delay]
-        } else {
-            (0.0, 0.0)
-        };
-        let mut y_re = (b0 / a0) * xd.0 as f64;
-        let mut y_im = (b0 / a0) * xd.1 as f64;
+        let mut y_re = b0 * buf.x_re[xd_idx][sb_idx] as f64;
+        let mut y_im = b0 * buf.x_im[xd_idx][sb_idx] as f64;
         for i in 1..=filter_length {
             let bi = a[filter_length - i];
-            let xi_idx = i + delay;
-            let xi = if xi_idx < xh.len() {
-                xh[xi_idx]
-            } else {
-                (0.0, 0.0)
-            };
-            // y_hist[i-1] is the output at ts-i (since after rotate_right
-            // we'll push current y at offset 0).
-            let yi = if i - 1 < yh.len() {
-                yh[i - 1]
-            } else {
-                (0.0, 0.0)
-            };
+            let xi = (xp.wrapping_sub((delay + i) as u8) & 15) as usize;
+            let yi = (yp_prev.wrapping_sub((i - 1) as u8) & 7) as usize;
             let ai = a[i];
-            y_re += (bi * xi.0 as f64 - ai * yi.0 as f64) / a0;
-            y_im += (bi * xi.1 as f64 - ai * yi.1 as f64) / a0;
+            y_re += bi * buf.x_re[xi][sb_idx] as f64 - ai * buf.y_re[yi][sb_idx] as f64;
+            y_im += bi * buf.x_im[xi][sb_idx] as f64 - ai * buf.y_im[yi][sb_idx] as f64;
         }
         let y_out = (y_re as f32, y_im as f32);
-        // Push y_out into y_hist (rotate_right shifts older outputs up).
-        yh.rotate_right(1);
-        yh[0] = y_out;
+        let yp = yp_prev.wrapping_add(1) & 7;
+        buf.y_pos[sb_idx] = yp;
+        buf.y_re[yp as usize][sb_idx] = y_out.0;
+        buf.y_im[yp as usize][sb_idx] = y_out.1;
         y_out
+    }
+
+    pub fn process_slot_soa(
+        &mut self,
+        re: &mut [f32; NUM_QMF_SUBBANDS],
+        im: &mut [f32; NUM_QMF_SUBBANDS],
+    ) {
+        let col = match self.which {
+            DecorrelatorId::D0 => 0,
+            DecorrelatorId::D1 => 1,
+            DecorrelatorId::D2 => 2,
+        };
+        let buf = &mut *self.buf;
+        let xp = buf.x_pos[0].wrapping_add(1) & 15;
+        let yp_prev = buf.y_pos[0];
+        let yp = yp_prev.wrapping_add(1) & 7;
+        buf.x_re[xp as usize] = *re;
+        buf.x_im[xp as usize] = *im;
+
+        let mut out_re = [0.0f32; NUM_QMF_SUBBANDS];
+        let mut out_im = [0.0f32; NUM_QMF_SUBBANDS];
+
+        let a0 = &A_K0[col];
+        let x0 = (xp.wrapping_sub(7) & 15) as usize;
+        let b0 = a0[7] as f32;
+        for sb in 0..7 {
+            out_re[sb] = b0 * buf.x_re[x0][sb];
+            out_im[sb] = b0 * buf.x_im[x0][sb];
+        }
+        for i in 1..=7 {
+            let xi = (xp.wrapping_sub((7 + i) as u8) & 15) as usize;
+            let yi = (yp_prev.wrapping_sub((i - 1) as u8) & 7) as usize;
+            let bi = a0[7 - i] as f32;
+            let ai = a0[i] as f32;
+            for sb in 0..7 {
+                out_re[sb] += bi * buf.x_re[xi][sb] - ai * buf.y_re[yi][sb];
+                out_im[sb] += bi * buf.x_im[xi][sb] - ai * buf.y_im[yi][sb];
+            }
+        }
+
+        let a1 = &A_K1[col];
+        let x1 = (xp.wrapping_sub(10) & 15) as usize;
+        let b1 = a1[4] as f32;
+        for sb in 7..23 {
+            out_re[sb] = b1 * buf.x_re[x1][sb];
+            out_im[sb] = b1 * buf.x_im[x1][sb];
+        }
+        for i in 1..=4 {
+            let xi = (xp.wrapping_sub((10 + i) as u8) & 15) as usize;
+            let yi = (yp_prev.wrapping_sub((i - 1) as u8) & 7) as usize;
+            let bi = a1[4 - i] as f32;
+            let ai = a1[i] as f32;
+            for sb in 7..23 {
+                out_re[sb] += bi * buf.x_re[xi][sb] - ai * buf.y_re[yi][sb];
+                out_im[sb] += bi * buf.x_im[xi][sb] - ai * buf.y_im[yi][sb];
+            }
+        }
+
+        let a2 = &A_K2[col];
+        let x2 = (xp.wrapping_sub(12) & 15) as usize;
+        let b2 = a2[2] as f32;
+        for sb in 23..NUM_QMF_SUBBANDS {
+            out_re[sb] = b2 * buf.x_re[x2][sb];
+            out_im[sb] = b2 * buf.x_im[x2][sb];
+        }
+        for i in 1..=2 {
+            let xi = (xp.wrapping_sub((12 + i) as u8) & 15) as usize;
+            let yi = (yp_prev.wrapping_sub((i - 1) as u8) & 7) as usize;
+            let bi = a2[2 - i] as f32;
+            let ai = a2[i] as f32;
+            for sb in 23..NUM_QMF_SUBBANDS {
+                out_re[sb] += bi * buf.x_re[xi][sb] - ai * buf.y_re[yi][sb];
+                out_im[sb] += bi * buf.x_im[xi][sb] - ai * buf.y_im[yi][sb];
+            }
+        }
+
+        buf.y_re[yp as usize] = out_re;
+        buf.y_im[yp as usize] = out_im;
+        buf.x_pos.fill(xp);
+        buf.y_pos.fill(yp);
+        *re = out_re;
+        *im = out_im;
     }
 }
 

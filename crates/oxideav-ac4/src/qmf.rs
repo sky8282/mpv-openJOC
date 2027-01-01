@@ -224,163 +224,570 @@ pub static QWIN: [f32; NUM_QMF_WIN_COEF] = [
 /// Returns the 64 complex subband samples as `(re, im)` pairs. The
 /// caller is responsible for maintaining `qmf_filt` across slots —
 /// this function is a pure single-slot transform.
-pub fn qmf_analysis_slot(qmf_filt: &[f32; NUM_QMF_WIN_COEF]) -> [(f32, f32); NUM_QMF_SUBBANDS] {
-    // z = qmf_filt * QWIN (element-wise, 640 samples).
-    // u[n] = sum_{k=0..5} z[n + k*128], n in 0..128.
-    let mut u = [0.0f64; 128];
-    for n in 0..128 {
-        let mut acc = 0.0f64;
-        for k in 0..5 {
-            let idx = n + k * 128;
-            acc += (qmf_filt[idx] as f64) * (QWIN[idx] as f64);
+struct QmfFftTables {
+    inv_tw: [(f32, f32); 64],
+    s2_w1_re: [f32; 4],
+    s2_w1_im: [f32; 4],
+    s2_w2_re: [f32; 4],
+    s2_w2_im: [f32; 4],
+    s2_w3_re: [f32; 4],
+    s2_w3_im: [f32; 4],
+    s3_w1_re: [f32; 16],
+    s3_w1_im: [f32; 16],
+    s3_w2_re: [f32; 16],
+    s3_w2_im: [f32; 16],
+    s3_w3_re: [f32; 16],
+    s3_w3_im: [f32; 16],
+    half_step: [(f32, f32); 64],
+    ana_post: [(f32, f32); 64],
+    syn_demod: [(f32, f32); 64],
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+const PERM16: [usize; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
+fn qmf_fft_tables() -> &'static QmfFftTables {
+    static T: std::sync::OnceLock<QmfFftTables> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        use core::f64::consts::PI;
+        let mut inv_tw = [(0.0f32, 0.0f32); 64];
+        for (k, slot) in inv_tw.iter_mut().enumerate() {
+            let a = (2.0 * PI / 64.0) * (k as f64);
+            let (s, c) = a.sin_cos();
+            *slot = (c as f32, s as f32);
         }
-        u[n] = acc;
+        let mut s2_w1_re = [0.0f32; 4];
+        let mut s2_w1_im = [0.0f32; 4];
+        let mut s2_w2_re = [0.0f32; 4];
+        let mut s2_w2_im = [0.0f32; 4];
+        let mut s2_w3_re = [0.0f32; 4];
+        let mut s2_w3_im = [0.0f32; 4];
+        for k in 0..4 {
+            (s2_w1_re[k], s2_w1_im[k]) = inv_tw[k * 4];
+            (s2_w2_re[k], s2_w2_im[k]) = inv_tw[k * 8];
+            (s2_w3_re[k], s2_w3_im[k]) = inv_tw[k * 12];
+        }
+        let mut s3_w1_re = [0.0f32; 16];
+        let mut s3_w1_im = [0.0f32; 16];
+        let mut s3_w2_re = [0.0f32; 16];
+        let mut s3_w2_im = [0.0f32; 16];
+        let mut s3_w3_re = [0.0f32; 16];
+        let mut s3_w3_im = [0.0f32; 16];
+        for k in 0..16 {
+            (s3_w1_re[k], s3_w1_im[k]) = inv_tw[k];
+            (s3_w2_re[k], s3_w2_im[k]) = inv_tw[k * 2];
+            (s3_w3_re[k], s3_w3_im[k]) = inv_tw[k * 3];
+        }
+        let mut half_step = [(0.0f32, 0.0f32); 64];
+        for (n, slot) in half_step.iter_mut().enumerate() {
+            let a = (PI / 128.0) * (n as f64);
+            let (s, c) = a.sin_cos();
+            *slot = (c as f32, s as f32);
+        }
+        let mut ana_post = [(0.0f32, 0.0f32); 64];
+        let mut syn_demod = [(0.0f32, 0.0f32); 64];
+        let inv64 = 1.0 / 64.0;
+        for sb in 0..64 {
+            let s = sb as f64 + 0.5;
+            let (sa, ca) = (-(PI / 128.0) * s).sin_cos();
+            ana_post[sb] = (ca as f32, sa as f32);
+            let (ss, cs) = (-(255.0 * PI / 128.0) * s).sin_cos();
+            syn_demod[sb] = ((cs * inv64) as f32, (ss * inv64) as f32);
+        }
+        QmfFftTables {
+            inv_tw,
+            s2_w1_re,
+            s2_w1_im,
+            s2_w2_re,
+            s2_w2_im,
+            s2_w3_re,
+            s2_w3_im,
+            s3_w1_re,
+            s3_w1_im,
+            s3_w2_re,
+            s3_w2_im,
+            s3_w3_re,
+            s3_w3_im,
+            half_step,
+            ana_post,
+            syn_demod,
+        }
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline]
+unsafe fn fft64_inv_radix4_neon(
+    src_re: &[f32; 64],
+    src_im: &[f32; 64],
+    re: &mut [f32; 64],
+    im: &mut [f32; 64],
+    tables: &QmfFftTables,
+) {
+    use std::arch::aarch64::{
+        vaddq_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vreinterpretq_f32_f64,
+        vreinterpretq_f64_f32, vst1q_f32, vsubq_f32, vtrn1q_f32, vtrn2q_f32, vzip1q_f64,
+        vzip2q_f64,
+    };
+    unsafe {
+        let sr = src_re.as_ptr();
+        let si = src_im.as_ptr();
+        let dr = re.as_mut_ptr();
+        let di = im.as_mut_ptr();
+
+        for g in 0..4usize {
+            let rb = g * 4;
+            let ar = vld1q_f32(sr.add(rb));
+            let ai = vld1q_f32(si.add(rb));
+            let br = vld1q_f32(sr.add(rb + 16));
+            let bi = vld1q_f32(si.add(rb + 16));
+            let cr = vld1q_f32(sr.add(rb + 32));
+            let ci = vld1q_f32(si.add(rb + 32));
+            let dr0 = vld1q_f32(sr.add(rb + 48));
+            let di0 = vld1q_f32(si.add(rb + 48));
+
+            let s0r = vaddq_f32(ar, cr);
+            let s0i = vaddq_f32(ai, ci);
+            let s1r = vsubq_f32(ar, cr);
+            let s1i = vsubq_f32(ai, ci);
+            let s2r = vaddq_f32(br, dr0);
+            let s2i = vaddq_f32(bi, di0);
+            let s3r = vsubq_f32(br, dr0);
+            let s3i = vsubq_f32(bi, di0);
+
+            let y0r = vaddq_f32(s0r, s2r);
+            let y1r = vsubq_f32(s1r, s3i);
+            let y2r = vsubq_f32(s0r, s2r);
+            let y3r = vaddq_f32(s1r, s3i);
+
+            let t0 = vtrn1q_f32(y0r, y1r);
+            let t1 = vtrn2q_f32(y0r, y1r);
+            let t2 = vtrn1q_f32(y2r, y3r);
+            let t3 = vtrn2q_f32(y2r, y3r);
+            vst1q_f32(
+                dr.add(rb),
+                vreinterpretq_f32_f64(vzip1q_f64(
+                    vreinterpretq_f64_f32(t0),
+                    vreinterpretq_f64_f32(t2),
+                )),
+            );
+            vst1q_f32(
+                dr.add(16 + rb),
+                vreinterpretq_f32_f64(vzip1q_f64(
+                    vreinterpretq_f64_f32(t1),
+                    vreinterpretq_f64_f32(t3),
+                )),
+            );
+            vst1q_f32(
+                dr.add(32 + rb),
+                vreinterpretq_f32_f64(vzip2q_f64(
+                    vreinterpretq_f64_f32(t0),
+                    vreinterpretq_f64_f32(t2),
+                )),
+            );
+            vst1q_f32(
+                dr.add(48 + rb),
+                vreinterpretq_f32_f64(vzip2q_f64(
+                    vreinterpretq_f64_f32(t1),
+                    vreinterpretq_f64_f32(t3),
+                )),
+            );
+
+            let y0i = vaddq_f32(s0i, s2i);
+            let y1i = vaddq_f32(s1i, s3r);
+            let y2i = vsubq_f32(s0i, s2i);
+            let y3i = vsubq_f32(s1i, s3r);
+
+            let u0 = vtrn1q_f32(y0i, y1i);
+            let u1 = vtrn2q_f32(y0i, y1i);
+            let u2 = vtrn1q_f32(y2i, y3i);
+            let u3 = vtrn2q_f32(y2i, y3i);
+            vst1q_f32(
+                di.add(rb),
+                vreinterpretq_f32_f64(vzip1q_f64(
+                    vreinterpretq_f64_f32(u0),
+                    vreinterpretq_f64_f32(u2),
+                )),
+            );
+            vst1q_f32(
+                di.add(16 + rb),
+                vreinterpretq_f32_f64(vzip1q_f64(
+                    vreinterpretq_f64_f32(u1),
+                    vreinterpretq_f64_f32(u3),
+                )),
+            );
+            vst1q_f32(
+                di.add(32 + rb),
+                vreinterpretq_f32_f64(vzip2q_f64(
+                    vreinterpretq_f64_f32(u0),
+                    vreinterpretq_f64_f32(u2),
+                )),
+            );
+            vst1q_f32(
+                di.add(48 + rb),
+                vreinterpretq_f32_f64(vzip2q_f64(
+                    vreinterpretq_f64_f32(u1),
+                    vreinterpretq_f64_f32(u3),
+                )),
+            );
+        }
+
+        let w1r = vld1q_f32(tables.s2_w1_re.as_ptr());
+        let w1i = vld1q_f32(tables.s2_w1_im.as_ptr());
+        let w2r = vld1q_f32(tables.s2_w2_re.as_ptr());
+        let w2i = vld1q_f32(tables.s2_w2_im.as_ptr());
+        let w3r = vld1q_f32(tables.s2_w3_re.as_ptr());
+        let w3i = vld1q_f32(tables.s2_w3_im.as_ptr());
+        let mut base = 0usize;
+        while base < 64 {
+            let ar = vld1q_f32(dr.add(base));
+            let ai = vld1q_f32(di.add(base));
+            let r1 = vld1q_f32(dr.add(base + 4));
+            let im1 = vld1q_f32(di.add(base + 4));
+            let r2 = vld1q_f32(dr.add(base + 8));
+            let im2 = vld1q_f32(di.add(base + 8));
+            let r3 = vld1q_f32(dr.add(base + 12));
+            let im3 = vld1q_f32(di.add(base + 12));
+
+            let br = vfmsq_f32(vmulq_f32(r1, w1r), im1, w1i);
+            let bi = vfmaq_f32(vmulq_f32(r1, w1i), im1, w1r);
+            let cr = vfmsq_f32(vmulq_f32(r2, w2r), im2, w2i);
+            let ci = vfmaq_f32(vmulq_f32(r2, w2i), im2, w2r);
+            let dr0 = vfmsq_f32(vmulq_f32(r3, w3r), im3, w3i);
+            let di0 = vfmaq_f32(vmulq_f32(r3, w3i), im3, w3r);
+
+            let s0r = vaddq_f32(ar, cr);
+            let s0i = vaddq_f32(ai, ci);
+            let s1r = vsubq_f32(ar, cr);
+            let s1i = vsubq_f32(ai, ci);
+            let s2r = vaddq_f32(br, dr0);
+            let s2i = vaddq_f32(bi, di0);
+            let s3r = vsubq_f32(br, dr0);
+            let s3i = vsubq_f32(bi, di0);
+
+            vst1q_f32(dr.add(base), vaddq_f32(s0r, s2r));
+            vst1q_f32(di.add(base), vaddq_f32(s0i, s2i));
+            vst1q_f32(dr.add(base + 4), vsubq_f32(s1r, s3i));
+            vst1q_f32(di.add(base + 4), vaddq_f32(s1i, s3r));
+            vst1q_f32(dr.add(base + 8), vsubq_f32(s0r, s2r));
+            vst1q_f32(di.add(base + 8), vsubq_f32(s0i, s2i));
+            vst1q_f32(dr.add(base + 12), vaddq_f32(s1r, s3i));
+            vst1q_f32(di.add(base + 12), vsubq_f32(s1i, s3r));
+            base += 16;
+        }
+
+        let mut k = 0usize;
+        while k < 16 {
+            let w1r = vld1q_f32(tables.s3_w1_re.as_ptr().add(k));
+            let w1i = vld1q_f32(tables.s3_w1_im.as_ptr().add(k));
+            let w2r = vld1q_f32(tables.s3_w2_re.as_ptr().add(k));
+            let w2i = vld1q_f32(tables.s3_w2_im.as_ptr().add(k));
+            let w3r = vld1q_f32(tables.s3_w3_re.as_ptr().add(k));
+            let w3i = vld1q_f32(tables.s3_w3_im.as_ptr().add(k));
+
+            let ar = vld1q_f32(dr.add(k));
+            let ai = vld1q_f32(di.add(k));
+            let r1 = vld1q_f32(dr.add(k + 16));
+            let im1 = vld1q_f32(di.add(k + 16));
+            let r2 = vld1q_f32(dr.add(k + 32));
+            let im2 = vld1q_f32(di.add(k + 32));
+            let r3 = vld1q_f32(dr.add(k + 48));
+            let im3 = vld1q_f32(di.add(k + 48));
+
+            let br = vfmsq_f32(vmulq_f32(r1, w1r), im1, w1i);
+            let bi = vfmaq_f32(vmulq_f32(r1, w1i), im1, w1r);
+            let cr = vfmsq_f32(vmulq_f32(r2, w2r), im2, w2i);
+            let ci = vfmaq_f32(vmulq_f32(r2, w2i), im2, w2r);
+            let dr0 = vfmsq_f32(vmulq_f32(r3, w3r), im3, w3i);
+            let di0 = vfmaq_f32(vmulq_f32(r3, w3i), im3, w3r);
+
+            let s0r = vaddq_f32(ar, cr);
+            let s0i = vaddq_f32(ai, ci);
+            let s1r = vsubq_f32(ar, cr);
+            let s1i = vsubq_f32(ai, ci);
+            let s2r = vaddq_f32(br, dr0);
+            let s2i = vaddq_f32(bi, di0);
+            let s3r = vsubq_f32(br, dr0);
+            let s3i = vsubq_f32(bi, di0);
+
+            vst1q_f32(dr.add(k), vaddq_f32(s0r, s2r));
+            vst1q_f32(di.add(k), vaddq_f32(s0i, s2i));
+            vst1q_f32(dr.add(k + 16), vsubq_f32(s1r, s3i));
+            vst1q_f32(di.add(k + 16), vaddq_f32(s1i, s3r));
+            vst1q_f32(dr.add(k + 32), vsubq_f32(s0r, s2r));
+            vst1q_f32(di.add(k + 32), vsubq_f32(s0i, s2i));
+            vst1q_f32(dr.add(k + 48), vaddq_f32(s1r, s3i));
+            vst1q_f32(di.add(k + 48), vsubq_f32(s1i, s3r));
+            k += 4;
+        }
     }
-    // Q[sb][ts] = sum_{n=0..128} u[n] * exp(j * pi/128 * (sb+0.5) * (2n-1))
-    // (the n=0 branch in Pseudocode 65 collapses to (2*0 - 1) = -1 which is
-    // identical to the general formula).
-    let t = analysis_phases();
-    let mut out = [(0.0f32, 0.0f32); NUM_QMF_SUBBANDS];
-    for (sb, slot) in out.iter_mut().enumerate() {
-        let row = &t[sb * 128..(sb + 1) * 128];
-        let mut re = 0.0f64;
-        let mut im = 0.0f64;
-        for (un, (c, s)) in u.iter().zip(row) {
-            re += un * c;
-            im += un * s;
+}
+
+#[inline]
+fn fft64_inv_radix4(
+    src_re: &[f32; 64],
+    src_im: &[f32; 64],
+    re: &mut [f32; 64],
+    im: &mut [f32; 64],
+    tables: &QmfFftTables,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[allow(unsafe_code)]
+        unsafe {
+            fft64_inv_radix4_neon(src_re, src_im, re, im, tables);
         }
-        *slot = (re as f32, im as f32);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let tw = &tables.inv_tw;
+        for m in 0..16 {
+            let r = PERM16[m];
+            let (ar, ai) = (src_re[r], src_im[r]);
+            let (br, bi) = (src_re[r + 16], src_im[r + 16]);
+            let (cr, ci) = (src_re[r + 32], src_im[r + 32]);
+            let (dr, di) = (src_re[r + 48], src_im[r + 48]);
+            let (s0r, s0i) = (ar + cr, ai + ci);
+            let (s1r, s1i) = (ar - cr, ai - ci);
+            let (s2r, s2i) = (br + dr, bi + di);
+            let (s3r, s3i) = (br - dr, bi - di);
+            let base = m * 4;
+            re[base] = s0r + s2r;
+            im[base] = s0i + s2i;
+            re[base + 1] = s1r - s3i;
+            im[base + 1] = s1i + s3r;
+            re[base + 2] = s0r - s2r;
+            im[base + 2] = s0i - s2i;
+            re[base + 3] = s1r + s3i;
+            im[base + 3] = s1i - s3r;
+        }
+        let mut base = 0usize;
+        while base < 64 {
+            let (ar, ai) = (re[base], im[base]);
+            let (br, bi) = (re[base + 4], im[base + 4]);
+            let (cr, ci) = (re[base + 8], im[base + 8]);
+            let (dr, di) = (re[base + 12], im[base + 12]);
+            let (s0r, s0i) = (ar + cr, ai + ci);
+            let (s1r, s1i) = (ar - cr, ai - ci);
+            let (s2r, s2i) = (br + dr, bi + di);
+            let (s3r, s3i) = (br - dr, bi - di);
+            re[base] = s0r + s2r;
+            im[base] = s0i + s2i;
+            re[base + 4] = s1r - s3i;
+            im[base + 4] = s1i + s3r;
+            re[base + 8] = s0r - s2r;
+            im[base + 8] = s0i - s2i;
+            re[base + 12] = s1r + s3i;
+            im[base + 12] = s1i - s3r;
+            for k in 1..4 {
+                let (w1r, w1i) = tw[k * 4];
+                let (w2r, w2i) = tw[k * 8];
+                let (w3r, w3i) = tw[k * 12];
+                let i0 = base + k;
+                let i1 = i0 + 4;
+                let i2 = i0 + 8;
+                let i3 = i0 + 12;
+                let (ar, ai) = (re[i0], im[i0]);
+                let (r1, im1) = (re[i1], im[i1]);
+                let (br, bi) = (r1 * w1r - im1 * w1i, r1 * w1i + im1 * w1r);
+                let (r2, im2) = (re[i2], im[i2]);
+                let (cr, ci) = (r2 * w2r - im2 * w2i, r2 * w2i + im2 * w2r);
+                let (r3, im3) = (re[i3], im[i3]);
+                let (dr, di) = (r3 * w3r - im3 * w3i, r3 * w3i + im3 * w3r);
+                let (s0r, s0i) = (ar + cr, ai + ci);
+                let (s1r, s1i) = (ar - cr, ai - ci);
+                let (s2r, s2i) = (br + dr, bi + di);
+                let (s3r, s3i) = (br - dr, bi - di);
+                re[i0] = s0r + s2r;
+                im[i0] = s0i + s2i;
+                re[i1] = s1r - s3i;
+                im[i1] = s1i + s3r;
+                re[i2] = s0r - s2r;
+                im[i2] = s0i - s2i;
+                re[i3] = s1r + s3i;
+                im[i3] = s1i - s3r;
+            }
+            base += 16;
+        }
+        {
+            let (ar, ai) = (re[0], im[0]);
+            let (br, bi) = (re[16], im[16]);
+            let (cr, ci) = (re[32], im[32]);
+            let (dr, di) = (re[48], im[48]);
+            let (s0r, s0i) = (ar + cr, ai + ci);
+            let (s1r, s1i) = (ar - cr, ai - ci);
+            let (s2r, s2i) = (br + dr, bi + di);
+            let (s3r, s3i) = (br - dr, bi - di);
+            re[0] = s0r + s2r;
+            im[0] = s0i + s2i;
+            re[16] = s1r - s3i;
+            im[16] = s1i + s3r;
+            re[32] = s0r - s2r;
+            im[32] = s0i - s2i;
+            re[48] = s1r + s3i;
+            im[48] = s1i - s3r;
+        }
+        for k in 1..16 {
+            let (w1r, w1i) = tw[k];
+            let (w2r, w2i) = tw[k * 2];
+            let (w3r, w3i) = tw[k * 3];
+            let (ar, ai) = (re[k], im[k]);
+            let (r1, im1) = (re[k + 16], im[k + 16]);
+            let (br, bi) = (r1 * w1r - im1 * w1i, r1 * w1i + im1 * w1r);
+            let (r2, im2) = (re[k + 32], im[k + 32]);
+            let (cr, ci) = (r2 * w2r - im2 * w2i, r2 * w2i + im2 * w2r);
+            let (r3, im3) = (re[k + 48], im[k + 48]);
+            let (dr, di) = (r3 * w3r - im3 * w3i, r3 * w3i + im3 * w3r);
+            let (s0r, s0i) = (ar + cr, ai + ci);
+            let (s1r, s1i) = (ar - cr, ai - ci);
+            let (s2r, s2i) = (br + dr, bi + di);
+            let (s3r, s3i) = (br - dr, bi - di);
+            re[k] = s0r + s2r;
+            im[k] = s0i + s2i;
+            re[k + 16] = s1r - s3i;
+            im[k + 16] = s1i + s3r;
+            re[k + 32] = s0r - s2r;
+            im[k + 32] = s0i - s2i;
+            re[k + 48] = s1r + s3i;
+            im[k + 48] = s1i - s3r;
+        }
+    }
+}
+
+fn qmf_analysis_from_u_soa(
+    u_lo: &[f32; 64],
+    u_hi: &[f32; 64],
+    out_re: &mut [f32; NUM_QMF_SUBBANDS],
+    out_im: &mut [f32; NUM_QMF_SUBBANDS],
+) {
+    let tables = qmf_fft_tables();
+    let mut in_re = [0.0f32; 64];
+    let mut in_im = [0.0f32; 64];
+    for n in 0..64 {
+        let (c, s) = tables.half_step[n];
+        let a = u_lo[n];
+        let b = u_hi[n];
+        in_re[n] = a * c - b * s;
+        in_im[n] = a * s + b * c;
+    }
+    let mut re = [0.0f32; 64];
+    let mut im = [0.0f32; 64];
+    fft64_inv_radix4(&in_re, &in_im, &mut re, &mut im, tables);
+    for k in 0..32 {
+        let sb0 = 2 * k;
+        let (pc0, ps0) = tables.ana_post[sb0];
+        let (r0, i0) = (re[k], im[k]);
+        out_re[sb0] = r0 * pc0 - i0 * ps0;
+        out_im[sb0] = r0 * ps0 + i0 * pc0;
+        let sb1 = sb0 + 1;
+        let (pc1, ps1) = tables.ana_post[sb1];
+        let (r1, i1) = (re[63 - k], -im[63 - k]);
+        out_re[sb1] = r1 * pc1 - i1 * ps1;
+        out_im[sb1] = r1 * ps1 + i1 * pc1;
+    }
+}
+
+fn qmf_synthesis_modulate_soa(
+    q_re: &[f32; NUM_QMF_SUBBANDS],
+    q_im: &[f32; NUM_QMF_SUBBANDS],
+    out_lo: &mut [f32; 64],
+    out_hi: &mut [f32; 64],
+) {
+    let tables = qmf_fft_tables();
+    let mut in_re = [0.0f32; 64];
+    let mut in_im = [0.0f32; 64];
+    for k in 0..32 {
+        let sb0 = 2 * k;
+        let (d0c, d0s) = tables.syn_demod[sb0];
+        let (qr0, qi0) = (q_re[sb0], q_im[sb0]);
+        in_re[k] = qr0 * d0c - qi0 * d0s;
+        in_im[k] = qr0 * d0s + qi0 * d0c;
+        let sb1 = sb0 + 1;
+        let (d1c, d1s) = tables.syn_demod[sb1];
+        let (qr1, qi1) = (q_re[sb1], q_im[sb1]);
+        in_re[63 - k] = qr1 * d1c - qi1 * d1s;
+        in_im[63 - k] = -(qr1 * d1s + qi1 * d1c);
+    }
+    let mut re = [0.0f32; 64];
+    let mut im = [0.0f32; 64];
+    fft64_inv_radix4(&in_re, &in_im, &mut re, &mut im, tables);
+    for n in 0..64 {
+        let (c, s) = tables.half_step[n];
+        let (r, i) = (re[n], im[n]);
+        out_lo[n] = r * c - i * s;
+        out_hi[n] = -(r * s + i * c);
+    }
+}
+
+pub fn qmf_analysis_slot(qmf_filt: &[f32; NUM_QMF_WIN_COEF]) -> [(f32, f32); NUM_QMF_SUBBANDS] {
+    let mut u_lo = [0.0f32; 64];
+    let mut u_hi = [0.0f32; 64];
+    for n in 0..64 {
+        u_lo[n] = qmf_filt[n] * QWIN[n]
+            + qmf_filt[n + 128] * QWIN[n + 128]
+            + qmf_filt[n + 256] * QWIN[n + 256]
+            + qmf_filt[n + 384] * QWIN[n + 384]
+            + qmf_filt[n + 512] * QWIN[n + 512];
+        u_hi[n] = qmf_filt[n + 64] * QWIN[n + 64]
+            + qmf_filt[n + 192] * QWIN[n + 192]
+            + qmf_filt[n + 320] * QWIN[n + 320]
+            + qmf_filt[n + 448] * QWIN[n + 448]
+            + qmf_filt[n + 576] * QWIN[n + 576];
+    }
+    let mut out_re = [0.0f32; NUM_QMF_SUBBANDS];
+    let mut out_im = [0.0f32; NUM_QMF_SUBBANDS];
+    qmf_analysis_from_u_soa(&u_lo, &u_hi, &mut out_re, &mut out_im);
+    let mut out = [(0.0f32, 0.0f32); NUM_QMF_SUBBANDS];
+    for sb in 0..NUM_QMF_SUBBANDS {
+        out[sb] = (out_re[sb], out_im[sb]);
     }
     out
 }
 
-/// `(cos φ, sin φ)` of the Pseudocode 65 analysis modulation,
-/// `φ = π/128 · (sb + ½) · (2n − 1)`, row-major by subband — computed
-/// once (the per-slot loops evaluated the same 16 384 values every
-/// time).
-fn analysis_phases() -> &'static [(f64, f64)] {
-    static T: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        use core::f64::consts::PI;
-        let mut t = Vec::with_capacity(NUM_QMF_SUBBANDS * 128);
-        for sb in 0..NUM_QMF_SUBBANDS {
-            for n in 0..128 {
-                let phase = PI / 128.0 * (sb as f64 + 0.5) * ((2 * n) as f64 - 1.0);
-                t.push((phase.cos(), phase.sin()));
-            }
-        }
-        t
-    })
-}
-
-/// `(cos φ, sin φ)` of the Pseudocode 66 synthesis modulation,
-/// `φ = π/128 · (sb + ½) · (2n − 255)`, row-major by tap `n`.
-fn synthesis_phases() -> &'static [(f64, f64)] {
-    static T: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        use core::f64::consts::PI;
-        let mut t = Vec::with_capacity(128 * NUM_QMF_SUBBANDS);
-        for n in 0..128 {
-            for sb in 0..NUM_QMF_SUBBANDS {
-                let phi = PI / 128.0 * (sb as f64 + 0.5) * ((2 * n) as f64 - 255.0);
-                t.push((phi.cos(), phi.sin()));
-            }
-        }
-        t
-    })
-}
-
-/// One-slot QMF synthesis transform per ETSI TS 103 190-1 §5.7.4.2
-/// (Pseudocode 66). Given the current 64-value complex subband column
-/// and the 1 280-sample synthesis delay line `qsyn_filt` (the caller
-/// has already shifted the line by 128 and injected the newly
-/// modulated samples into positions 0..128), reconstruct the window
-/// vector `g` (640 samples via the folded tap layout) and produce 64
-/// PCM output samples.
-///
-/// The multi-slot caller ([`QmfSynthesisBank`]) is responsible for the
-/// shift-by-128 and per-slot `qsyn_filt[0..128]` modulation step; this
-/// function handles only the steps that touch `g`, the window
-/// multiply and the 64-way tap sum.
 fn qmf_synthesis_tap_sum(qsyn_filt: &[f64; 1280]) -> [f32; NUM_QMF_SUBBANDS] {
-    // Fold qsyn_filt into g[] (640 samples) using the spec's 2-by-128
-    // stride layout:
-    //
-    //   g[128*n + sb]      = qsyn_filt[256*n + sb]
-    //   g[128*n + 64 + sb] = qsyn_filt[256*n + 192 + sb]
-    //
-    // for n in 0..5 and sb in 0..64. 5 * 128 = 640 samples total.
-    let mut g = [0.0f64; 640];
+    let mut acc = [0.0f64; NUM_QMF_SUBBANDS];
     for n in 0..5 {
-        for sb in 0..64 {
-            g[128 * n + sb] = qsyn_filt[256 * n + sb];
-            g[128 * n + 64 + sb] = qsyn_filt[256 * n + 192 + sb];
+        let even = &qsyn_filt[256 * n..256 * n + 64];
+        let odd = &qsyn_filt[256 * n + 192..256 * n + 256];
+        let w_even = &QWIN[128 * n..128 * n + 64];
+        let w_odd = &QWIN[128 * n + 64..128 * n + 128];
+        for sb in 0..NUM_QMF_SUBBANDS {
+            acc[sb] += even[sb] * (w_even[sb] as f64) + odd[sb] * (w_odd[sb] as f64);
         }
     }
-    // w[n] = g[n] * QWIN[n], then pcm[sb] = sum_{k=0..10} w[64*k + sb].
     let mut pcm = [0.0f32; NUM_QMF_SUBBANDS];
     for sb in 0..NUM_QMF_SUBBANDS {
-        let mut acc = 0.0f64;
-        for k in 0..10 {
-            let idx = 64 * k + sb;
-            acc += g[idx] * (QWIN[idx] as f64);
-        }
-        pcm[sb] = acc as f32;
+        pcm[sb] = acc[sb] as f32;
     }
     pcm
 }
 
-/// One-slot forward QMF synthesis transform per ETSI TS 103 190-1
-/// §5.7.4.2 (Pseudocode 66). Convenience path for single-slot use —
-/// usually you'll want [`QmfSynthesisBank::process_slot`] which
-/// maintains the shared filter state across frames.
-///
-/// `q[sb]` is the complex QMF subband column for this slot, laid out
-/// as `(re, im)` pairs indexed by subband `sb ∈ 0..64`.
 pub fn qmf_synthesis_slot(
     qsyn_filt: &mut [f64; 1280],
     q: &[(f32, f32); NUM_QMF_SUBBANDS],
 ) -> [f32; NUM_QMF_SUBBANDS] {
-    // Shift the delay line by 128.
     qsyn_filt.copy_within(0..1280 - 128, 128);
-    // Modulate the new 128 taps from the Q[sb][ts] column.
-    //   qsyn_filt[n] = sum_{sb=0..64} real( Q[sb][ts]/64 * exp(j*phi) )
-    // with phi = (pi/128) * (sb + 0.5) * (2n - 255).
-    let mut scaled = [(0.0f64, 0.0f64); NUM_QMF_SUBBANDS];
-    for (d, &(re, im)) in scaled.iter_mut().zip(q.iter()) {
-        *d = ((re as f64) / 64.0, (im as f64) / 64.0);
+    let mut q_re = [0.0f32; NUM_QMF_SUBBANDS];
+    let mut q_im = [0.0f32; NUM_QMF_SUBBANDS];
+    for sb in 0..NUM_QMF_SUBBANDS {
+        q_re[sb] = q[sb].0;
+        q_im[sb] = q[sb].1;
     }
-    let t = synthesis_phases();
-    for (n, tap) in qsyn_filt.iter_mut().take(128).enumerate() {
-        let row = &t[n * NUM_QMF_SUBBANDS..(n + 1) * NUM_QMF_SUBBANDS];
-        let mut acc = 0.0f64;
-        for ((re, im), (c, sn)) in scaled.iter().zip(row) {
-            // Re{ (re + j*im) * (cos(phi) + j*sin(phi)) }
-            //   = re * cos(phi) - im * sin(phi)
-            acc += re * c - im * sn;
-        }
-        *tap = acc;
+    let mut lo = [0.0f32; 64];
+    let mut hi = [0.0f32; 64];
+    qmf_synthesis_modulate_soa(&q_re, &q_im, &mut lo, &mut hi);
+    for n in 0..64 {
+        qsyn_filt[n] = lo[n] as f64;
+        qsyn_filt[n + 64] = hi[n] as f64;
     }
     qmf_synthesis_tap_sum(qsyn_filt)
 }
 
-/// Multi-slot QMF analysis filter bank.
-///
-/// Wraps the per-slot [`qmf_analysis_slot`] primitive with the
-/// circular delay-line maintenance from Pseudocode 65:
-///
-/// * `qmf_filt[0..640]` carries the current delay line (stored in
-///   "reversed" order — position 0 holds the newest sample, position
-///   639 the oldest).
-/// * Each call to [`process_slot`](Self::process_slot) first shifts
-///   the delay line by 64 (positions 64..640 move up by 64) and then
-///   writes the 64 new PCM samples into positions 0..64 in reverse
-///   order, matching `qmf_filt[sb] = pcm[ts*64 + 63 - sb]`.
-/// * After the shift+feed, the 64 complex QMF subband samples are
-///   computed via the shared core routine.
 #[derive(Debug, Clone)]
 pub struct QmfAnalysisBank {
-    qmf_filt: [f32; NUM_QMF_WIN_COEF],
+    ring: [[f32; NUM_QMF_SUBBANDS]; 10],
+    head: usize,
 }
 
 impl Default for QmfAnalysisBank {
@@ -392,35 +799,73 @@ impl Default for QmfAnalysisBank {
 impl QmfAnalysisBank {
     pub const fn new() -> Self {
         Self {
-            qmf_filt: [0.0; NUM_QMF_WIN_COEF],
+            ring: [[0.0; NUM_QMF_SUBBANDS]; 10],
+            head: 0,
         }
     }
 
-    /// Consume one slot's worth of 64 PCM samples and emit the 64
-    /// complex subband values for that slot.
+    pub(crate) fn process_slot_soa(
+        &mut self,
+        pcm: &[f32; NUM_QMF_SUBBANDS],
+        out_re: &mut [f32; NUM_QMF_SUBBANDS],
+        out_im: &mut [f32; NUM_QMF_SUBBANDS],
+    ) {
+        let i0 = if self.head == 0 { 9 } else { self.head - 1 };
+        self.head = i0;
+        let dst = &mut self.ring[i0];
+        for sb in 0..NUM_QMF_SUBBANDS {
+            dst[sb] = pcm[63 - sb];
+        }
+        let i1 = if i0 == 9 { 0 } else { i0 + 1 };
+        let i2 = if i1 == 9 { 0 } else { i1 + 1 };
+        let i3 = if i2 == 9 { 0 } else { i2 + 1 };
+        let i4 = if i3 == 9 { 0 } else { i3 + 1 };
+        let i5 = if i4 == 9 { 0 } else { i4 + 1 };
+        let i6 = if i5 == 9 { 0 } else { i5 + 1 };
+        let i7 = if i6 == 9 { 0 } else { i6 + 1 };
+        let i8 = if i7 == 9 { 0 } else { i7 + 1 };
+        let i9 = if i8 == 9 { 0 } else { i8 + 1 };
+        let r0 = &self.ring[i0];
+        let r1 = &self.ring[i1];
+        let r2 = &self.ring[i2];
+        let r3 = &self.ring[i3];
+        let r4 = &self.ring[i4];
+        let r5 = &self.ring[i5];
+        let r6 = &self.ring[i6];
+        let r7 = &self.ring[i7];
+        let r8 = &self.ring[i8];
+        let r9 = &self.ring[i9];
+        let mut u_lo = [0.0f32; 64];
+        let mut u_hi = [0.0f32; 64];
+        for m in 0..64 {
+            u_lo[m] = r0[m] * QWIN[m]
+                + r2[m] * QWIN[128 + m]
+                + r4[m] * QWIN[256 + m]
+                + r6[m] * QWIN[384 + m]
+                + r8[m] * QWIN[512 + m];
+            u_hi[m] = r1[m] * QWIN[64 + m]
+                + r3[m] * QWIN[192 + m]
+                + r5[m] * QWIN[320 + m]
+                + r7[m] * QWIN[448 + m]
+                + r9[m] * QWIN[576 + m];
+        }
+        qmf_analysis_from_u_soa(&u_lo, &u_hi, out_re, out_im);
+    }
+
     pub fn process_slot(
         &mut self,
         pcm: &[f32; NUM_QMF_SUBBANDS],
     ) -> [(f32, f32); NUM_QMF_SUBBANDS] {
-        // Shift the delay line by 64 positions (positions 639..=64
-        // receive the old contents of positions 575..=0).
-        for sb in (64..NUM_QMF_WIN_COEF).rev() {
-            self.qmf_filt[sb] = self.qmf_filt[sb - 64];
+        let mut out_re = [0.0f32; NUM_QMF_SUBBANDS];
+        let mut out_im = [0.0f32; NUM_QMF_SUBBANDS];
+        self.process_slot_soa(pcm, &mut out_re, &mut out_im);
+        let mut out = [(0.0f32, 0.0f32); NUM_QMF_SUBBANDS];
+        for sb in 0..NUM_QMF_SUBBANDS {
+            out[sb] = (out_re[sb], out_im[sb]);
         }
-        // Feed the 64 new samples into positions 0..64 in reversed
-        // order (the newest sample in the current slot, pcm[63], ends
-        // up at qmf_filt[0]).
-        for sb in 0..64 {
-            // Pseudocode 65: for (sb = 63; sb >= 0; sb--)
-            //   qmf_filt[sb] = pcm[ts*64 + 63 - sb];
-            self.qmf_filt[sb] = pcm[63 - sb];
-        }
-        qmf_analysis_slot(&self.qmf_filt)
+        out
     }
 
-    /// Process a block of `n_slots` QMF time slots. `pcm` must contain
-    /// exactly `64 * n_slots` PCM samples; the returned matrix is
-    /// `n_slots` rows × 64 columns of complex `(re, im)` pairs.
     pub fn process_block(&mut self, pcm: &[f32]) -> Vec<[(f32, f32); NUM_QMF_SUBBANDS]> {
         assert_eq!(
             pcm.len() % NUM_QMF_SUBBANDS,
@@ -429,24 +874,19 @@ impl QmfAnalysisBank {
         );
         let n_slots = pcm.len() / NUM_QMF_SUBBANDS;
         let mut out = Vec::with_capacity(n_slots);
-        let mut slot = [0.0f32; NUM_QMF_SUBBANDS];
-        for ts in 0..n_slots {
-            let base = ts * NUM_QMF_SUBBANDS;
-            slot.copy_from_slice(&pcm[base..base + NUM_QMF_SUBBANDS]);
-            out.push(self.process_slot(&slot));
+        for chunk in pcm.chunks_exact(NUM_QMF_SUBBANDS) {
+            let slot: &[f32; NUM_QMF_SUBBANDS] = chunk.try_into().unwrap();
+            out.push(self.process_slot(slot));
         }
         out
     }
 }
 
-/// Multi-slot QMF synthesis filter bank.
-///
-/// Wraps [`qmf_synthesis_slot`] with the 1 280-sample circular delay
-/// line (`qsyn_filt`) whose shift-by-128 + tap-sum layout is the
-/// inverse of the analysis bank.
 #[derive(Debug, Clone)]
 pub struct QmfSynthesisBank {
-    qsyn_filt: [f64; 1280],
+    ring_lo: [[f32; NUM_QMF_SUBBANDS]; 10],
+    ring_hi: [[f32; NUM_QMF_SUBBANDS]; 10],
+    head: usize,
 }
 
 impl Default for QmfSynthesisBank {
@@ -458,19 +898,65 @@ impl Default for QmfSynthesisBank {
 impl QmfSynthesisBank {
     pub const fn new() -> Self {
         Self {
-            qsyn_filt: [0.0; 1280],
+            ring_lo: [[0.0; NUM_QMF_SUBBANDS]; 10],
+            ring_hi: [[0.0; NUM_QMF_SUBBANDS]; 10],
+            head: 0,
         }
     }
 
-    /// Consume the 64-sample complex subband column for this slot and
-    /// emit 64 PCM samples.
-    pub fn process_slot(&mut self, q: &[(f32, f32); NUM_QMF_SUBBANDS]) -> [f32; NUM_QMF_SUBBANDS] {
-        qmf_synthesis_slot(&mut self.qsyn_filt, q)
+    pub(crate) fn process_slot_soa(
+        &mut self,
+        q_re: &[f32; NUM_QMF_SUBBANDS],
+        q_im: &[f32; NUM_QMF_SUBBANDS],
+    ) -> [f32; NUM_QMF_SUBBANDS] {
+        let i0 = if self.head == 0 { 9 } else { self.head - 1 };
+        self.head = i0;
+        qmf_synthesis_modulate_soa(q_re, q_im, &mut self.ring_lo[i0], &mut self.ring_hi[i0]);
+        let i1 = if i0 == 9 { 0 } else { i0 + 1 };
+        let i2 = if i1 == 9 { 0 } else { i1 + 1 };
+        let i3 = if i2 == 9 { 0 } else { i2 + 1 };
+        let i4 = if i3 == 9 { 0 } else { i3 + 1 };
+        let i5 = if i4 == 9 { 0 } else { i4 + 1 };
+        let i6 = if i5 == 9 { 0 } else { i5 + 1 };
+        let i7 = if i6 == 9 { 0 } else { i6 + 1 };
+        let i8 = if i7 == 9 { 0 } else { i7 + 1 };
+        let i9 = if i8 == 9 { 0 } else { i8 + 1 };
+        let r0 = &self.ring_lo[i0];
+        let r1 = &self.ring_hi[i1];
+        let r2 = &self.ring_lo[i2];
+        let r3 = &self.ring_hi[i3];
+        let r4 = &self.ring_lo[i4];
+        let r5 = &self.ring_hi[i5];
+        let r6 = &self.ring_lo[i6];
+        let r7 = &self.ring_hi[i7];
+        let r8 = &self.ring_lo[i8];
+        let r9 = &self.ring_hi[i9];
+        let mut pcm = [0.0f32; NUM_QMF_SUBBANDS];
+        for sb in 0..NUM_QMF_SUBBANDS {
+            pcm[sb] = r0[sb] * QWIN[sb]
+                + r1[sb] * QWIN[64 + sb]
+                + r2[sb] * QWIN[128 + sb]
+                + r3[sb] * QWIN[192 + sb]
+                + r4[sb] * QWIN[256 + sb]
+                + r5[sb] * QWIN[320 + sb]
+                + r6[sb] * QWIN[384 + sb]
+                + r7[sb] * QWIN[448 + sb]
+                + r8[sb] * QWIN[512 + sb]
+                + r9[sb] * QWIN[576 + sb];
+        }
+        pcm
     }
 
-    /// Process a block of `n_slots` QMF time slots. Inverse of
-    /// [`QmfAnalysisBank::process_block`] — returns `64 * n_slots` PCM
-    /// samples.
+    pub fn process_slot(&mut self, q: &[(f32, f32); NUM_QMF_SUBBANDS]) -> [f32; NUM_QMF_SUBBANDS] {
+        let mut q_re = [0.0f32; NUM_QMF_SUBBANDS];
+        let mut q_im = [0.0f32; NUM_QMF_SUBBANDS];
+        for sb in 0..NUM_QMF_SUBBANDS {
+            q_re[sb] = q[sb].0;
+            q_im[sb] = q[sb].1;
+        }
+        self.process_slot_soa(&q_re, &q_im)
+    }
+
     pub fn process_block(&mut self, q_slots: &[[(f32, f32); NUM_QMF_SUBBANDS]]) -> Vec<f32> {
         let mut out = Vec::with_capacity(q_slots.len() * NUM_QMF_SUBBANDS);
         for slot in q_slots {

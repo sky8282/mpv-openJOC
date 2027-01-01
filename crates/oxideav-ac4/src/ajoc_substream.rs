@@ -794,6 +794,11 @@ pub struct AjocSubstreamDecoder {
     dmx_de_cfg: Option<(u32, u32)>,
     dmx_de_coeff: Vec<Vec<f64>>,
     h_m_prev: Vec<Vec<f64>>,
+    imdct_scratch: Vec<f32>,
+    x_re: Vec<[f32; crate::qmf::NUM_QMF_SUBBANDS]>,
+    x_im: Vec<[f32; crate::qmf::NUM_QMF_SUBBANDS]>,
+    z_re: Vec<[f32; crate::qmf::NUM_QMF_SUBBANDS]>,
+    z_im: Vec<[f32; crate::qmf::NUM_QMF_SUBBANDS]>,
 }
 
 impl AjocSubstreamDecoder {
@@ -823,6 +828,11 @@ impl AjocSubstreamDecoder {
             dmx_de_cfg: None,
             dmx_de_coeff: Vec::new(),
             h_m_prev: Vec::new(),
+            imdct_scratch: Vec::new(),
+            x_re: Vec::new(),
+            x_im: Vec::new(),
+            z_re: Vec::new(),
+            z_im: Vec::new(),
         }
     }
 
@@ -879,22 +889,32 @@ impl AjocSubstreamDecoder {
         while self.overlap.len() <= ch {
             self.overlap.push(crate::mdct::BlockOverlap::new());
         }
-        let blocks = ti
+        let mut out = Vec::with_capacity(n);
+        if let Some(blocks) = ti
             .and_then(|t| t.windows(n as u32))
             .filter(|b| b.len() > 1 && b.iter().sum::<usize>() == n)
-            .unwrap_or_else(|| vec![n]);
-        let mut out = Vec::with_capacity(n);
-        let mut pos = 0usize;
-        let mut x = Vec::new();
-        for &len in &blocks {
-            x.clear();
-            x.resize(len, 0.0f32);
-            if pos < scaled.len() {
-                let copy = (scaled.len() - pos).min(len);
-                x[..copy].copy_from_slice(&scaled[pos..pos + copy]);
+        {
+            let mut pos = 0usize;
+            for &len in &blocks {
+                self.imdct_scratch.clear();
+                self.imdct_scratch.resize(len, 0.0f32);
+                if pos < scaled.len() {
+                    let copy = (scaled.len() - pos).min(len);
+                    self.imdct_scratch[..copy].copy_from_slice(&scaled[pos..pos + copy]);
+                }
+                pos += len;
+                let y = crate::mdct::imdct(&self.imdct_scratch);
+                self.overlap[ch].block(&y, n, &mut out);
             }
-            pos += len;
-            let y = crate::mdct::imdct(&x);
+        } else if scaled.len() == n {
+            let y = crate::mdct::imdct(scaled);
+            self.overlap[ch].block(&y, n, &mut out);
+        } else {
+            self.imdct_scratch.clear();
+            self.imdct_scratch.resize(n, 0.0f32);
+            let copy = scaled.len().min(n);
+            self.imdct_scratch[..copy].copy_from_slice(&scaled[..copy]);
+            let y = crate::mdct::imdct(&self.imdct_scratch);
             self.overlap[ch].block(&y, n, &mut out);
         }
         out
@@ -925,32 +945,34 @@ impl AjocSubstreamDecoder {
         let (lfe_pcm, pcm_dmx, ext) = self.decode_dmx_stage(ajoc, frame_len_base)?;
         let num_sb = crate::qmf::NUM_QMF_SUBBANDS;
         let num_ts = n / num_sb;
-        let mut x = vec![vec![vec![(0.0f64, 0.0f64); self.num_dmx]; num_sb]; num_ts];
-        // Phase C: scatter into x[ts][sb][ch] (plain QMF analysis for
-        // channels without a usable extension). The extension chain
-        // runs at the A-SPX integer-PCM anchor scale
-        // (`ASPX_QMF_PCM_SCALE`); the scatter removes it so extended
-        // and plain channels enter the reconstruction in the same
-        // domain.
-        let inv_scale = 1.0f64 / crate::aspx::ASPX_QMF_PCM_SCALE as f64;
+        let x_len = self.num_dmx * num_ts;
+        self.x_re.clear();
+        self.x_re
+            .resize(x_len, [0.0f32; crate::qmf::NUM_QMF_SUBBANDS]);
+        self.x_im.clear();
+        self.x_im
+            .resize(x_len, [0.0f32; crate::qmf::NUM_QMF_SUBBANDS]);
+        let inv_scale = 1.0f32 / crate::aspx::ASPX_QMF_PCM_SCALE;
         for (ch, slot) in ext.into_iter().enumerate() {
+            let xr_ch = &mut self.x_re[ch * num_ts..(ch + 1) * num_ts];
+            let xi_ch = &mut self.x_im[ch * num_ts..(ch + 1) * num_ts];
             if let Some((q, _, _)) = slot {
-                for (ts, x_ts) in x.iter_mut().enumerate().take(num_ts) {
-                    for (sb, row) in q.iter().enumerate().take(num_sb) {
-                        let (re, im) = row.get(ts).copied().unwrap_or((0.0, 0.0));
-                        x_ts[sb][ch] = (re as f64 * inv_scale, im as f64 * inv_scale);
+                for (sb, row) in q.iter().enumerate().take(num_sb) {
+                    let lim = num_ts.min(row.len());
+                    for ts in 0..lim {
+                        let (re, im) = row[ts];
+                        xr_ch[ts][sb] = re * inv_scale;
+                        xi_ch[ts][sb] = im * inv_scale;
                     }
                 }
                 continue;
             }
-            let slots = self.analysis[ch].process_block(&pcm_dmx[ch]);
-            for (ts, slot) in slots.iter().take(num_ts).enumerate() {
-                for (sb, &(re, im)) in slot.iter().enumerate() {
-                    x[ts][sb][ch] = (re as f64, im as f64);
-                }
+            let ana = &mut self.analysis[ch];
+            for (ts, chunk) in pcm_dmx[ch].chunks_exact(num_sb).take(num_ts).enumerate() {
+                let pcm_slot: &[f32; crate::qmf::NUM_QMF_SUBBANDS] = chunk.try_into().unwrap();
+                ana.process_slot_soa(pcm_slot, &mut xr_ch[ts], &mut xi_ch[ts]);
             }
         }
-        // 3. Spatial reconstruction.
         let frame = &ajoc.ajoc_frame;
         let geom = crate::ajoc::AjocGeometry {
             num_dmx: self.num_dmx,
@@ -969,34 +991,31 @@ impl AjocSubstreamDecoder {
         if !state_matches {
             self.recon = Some((geom, crate::ajoc::AjocReconState::new(&geom)));
         }
-        // §5.8.2.3: full-decoding dialogue enhancement scales the
-        // main-dialogue objects' matrices by de_gain = 10^(G/20)
-        // (G clamped to Gmax).
         let de = self.resolve_dmx_de(ajoc).map(|(idx, gmax)| {
             let g = self.de_gain_db.min(gmax);
             (idx, 10f64.powf(g as f64 / 20.0))
         });
         let recon = &mut self.recon.as_mut().expect("recon state just ensured").1;
-        let z = crate::ajoc::ajoc_reconstruct_de(
-            &x,
+        crate::ajoc::ajoc_reconstruct_de_soa(
+            &self.x_re,
+            &self.x_im,
             &frame.matrices,
             &frame.ctrl.data_point_info,
             &frame.ctrl.object_present,
             &geom,
             recon,
             de.as_ref().map(|(idx, g)| (idx.as_slice(), *g)),
+            &mut self.z_re,
+            &mut self.z_im,
         );
-        // 4. QMF-synthesise each object.
         let mut out = Vec::with_capacity(self.num_umx);
         for o in 0..self.num_umx {
             let mut pcm = Vec::with_capacity(num_ts * num_sb);
-            for z_ts in z.iter().take(num_ts) {
-                let mut slot = [(0.0f32, 0.0f32); crate::qmf::NUM_QMF_SUBBANDS];
-                for (sb, s) in slot.iter_mut().enumerate() {
-                    let (re, im) = z_ts[sb][o];
-                    *s = (re as f32, im as f32);
-                }
-                let row = self.synthesis[o].process_slot(&slot);
+            let zr_o = &self.z_re[o * num_ts..(o + 1) * num_ts];
+            let zi_o = &self.z_im[o * num_ts..(o + 1) * num_ts];
+            let syn = &mut self.synthesis[o];
+            for ts in 0..num_ts {
+                let row = syn.process_slot_soa(&zr_o[ts], &zi_o[ts]);
                 pcm.extend_from_slice(&row);
             }
             out.push(pcm);
@@ -1239,21 +1258,15 @@ impl AjocSubstreamDecoder {
                     .as_ref()
                     .is_some_and(|ti| ti.transform_length_0 as usize == n) =>
             {
-                let spec = spec.to_vec();
                 let slot = self.num_dmx;
-                Some(self.imdct_channel_f32(slot, &spec, n, None))
+                Some(self.imdct_channel_f32(slot, spec, n, None))
             }
             _ => None,
         };
-        let spectra: Vec<Vec<f32>> = spectra
-            .iter()
-            .map(|spec| {
-                spec.map(<[f32]>::to_vec)
-                    .ok_or_else(|| Error::unsupported("ac4: undecodable downmix channel body"))
-            })
-            .collect::<Result<_>>()?;
         let mut pcm_dmx: Vec<Vec<f32>> = Vec::with_capacity(self.num_dmx);
         for (ch, spec) in spectra.iter().enumerate() {
+            let spec = spec
+                .ok_or_else(|| Error::unsupported("ac4: undecodable downmix channel body"))?;
             let ti = dmx_tis.get(ch).and_then(|t| t.as_ref());
             pcm_dmx.push(self.imdct_channel_f32(ch, spec, n, ti));
         }

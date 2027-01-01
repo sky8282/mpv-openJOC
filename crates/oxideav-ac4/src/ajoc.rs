@@ -578,42 +578,438 @@ pub fn decorr_module_for(de: usize) -> DecorrelatorId {
 /// QMF-subband space because interpolation runs per `(ts, sb)`):
 /// * `dry[o][ch][sb]`, `wet[o][de][sb]`, `pre[de][ch][sb]`.
 #[derive(Clone, Debug)]
+struct AjocTrack {
+    val: [f32; 64],
+    delta: [f32; 64],
+    curr_ramp_len: u32,
+    target_ramp_len: u32,
+    active: usize,
+}
+
+impl AjocTrack {
+    fn new() -> Self {
+        Self {
+            val: [0.0; 64],
+            delta: [0.0; 64],
+            curr_ramp_len: 0,
+            target_ramp_len: 0,
+            active: 0,
+        }
+    }
+
+    #[inline]
+    fn arm_from_band_row(
+        &mut self,
+        row: &[f64],
+        col: Option<usize>,
+        ramp_len: u32,
+        num_sb: usize,
+    ) {
+        if self.active == 0 && (row.is_empty() || row.iter().all(|&v| v == 0.0)) {
+            self.curr_ramp_len = 0;
+            self.target_ramp_len = 0;
+            return;
+        }
+        let rl = ramp_len.max(1);
+        let inv_rl = 1.0f32 / (rl as f32);
+        let mut last_nz = 0usize;
+        if let Some(col) = col {
+            for sb in 0..num_sb {
+                let pb = AJOC_SB_TO_PB[sb][col] as usize;
+                let target = row.get(pb).copied().unwrap_or(0.0) as f32;
+                let d = (target - self.val[sb]) * inv_rl;
+                self.delta[sb] = d;
+                if self.val[sb] != 0.0 || d != 0.0 {
+                    last_nz = sb + 1;
+                }
+            }
+        } else {
+            for sb in 0..num_sb {
+                let d = -self.val[sb] * inv_rl;
+                self.delta[sb] = d;
+                if self.val[sb] != 0.0 || d != 0.0 {
+                    last_nz = sb + 1;
+                }
+            }
+        }
+        self.curr_ramp_len = 0;
+        self.target_ramp_len = ramp_len;
+        self.active = last_nz;
+    }
+
+    #[inline]
+    fn step_one(&mut self, num_sb: usize) {
+        if self.curr_ramp_len < self.target_ramp_len {
+            let n = self.active.min(num_sb).min(64);
+            for sb in 0..n {
+                self.val[sb] += self.delta[sb];
+            }
+            self.curr_ramp_len = self.curr_ramp_len.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn mix_block_soa(
+        &mut self,
+        x_re: &[[f32; 64]],
+        x_im: &[[f32; 64]],
+        mut out: Option<(&mut [[f32; 64]], &mut [[f32; 64]])>,
+        count: usize,
+        num_sb: usize,
+    ) {
+        let rem = self.target_ramp_len.saturating_sub(self.curr_ramp_len) as usize;
+        let moving = rem.min(count);
+        self.curr_ramp_len = self.curr_ramp_len.saturating_add(moving as u32);
+        let n = self.active.min(num_sb).min(64);
+        if n == 0 {
+            return;
+        }
+        if let Some((out_re, out_im)) = out.as_mut() {
+            let mut u = 0usize;
+            while u + 4 <= moving {
+                let (xr0, xr1, xr2, xr3) = (&x_re[u], &x_re[u + 1], &x_re[u + 2], &x_re[u + 3]);
+                let (xi0, xi1, xi2, xi3) = (&x_im[u], &x_im[u + 1], &x_im[u + 2], &x_im[u + 3]);
+                let (or0, rr) = out_re[u..].split_first_mut().unwrap();
+                let (or1, rr) = rr.split_first_mut().unwrap();
+                let (or2, rr) = rr.split_first_mut().unwrap();
+                let or3 = &mut rr[0];
+                let (oi0, ri) = out_im[u..].split_first_mut().unwrap();
+                let (oi1, ri) = ri.split_first_mut().unwrap();
+                let (oi2, ri) = ri.split_first_mut().unwrap();
+                let oi3 = &mut ri[0];
+                #[cfg(target_arch = "aarch64")]
+                #[allow(unsafe_code)]
+                unsafe {
+                    mix4_moving_neon(
+                        &mut self.val,
+                        &self.delta,
+                        [xr0, xr1, xr2, xr3],
+                        [xi0, xi1, xi2, xi3],
+                        [or0, or1, or2, or3],
+                        [oi0, oi1, oi2, oi3],
+                        n,
+                    );
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for sb in 0..n {
+                    let d = self.delta[sb];
+                    let v0 = self.val[sb] + d;
+                    let v1 = v0 + d;
+                    let v2 = v1 + d;
+                    let v3 = v2 + d;
+                    self.val[sb] = v3;
+                    or0[sb] += v0 * xr0[sb];
+                    or1[sb] += v1 * xr1[sb];
+                    or2[sb] += v2 * xr2[sb];
+                    or3[sb] += v3 * xr3[sb];
+                    oi0[sb] += v0 * xi0[sb];
+                    oi1[sb] += v1 * xi1[sb];
+                    oi2[sb] += v2 * xi2[sb];
+                    oi3[sb] += v3 * xi3[sb];
+                }
+                u += 4;
+            }
+            while u < moving {
+                let (xr, xi) = (&x_re[u], &x_im[u]);
+                let (or, oi) = (&mut out_re[u], &mut out_im[u]);
+                #[cfg(target_arch = "aarch64")]
+                #[allow(unsafe_code)]
+                unsafe {
+                    mix1_moving_neon(&mut self.val, &self.delta, xr, xi, or, oi, n);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for sb in 0..n {
+                    let v = self.val[sb] + self.delta[sb];
+                    self.val[sb] = v;
+                    or[sb] += v * xr[sb];
+                    oi[sb] += v * xi[sb];
+                }
+                u += 1;
+            }
+            while u + 4 <= count {
+                let (xr0, xr1, xr2, xr3) = (&x_re[u], &x_re[u + 1], &x_re[u + 2], &x_re[u + 3]);
+                let (xi0, xi1, xi2, xi3) = (&x_im[u], &x_im[u + 1], &x_im[u + 2], &x_im[u + 3]);
+                let (or0, rr) = out_re[u..].split_first_mut().unwrap();
+                let (or1, rr) = rr.split_first_mut().unwrap();
+                let (or2, rr) = rr.split_first_mut().unwrap();
+                let or3 = &mut rr[0];
+                let (oi0, ri) = out_im[u..].split_first_mut().unwrap();
+                let (oi1, ri) = ri.split_first_mut().unwrap();
+                let (oi2, ri) = ri.split_first_mut().unwrap();
+                let oi3 = &mut ri[0];
+                #[cfg(target_arch = "aarch64")]
+                #[allow(unsafe_code)]
+                unsafe {
+                    mix4_const_neon(
+                        &self.val,
+                        [xr0, xr1, xr2, xr3],
+                        [xi0, xi1, xi2, xi3],
+                        [or0, or1, or2, or3],
+                        [oi0, oi1, oi2, oi3],
+                        n,
+                    );
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for sb in 0..n {
+                    let v = self.val[sb];
+                    or0[sb] += v * xr0[sb];
+                    or1[sb] += v * xr1[sb];
+                    or2[sb] += v * xr2[sb];
+                    or3[sb] += v * xr3[sb];
+                    oi0[sb] += v * xi0[sb];
+                    oi1[sb] += v * xi1[sb];
+                    oi2[sb] += v * xi2[sb];
+                    oi3[sb] += v * xi3[sb];
+                }
+                u += 4;
+            }
+            while u < count {
+                let (xr, xi) = (&x_re[u], &x_im[u]);
+                let (or, oi) = (&mut out_re[u], &mut out_im[u]);
+                #[cfg(target_arch = "aarch64")]
+                #[allow(unsafe_code)]
+                unsafe {
+                    mix1_const_neon(&self.val, xr, xi, or, oi, n);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for sb in 0..n {
+                    let v = self.val[sb];
+                    or[sb] += v * xr[sb];
+                    oi[sb] += v * xi[sb];
+                }
+                u += 1;
+            }
+        } else if moving > 0 {
+            let steps = moving as f32;
+            for sb in 0..n {
+                self.val[sb] += self.delta[sb] * steps;
+            }
+        }
+        if moving > 0 && self.curr_ramp_len == self.target_ramp_len {
+            let mut last_nz = self.active;
+            while last_nz > 0 && self.val[last_nz - 1] == 0.0 {
+                last_nz -= 1;
+            }
+            self.active = last_nz;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline]
+unsafe fn mix4_moving_neon(
+    val: &mut [f32; 64],
+    delta: &[f32; 64],
+    xr: [&[f32; 64]; 4],
+    xi: [&[f32; 64]; 4],
+    or: [&mut [f32; 64]; 4],
+    oi: [&mut [f32; 64]; 4],
+    n: usize,
+) {
+    use std::arch::aarch64::{vaddq_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+    let [or0, or1, or2, or3] = or;
+    let [oi0, oi1, oi2, oi3] = oi;
+    let vp = val.as_mut_ptr();
+    let dp = delta.as_ptr();
+    let (xr0, xr1, xr2, xr3) = (xr[0].as_ptr(), xr[1].as_ptr(), xr[2].as_ptr(), xr[3].as_ptr());
+    let (xi0, xi1, xi2, xi3) = (xi[0].as_ptr(), xi[1].as_ptr(), xi[2].as_ptr(), xi[3].as_ptr());
+    let (p_or0, p_or1, p_or2, p_or3) = (
+        or0.as_mut_ptr(),
+        or1.as_mut_ptr(),
+        or2.as_mut_ptr(),
+        or3.as_mut_ptr(),
+    );
+    let (p_oi0, p_oi1, p_oi2, p_oi3) = (
+        oi0.as_mut_ptr(),
+        oi1.as_mut_ptr(),
+        oi2.as_mut_ptr(),
+        oi3.as_mut_ptr(),
+    );
+    let mut sb = 0usize;
+    unsafe {
+        while sb + 4 <= n {
+            let d = vld1q_f32(dp.add(sb));
+            let v0 = vaddq_f32(vld1q_f32(vp.add(sb)), d);
+            let v1 = vaddq_f32(v0, d);
+            let v2 = vaddq_f32(v1, d);
+            let v3 = vaddq_f32(v2, d);
+            vst1q_f32(vp.add(sb), v3);
+            vst1q_f32(p_or0.add(sb), vfmaq_f32(vld1q_f32(p_or0.add(sb)), v0, vld1q_f32(xr0.add(sb))));
+            vst1q_f32(p_or1.add(sb), vfmaq_f32(vld1q_f32(p_or1.add(sb)), v1, vld1q_f32(xr1.add(sb))));
+            vst1q_f32(p_or2.add(sb), vfmaq_f32(vld1q_f32(p_or2.add(sb)), v2, vld1q_f32(xr2.add(sb))));
+            vst1q_f32(p_or3.add(sb), vfmaq_f32(vld1q_f32(p_or3.add(sb)), v3, vld1q_f32(xr3.add(sb))));
+            vst1q_f32(p_oi0.add(sb), vfmaq_f32(vld1q_f32(p_oi0.add(sb)), v0, vld1q_f32(xi0.add(sb))));
+            vst1q_f32(p_oi1.add(sb), vfmaq_f32(vld1q_f32(p_oi1.add(sb)), v1, vld1q_f32(xi1.add(sb))));
+            vst1q_f32(p_oi2.add(sb), vfmaq_f32(vld1q_f32(p_oi2.add(sb)), v2, vld1q_f32(xi2.add(sb))));
+            vst1q_f32(p_oi3.add(sb), vfmaq_f32(vld1q_f32(p_oi3.add(sb)), v3, vld1q_f32(xi3.add(sb))));
+            sb += 4;
+        }
+    }
+    while sb < n {
+        let d = delta[sb];
+        let v0 = val[sb] + d;
+        let v1 = v0 + d;
+        let v2 = v1 + d;
+        let v3 = v2 + d;
+        val[sb] = v3;
+        or0[sb] += v0 * xr[0][sb];
+        or1[sb] += v1 * xr[1][sb];
+        or2[sb] += v2 * xr[2][sb];
+        or3[sb] += v3 * xr[3][sb];
+        oi0[sb] += v0 * xi[0][sb];
+        oi1[sb] += v1 * xi[1][sb];
+        oi2[sb] += v2 * xi[2][sb];
+        oi3[sb] += v3 * xi[3][sb];
+        sb += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline]
+unsafe fn mix1_moving_neon(
+    val: &mut [f32; 64],
+    delta: &[f32; 64],
+    xr: &[f32; 64],
+    xi: &[f32; 64],
+    or: &mut [f32; 64],
+    oi: &mut [f32; 64],
+    n: usize,
+) {
+    use std::arch::aarch64::{vaddq_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+    let vp = val.as_mut_ptr();
+    let dp = delta.as_ptr();
+    let xrp = xr.as_ptr();
+    let xip = xi.as_ptr();
+    let orp = or.as_mut_ptr();
+    let oip = oi.as_mut_ptr();
+    let mut sb = 0usize;
+    unsafe {
+        while sb + 4 <= n {
+            let v = vaddq_f32(vld1q_f32(vp.add(sb)), vld1q_f32(dp.add(sb)));
+            vst1q_f32(vp.add(sb), v);
+            vst1q_f32(orp.add(sb), vfmaq_f32(vld1q_f32(orp.add(sb)), v, vld1q_f32(xrp.add(sb))));
+            vst1q_f32(oip.add(sb), vfmaq_f32(vld1q_f32(oip.add(sb)), v, vld1q_f32(xip.add(sb))));
+            sb += 4;
+        }
+    }
+    while sb < n {
+        let v = val[sb] + delta[sb];
+        val[sb] = v;
+        or[sb] += v * xr[sb];
+        oi[sb] += v * xi[sb];
+        sb += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline]
+unsafe fn mix4_const_neon(
+    val: &[f32; 64],
+    xr: [&[f32; 64]; 4],
+    xi: [&[f32; 64]; 4],
+    or: [&mut [f32; 64]; 4],
+    oi: [&mut [f32; 64]; 4],
+    n: usize,
+) {
+    use std::arch::aarch64::{vfmaq_f32, vld1q_f32, vst1q_f32};
+    let [or0, or1, or2, or3] = or;
+    let [oi0, oi1, oi2, oi3] = oi;
+    let vp = val.as_ptr();
+    let (xr0, xr1, xr2, xr3) = (xr[0].as_ptr(), xr[1].as_ptr(), xr[2].as_ptr(), xr[3].as_ptr());
+    let (xi0, xi1, xi2, xi3) = (xi[0].as_ptr(), xi[1].as_ptr(), xi[2].as_ptr(), xi[3].as_ptr());
+    let (p_or0, p_or1, p_or2, p_or3) = (
+        or0.as_mut_ptr(),
+        or1.as_mut_ptr(),
+        or2.as_mut_ptr(),
+        or3.as_mut_ptr(),
+    );
+    let (p_oi0, p_oi1, p_oi2, p_oi3) = (
+        oi0.as_mut_ptr(),
+        oi1.as_mut_ptr(),
+        oi2.as_mut_ptr(),
+        oi3.as_mut_ptr(),
+    );
+    let mut sb = 0usize;
+    unsafe {
+        while sb + 4 <= n {
+            let v = vld1q_f32(vp.add(sb));
+            vst1q_f32(p_or0.add(sb), vfmaq_f32(vld1q_f32(p_or0.add(sb)), v, vld1q_f32(xr0.add(sb))));
+            vst1q_f32(p_or1.add(sb), vfmaq_f32(vld1q_f32(p_or1.add(sb)), v, vld1q_f32(xr1.add(sb))));
+            vst1q_f32(p_or2.add(sb), vfmaq_f32(vld1q_f32(p_or2.add(sb)), v, vld1q_f32(xr2.add(sb))));
+            vst1q_f32(p_or3.add(sb), vfmaq_f32(vld1q_f32(p_or3.add(sb)), v, vld1q_f32(xr3.add(sb))));
+            vst1q_f32(p_oi0.add(sb), vfmaq_f32(vld1q_f32(p_oi0.add(sb)), v, vld1q_f32(xi0.add(sb))));
+            vst1q_f32(p_oi1.add(sb), vfmaq_f32(vld1q_f32(p_oi1.add(sb)), v, vld1q_f32(xi1.add(sb))));
+            vst1q_f32(p_oi2.add(sb), vfmaq_f32(vld1q_f32(p_oi2.add(sb)), v, vld1q_f32(xi2.add(sb))));
+            vst1q_f32(p_oi3.add(sb), vfmaq_f32(vld1q_f32(p_oi3.add(sb)), v, vld1q_f32(xi3.add(sb))));
+            sb += 4;
+        }
+    }
+    while sb < n {
+        let v = val[sb];
+        or0[sb] += v * xr[0][sb];
+        or1[sb] += v * xr[1][sb];
+        or2[sb] += v * xr[2][sb];
+        or3[sb] += v * xr[3][sb];
+        oi0[sb] += v * xi[0][sb];
+        oi1[sb] += v * xi[1][sb];
+        oi2[sb] += v * xi[2][sb];
+        oi3[sb] += v * xi[3][sb];
+        sb += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline]
+unsafe fn mix1_const_neon(
+    val: &[f32; 64],
+    xr: &[f32; 64],
+    xi: &[f32; 64],
+    or: &mut [f32; 64],
+    oi: &mut [f32; 64],
+    n: usize,
+) {
+    use std::arch::aarch64::{vfmaq_f32, vld1q_f32, vst1q_f32};
+    let vp = val.as_ptr();
+    let xrp = xr.as_ptr();
+    let xip = xi.as_ptr();
+    let orp = or.as_mut_ptr();
+    let oip = oi.as_mut_ptr();
+    let mut sb = 0usize;
+    unsafe {
+        while sb + 4 <= n {
+            let v = vld1q_f32(vp.add(sb));
+            vst1q_f32(orp.add(sb), vfmaq_f32(vld1q_f32(orp.add(sb)), v, vld1q_f32(xrp.add(sb))));
+            vst1q_f32(oip.add(sb), vfmaq_f32(vld1q_f32(oip.add(sb)), v, vld1q_f32(xip.add(sb))));
+            sb += 4;
+        }
+    }
+    while sb < n {
+        let v = val[sb];
+        or[sb] += v * xr[sb];
+        oi[sb] += v * xi[sb];
+        sb += 1;
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct AjocReconState {
-    dry: Vec<Vec<Vec<AjocInterpolator>>>,
-    wet: Vec<Vec<Vec<AjocInterpolator>>>,
-    pre: Vec<Vec<Vec<AjocInterpolator>>>,
+    dry: Vec<AjocTrack>,
+    wet: Vec<AjocTrack>,
+    pre: Vec<AjocTrack>,
     decorr: Vec<InputSignalModifier>,
+    pre_scratch: Vec<f64>,
     geom: (usize, usize, usize, usize),
 }
 
 impl AjocReconState {
-    /// Allocate fresh reconstruction state for the given geometry. All
-    /// interpolators start at 0 (matching the spec's `*_prev` arrays,
-    /// which are zero on the first frame) and the decorrelator histories
-    /// are empty.
     pub fn new(geom: &AjocGeometry) -> Self {
-        let mk = || AjocInterpolator::new(0.0);
-        let dry = (0..geom.num_umx)
-            .map(|_| {
-                (0..geom.num_dmx)
-                    .map(|_| (0..geom.num_subbands).map(|_| mk()).collect())
-                    .collect()
-            })
-            .collect();
-        let wet = (0..geom.num_umx)
-            .map(|_| {
-                (0..geom.num_decorr)
-                    .map(|_| (0..geom.num_subbands).map(|_| mk()).collect())
-                    .collect()
-            })
-            .collect();
-        let pre = (0..geom.num_decorr)
-            .map(|_| {
-                (0..geom.num_dmx)
-                    .map(|_| (0..geom.num_subbands).map(|_| mk()).collect())
-                    .collect()
-            })
-            .collect();
+        let dry = vec![AjocTrack::new(); geom.num_umx * geom.num_dmx];
+        let wet = vec![AjocTrack::new(); geom.num_umx * geom.num_decorr];
+        let pre = vec![AjocTrack::new(); geom.num_decorr * geom.num_dmx];
         let decorr = (0..geom.num_decorr)
             .map(|de| InputSignalModifier::new(decorr_module_for(de)))
             .collect();
@@ -622,6 +1018,7 @@ impl AjocReconState {
             wet,
             pre,
             decorr,
+            pre_scratch: Vec::new(),
             geom: (
                 geom.num_dmx,
                 geom.num_umx,
@@ -632,25 +1029,43 @@ impl AjocReconState {
     }
 }
 
-/// Compute the §5.7.3.6.2 decorrelation-input pre-matrix parameters
-/// `mtx_pre_param[de][ch][pb]` from the dequantized dry / wet matrices,
-/// per the first loop of Table 49:
-///
-/// `mtx_pre_param[pb][de][ch] += |mtx_wet_dq[o][de][pb]| * mtx_dry_dq[o][ch][pb]`
-///
-/// summed over the output objects `o` (= `|Csub2'^T| × Csub1`,
-/// §5.7.3.6.2). The result is addressed `[de][ch][pb]` with `pb`
-/// running over `num_bands` (the maximum band count across objects;
-/// objects with fewer bands contribute only to their own range).
+#[cfg(test)]
 fn pre_matrix_param(
     matrices: &AjocDequantMatrices,
     dp: usize,
     geom: &AjocGeometry,
     num_bands: usize,
 ) -> Vec<Vec<Vec<f64>>> {
+    let mut flat = Vec::new();
+    pre_matrix_param_into(matrices, dp, geom, num_bands, &mut flat);
     let mut pre = vec![vec![vec![0.0f64; num_bands]; geom.num_dmx]; geom.num_decorr];
+    for de in 0..geom.num_decorr {
+        for ch in 0..geom.num_dmx {
+            let base = (de * geom.num_dmx + ch) * num_bands;
+            pre[de][ch].copy_from_slice(&flat[base..base + num_bands]);
+        }
+    }
+    pre
+}
+
+fn pre_matrix_param_into(
+    matrices: &AjocDequantMatrices,
+    dp: usize,
+    geom: &AjocGeometry,
+    num_bands: usize,
+    pre: &mut Vec<f64>,
+) {
+    let total = geom.num_decorr * geom.num_dmx * num_bands;
+    pre.clear();
+    pre.resize(total, 0.0);
+    if total == 0 {
+        return;
+    }
     for o in 0..geom.num_umx {
-        let nb = matrices.num_bands.get(o).copied().unwrap_or(0) as usize;
+        let nb = (matrices.num_bands.get(o).copied().unwrap_or(0) as usize).min(num_bands);
+        if nb == 0 {
+            continue;
+        }
         let dry_o = match matrices.dry_dq.get(o).and_then(|d| d.get(dp)) {
             Some(d) => d,
             None => continue,
@@ -659,25 +1074,28 @@ fn pre_matrix_param(
             Some(w) => w,
             None => continue,
         };
-        for pb in 0..nb {
+        for de in 0..geom.num_decorr {
+            let wet_row = match wet_o.get(de) {
+                Some(r) => r,
+                None => continue,
+            };
+            let w_len = nb.min(wet_row.len());
+            if w_len == 0 {
+                continue;
+            }
             for ch in 0..geom.num_dmx {
-                let dry = dry_o
-                    .get(ch)
-                    .and_then(|r| r.get(pb))
-                    .copied()
-                    .unwrap_or(0.0);
-                for de in 0..geom.num_decorr {
-                    let wet = wet_o
-                        .get(de)
-                        .and_then(|r| r.get(pb))
-                        .copied()
-                        .unwrap_or(0.0);
-                    pre[de][ch][pb] += wet.abs() * dry;
+                let dry_row = match dry_o.get(ch) {
+                    Some(r) => r,
+                    None => continue,
+                };
+                let len = w_len.min(dry_row.len());
+                let dst = &mut pre[(de * geom.num_dmx + ch) * num_bands..];
+                for pb in 0..len {
+                    dst[pb] += wet_row[pb].abs() * dry_row[pb];
                 }
             }
         }
     }
-    pre
 }
 
 /// TS 103 190-2 §5.8.2.4 — dialogue enhancement for **core decoding**
@@ -719,38 +1137,32 @@ pub fn ajoc_core_de_apply(
     let coef = |grid: &[Vec<f64>], d: usize, ch: usize| -> f64 {
         grid.get(d).and_then(|r| r.get(ch)).copied().unwrap_or(0.0)
     };
+    let num_sb = geom.num_subbands.min(64);
+    let mut a = vec![(0.0f64, 0.0f64); dlg_idx.len()];
     for (ts, x_ts) in x.iter_mut().enumerate().take(num_ts) {
+        let ts_u = ts as u32;
         let w = (ts as f64 + 1.0) / geom.num_timeslots.max(1) as f64;
-        for (sb, x_col) in x_ts.iter_mut().enumerate().take(geom.num_subbands) {
-            // a[d] = de_gain · Σ_ch mtx_dry[dlg][ch] · x[ch]
-            let mut a: Vec<Cplx> = Vec::with_capacity(dlg_idx.len());
-            for &o in dlg_idx {
-                let o = o as usize;
-                let nb = matrices.num_bands.get(o).copied().unwrap_or(0);
-                let mut acc = (0.0f64, 0.0f64);
+        for &o in dlg_idx {
+            let o = o as usize;
+            if o < geom.num_umx {
                 for ch in 0..geom.num_dmx {
-                    let targets: Vec<f64> = (0..num_dp)
-                        .map(|dp| {
-                            matrices
-                                .dry_dq
-                                .get(o)
-                                .and_then(|d| d.get(dp))
-                                .and_then(|d| d.get(ch))
-                                .map(|row| band_value(row, sb, nb))
-                                .unwrap_or(0.0)
-                        })
-                        .collect();
-                    let m = match state.dry.get_mut(o).and_then(|r| r.get_mut(ch)) {
-                        Some(row) if sb < row.len() => {
-                            row[sb].step(ts as u32, &targets, start_pos, ramp_len)
-                        }
-                        _ => 0.0,
-                    };
-                    let xc = x_col.get(ch).copied().unwrap_or((0.0, 0.0));
-                    acc.0 += m * xc.0;
-                    acc.1 += m * xc.1;
+                    state.dry[o * geom.num_dmx + ch].step_one(num_sb);
                 }
-                a.push((acc.0 * de_gain, acc.1 * de_gain));
+            }
+        }
+        for (sb, x_col) in x_ts.iter_mut().enumerate().take(num_sb) {
+            for (d, &o) in dlg_idx.iter().enumerate() {
+                let o = o as usize;
+                let mut acc = (0.0f64, 0.0f64);
+                if o < geom.num_umx {
+                    for ch in 0..geom.num_dmx {
+                        let m = state.dry[o * geom.num_dmx + ch].val[sb] as f64;
+                        let xc = x_col.get(ch).copied().unwrap_or((0.0, 0.0));
+                        acc.0 += m * xc.0;
+                        acc.1 += m * xc.1;
+                    }
+                }
+                a[d] = (acc.0 * de_gain, acc.1 * de_gain);
             }
             for (ch, xc) in x_col.iter_mut().enumerate().take(geom.num_dmx) {
                 let mut add = (0.0f64, 0.0f64);
@@ -763,14 +1175,25 @@ pub fn ajoc_core_de_apply(
                 xc.1 += add.1;
             }
         }
-        // Table 49 end-of-time-slot ramp re-arm on the interpolators
-        // this pass stepped (the dialogue objects' dry rows).
-        for &o in dlg_idx {
-            if let Some(rows) = state.dry.get_mut(o as usize) {
-                for row in rows.iter_mut() {
-                    for interp in row.iter_mut() {
-                        interp.end_of_slot(ts as u32, start_pos, ramp_len);
-                    }
+        if let Some(dp) = (0..num_dp)
+            .rev()
+            .find(|&dp| start_pos.get(dp).copied() == Some(ts_u))
+        {
+            let rl = ramp_len.get(dp).copied().unwrap_or(1);
+            for &o in dlg_idx {
+                let o = o as usize;
+                if o >= geom.num_umx {
+                    continue;
+                }
+                let nb = matrices.num_bands.get(o).copied().unwrap_or(0);
+                let col = band_config_column(nb).ok();
+                let dry_o = matrices.dry_dq.get(o).and_then(|d| d.get(dp));
+                for ch in 0..geom.num_dmx {
+                    let row = dry_o
+                        .and_then(|d| d.get(ch))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    state.dry[o * geom.num_dmx + ch].arm_from_band_row(row, col, rl, num_sb);
                 }
             }
         }
@@ -824,15 +1247,6 @@ pub fn write_ajoc_dmx_de_data(
                 write_de_dlg_dmx_coeff_idx(bw, k);
             }
         }
-    }
-}
-
-/// Per-track target value for a given parameter band, ungrouped to a QMF
-/// subband via [`sb_to_pb`]. Returns 0 when the band is out of range.
-fn band_value(row: &[f64], sb: usize, num_bands: u32) -> f64 {
-    match sb_to_pb(sb as u32, num_bands) {
-        Ok(pb) => row.get(pb as usize).copied().unwrap_or(0.0),
-        Err(_) => 0.0,
     }
 }
 
@@ -899,32 +1313,41 @@ pub fn ajoc_de_process(matrices: &mut AjocDequantMatrices, dlg_idx: &[u32], de_g
 /// [`ajoc_de_process`] on the dequantized matrices **after** the
 /// decorrelator pre-matrix parameters are formed (they follow the
 /// unscaled matrices) and before the interpolation / reconstruction.
-pub fn ajoc_reconstruct_de(
-    x: &[Vec<Vec<Cplx>>],
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ajoc_reconstruct_de_soa(
+    x_re: &[[f32; 64]],
+    x_im: &[[f32; 64]],
     matrices: &AjocDequantMatrices,
     data_point_info: &AjocDataPointInfo,
     object_present: &[bool],
     geom: &AjocGeometry,
     state: &mut AjocReconState,
     de: Option<(&[u32], f64)>,
-) -> Vec<Vec<Vec<Cplx>>> {
+    z_re: &mut Vec<[f32; 64]>,
+    z_im: &mut Vec<[f32; 64]>,
+) {
+    let num_ts = geom.num_timeslots;
+    let num_sb = geom.num_subbands.min(64);
+    let num_dmx = geom.num_dmx;
+    let num_umx = geom.num_umx;
+    let num_decorr = geom.num_decorr;
+    let z_len = num_umx * num_ts;
+    z_re.clear();
+    z_re.resize(z_len, [0.0; 64]);
+    z_im.clear();
+    z_im.resize(z_len, [0.0; 64]);
+    if num_ts == 0 || num_sb == 0 || num_umx == 0 {
+        return;
+    }
+
     let num_dp = data_point_info.num_dpoints.max(1) as usize;
     let start_pos = &data_point_info.start_pos;
     let ramp_len = &data_point_info.ramp_len;
-
-    // Maximum band count over all objects, for the pre-matrix-param grid.
     let max_bands = matrices.num_bands.iter().copied().max().unwrap_or(0) as usize;
+    let pre_col = band_config_column(max_bands.max(1) as u32).ok();
 
-    // §5.7.3.6.2 decorrelation-input pre-matrix parameter, per data point.
-    let pre_param: Vec<Vec<Vec<Vec<f64>>>> = (0..num_dp)
-        .map(|dp| pre_matrix_param(matrices, dp, geom, max_bands))
-        .collect();
-
-    // §5.8.2.3: b_ajoc_de_process → ajoc_de_process() on the matrices
-    // feeding the interpolation (the pre-matrix parameters above stay
-    // on the unscaled matrices, as in Pseudocode 18).
     let de_scaled: AjocDequantMatrices;
-    let matrices: &AjocDequantMatrices = match de {
+    let eff_matrices: &AjocDequantMatrices = match de {
         Some((dlg_idx, de_gain)) if de_gain > 1.0 && !dlg_idx.is_empty() => {
             let mut m = matrices.clone();
             ajoc_de_process(&mut m, dlg_idx, de_gain);
@@ -934,152 +1357,172 @@ pub fn ajoc_reconstruct_de(
         _ => matrices,
     };
 
-    let mut z = vec![vec![vec![(0.0, 0.0); geom.num_umx]; geom.num_subbands]; geom.num_timeslots];
-    let mut mtx_dry = vec![0.0f64; geom.num_umx * geom.num_dmx];
-    let mut mtx_wet = vec![0.0f64; geom.num_umx * geom.num_decorr];
-    let mut mtx_pre = vec![0.0f64; geom.num_decorr * geom.num_dmx];
-    let mut y = vec![(0.0f64, 0.0f64); geom.num_decorr];
-    let mut targets = vec![0.0f64; num_dp];
-    let pre_pb: Vec<usize> = (0..geom.num_subbands)
-        .map(|sb| sb_to_pb(sb as u32, max_bands.max(1) as u32).unwrap_or(0) as usize)
-        .collect();
+    const BLOCK: usize = 16;
+    let mut decorr_re = [[0.0f32; 64]; BLOCK];
+    let mut decorr_im = [[0.0f32; 64]; BLOCK];
+    let mut t = 0usize;
+    while t < num_ts {
+        let mut end = (t + BLOCK).min(num_ts);
+        let mut arm_dp: Option<usize> = None;
+        for dp in 0..num_dp {
+            if let Some(&sp) = start_pos.get(dp) {
+                let sp = sp as usize;
+                if sp >= t && sp + 1 <= end {
+                    if sp + 1 < end {
+                        end = sp + 1;
+                    }
+                    arm_dp = Some(dp);
+                }
+            }
+        }
+        let count = end - t;
 
-    for ts in 0..geom.num_timeslots {
-        let ts_u = ts as u32;
-        let any_start = start_pos.contains(&ts_u);
-        for sb in 0..geom.num_subbands {
-            let x_col = x.get(ts).and_then(|r| r.get(sb));
-            for o in 0..geom.num_umx {
-                let nb = matrices.num_bands.get(o).copied().unwrap_or(0);
-                let base = o * geom.num_dmx;
-                for ch in 0..geom.num_dmx {
-                    let t_slice: &[f64] = if any_start {
-                        for dp in 0..num_dp {
-                            targets[dp] = matrices
-                                .dry_dq
-                                .get(o)
-                                .and_then(|d| d.get(dp))
-                                .and_then(|d| d.get(ch))
-                                .map(|row| band_value(row, sb, nb))
-                                .unwrap_or(0.0);
-                        }
-                        &targets
-                    } else {
-                        &[]
-                    };
-                    mtx_dry[base + ch] =
-                        state.dry[o][ch][sb].step(ts_u, t_slice, start_pos, ramp_len);
-                }
-            }
-            for o in 0..geom.num_umx {
-                let nb = matrices.num_bands.get(o).copied().unwrap_or(0);
-                let base = o * geom.num_decorr;
-                for de in 0..geom.num_decorr {
-                    let t_slice: &[f64] = if any_start {
-                        for dp in 0..num_dp {
-                            targets[dp] = matrices
-                                .wet_dq
-                                .get(o)
-                                .and_then(|w| w.get(dp))
-                                .and_then(|w| w.get(de))
-                                .map(|row| band_value(row, sb, nb))
-                                .unwrap_or(0.0);
-                        }
-                        &targets
-                    } else {
-                        &[]
-                    };
-                    mtx_wet[base + de] =
-                        state.wet[o][de][sb].step(ts_u, t_slice, start_pos, ramp_len);
-                }
-            }
-            let pb_pre = pre_pb[sb];
-            for de in 0..geom.num_decorr {
-                let base = de * geom.num_dmx;
-                for ch in 0..geom.num_dmx {
-                    let t_slice: &[f64] = if any_start {
-                        for dp in 0..num_dp {
-                            targets[dp] = pre_param[dp][de][ch]
-                                .get(pb_pre)
-                                .copied()
-                                .unwrap_or(0.0);
-                        }
-                        &targets
-                    } else {
-                        &[]
-                    };
-                    mtx_pre[base + ch] =
-                        state.pre[de][ch][sb].step(ts_u, t_slice, start_pos, ramp_len);
-                }
-            }
-
-            for de in 0..geom.num_decorr {
-                let base = de * geom.num_dmx;
-                let mut u_re = 0.0f64;
-                let mut u_im = 0.0f64;
-                for ch in 0..geom.num_dmx {
-                    let xc = x_col
-                        .and_then(|r| r.get(ch))
-                        .copied()
-                        .unwrap_or((0.0, 0.0));
-                    let m = mtx_pre[base + ch];
-                    u_re += m * xc.0;
-                    u_im += m * xc.1;
-                }
-                let yd = state.decorr[de].process_sample(sb as u32, (u_re as f32, u_im as f32));
-                y[de] = (yd.0 as f64, yd.1 as f64);
-            }
-
-            for o in 0..geom.num_umx {
-                if !object_present.get(o).copied().unwrap_or(false) {
-                    continue;
-                }
-                let dry_base = o * geom.num_dmx;
-                let wet_base = o * geom.num_decorr;
-                let mut z_re = 0.0f64;
-                let mut z_im = 0.0f64;
-                for ch in 0..geom.num_dmx {
-                    let xc = x_col
-                        .and_then(|r| r.get(ch))
-                        .copied()
-                        .unwrap_or((0.0, 0.0));
-                    let m = mtx_dry[dry_base + ch];
-                    z_re += xc.0 * m;
-                    z_im += xc.1 * m;
-                }
-                for de in 0..geom.num_decorr {
-                    let m = mtx_wet[wet_base + de];
-                    z_re += y[de].0 * m;
-                    z_im += y[de].1 * m;
-                }
-                z[ts][sb][o] = (z_re, z_im);
+        for o in 0..num_umx {
+            let present = object_present.get(o).copied().unwrap_or(false);
+            let zr_o = &mut z_re[o * num_ts + t..o * num_ts + end];
+            let zi_o = &mut z_im[o * num_ts + t..o * num_ts + end];
+            for ch in 0..num_dmx {
+                let xr_ch = &x_re[ch * num_ts + t..ch * num_ts + end];
+                let xi_ch = &x_im[ch * num_ts + t..ch * num_ts + end];
+                state.dry[o * num_dmx + ch].mix_block_soa(
+                    xr_ch,
+                    xi_ch,
+                    if present { Some((zr_o, zi_o)) } else { None },
+                    count,
+                    num_sb,
+                );
             }
         }
 
-        if any_start {
-            for o in 0..geom.num_umx {
-                for ch in 0..geom.num_dmx {
-                    for sb in 0..geom.num_subbands {
-                        state.dry[o][ch][sb].end_of_slot(ts_u, start_pos, ramp_len);
-                    }
+        for de_idx in 0..num_decorr {
+            for u in 0..count {
+                decorr_re[u] = [0.0; 64];
+                decorr_im[u] = [0.0; 64];
+            }
+            for ch in 0..num_dmx {
+                let xr_ch = &x_re[ch * num_ts + t..ch * num_ts + end];
+                let xi_ch = &x_im[ch * num_ts + t..ch * num_ts + end];
+                state.pre[de_idx * num_dmx + ch].mix_block_soa(
+                    xr_ch,
+                    xi_ch,
+                    Some((&mut decorr_re[..count], &mut decorr_im[..count])),
+                    count,
+                    num_sb,
+                );
+            }
+            let dec = &mut state.decorr[de_idx];
+            for u in 0..count {
+                dec.process_slot_soa(&mut decorr_re[u], &mut decorr_im[u]);
+            }
+            for o in 0..num_umx {
+                let present = object_present.get(o).copied().unwrap_or(false);
+                let zr_o = &mut z_re[o * num_ts + t..o * num_ts + end];
+                let zi_o = &mut z_im[o * num_ts + t..o * num_ts + end];
+                state.wet[o * num_decorr + de_idx].mix_block_soa(
+                    &decorr_re[..count],
+                    &decorr_im[..count],
+                    if present { Some((zr_o, zi_o)) } else { None },
+                    count,
+                    num_sb,
+                );
+            }
+        }
+
+        if let Some(dp) = arm_dp {
+            let rl = ramp_len.get(dp).copied().unwrap_or(1);
+            for o in 0..num_umx {
+                let nb = eff_matrices.num_bands.get(o).copied().unwrap_or(0);
+                let col = band_config_column(nb).ok();
+                let dry_o = eff_matrices.dry_dq.get(o).and_then(|d| d.get(dp));
+                for ch in 0..num_dmx {
+                    let row = dry_o
+                        .and_then(|d| d.get(ch))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    state.dry[o * num_dmx + ch].arm_from_band_row(row, col, rl, num_sb);
                 }
-                for de in 0..geom.num_decorr {
-                    for sb in 0..geom.num_subbands {
-                        state.wet[o][de][sb].end_of_slot(ts_u, start_pos, ramp_len);
+                let wet_o = eff_matrices.wet_dq.get(o).and_then(|w| w.get(dp));
+                for de_idx in 0..num_decorr {
+                    let row = wet_o
+                        .and_then(|w| w.get(de_idx))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    state.wet[o * num_decorr + de_idx].arm_from_band_row(row, col, rl, num_sb);
+                }
+            }
+            if num_decorr > 0 {
+                pre_matrix_param_into(matrices, dp, geom, max_bands, &mut state.pre_scratch);
+                for de_idx in 0..num_decorr {
+                    for ch in 0..num_dmx {
+                        let base = (de_idx * num_dmx + ch) * max_bands;
+                        let row = if max_bands > 0 {
+                            &state.pre_scratch[base..base + max_bands]
+                        } else {
+                            &[]
+                        };
+                        state.pre[de_idx * num_dmx + ch]
+                            .arm_from_band_row(row, pre_col, rl, num_sb);
                     }
                 }
             }
-            for de in 0..geom.num_decorr {
-                for ch in 0..geom.num_dmx {
-                    for sb in 0..geom.num_subbands {
-                        state.pre[de][ch][sb].end_of_slot(ts_u, start_pos, ramp_len);
+        }
+        t = end;
+    }
+
+    let _ = state.geom;
+}
+
+pub fn ajoc_reconstruct_de(
+    x: &[Vec<Vec<Cplx>>],
+    matrices: &AjocDequantMatrices,
+    data_point_info: &AjocDataPointInfo,
+    object_present: &[bool],
+    geom: &AjocGeometry,
+    state: &mut AjocReconState,
+    de: Option<(&[u32], f64)>,
+) -> Vec<Vec<Vec<Cplx>>> {
+    let num_ts = geom.num_timeslots;
+    let num_sb = geom.num_subbands.min(64);
+    let mut x_re = vec![[0.0f32; 64]; geom.num_dmx * num_ts];
+    let mut x_im = vec![[0.0f32; 64]; geom.num_dmx * num_ts];
+    for ts in 0..num_ts {
+        if let Some(x_ts) = x.get(ts) {
+            for sb in 0..num_sb {
+                if let Some(x_col) = x_ts.get(sb) {
+                    for ch in 0..geom.num_dmx {
+                        if let Some(&v) = x_col.get(ch) {
+                            x_re[ch * num_ts + ts][sb] = v.0 as f32;
+                            x_im[ch * num_ts + ts][sb] = v.1 as f32;
+                        }
                     }
                 }
             }
         }
     }
-
-    let _ = state.geom;
+    let mut z_re = Vec::new();
+    let mut z_im = Vec::new();
+    ajoc_reconstruct_de_soa(
+        &x_re,
+        &x_im,
+        matrices,
+        data_point_info,
+        object_present,
+        geom,
+        state,
+        de,
+        &mut z_re,
+        &mut z_im,
+    );
+    let mut z = vec![vec![vec![(0.0, 0.0); geom.num_umx]; geom.num_subbands]; num_ts];
+    for o in 0..geom.num_umx {
+        for ts in 0..num_ts {
+            let sr = &z_re[o * num_ts + ts];
+            let si = &z_im[o * num_ts + ts];
+            for sb in 0..num_sb {
+                z[ts][sb][o] = (sr[sb] as f64, si[sb] as f64);
+            }
+        }
+    }
     z
 }
 

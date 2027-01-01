@@ -44,33 +44,28 @@ fn mul(a: Complex, b: Complex) -> Complex {
     Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
 }
 
-#[inline]
-fn mulr(a: Complex, b: f64) -> Complex {
-    Complex { re: a.re * b, im: a.im * b }
+struct Fft64 {
+    reverse: [usize; QMF],
+    stage_twiddle: [Complex; QMF - 1],
+    stage_begin: [usize; 6],
 }
 
-struct Fft128 {
-    twiddle: [Complex; FFT_SIZE],
-    reverse: [usize; FFT_SIZE],
-    stage_twiddle: [Complex; FFT_SIZE - 1],
-    stage_begin: [usize; 7],
-}
-
-impl Fft128 {
+impl Fft64 {
     fn new() -> Self {
-        let mut fft = Self {
-            twiddle: [Complex::default(); FFT_SIZE],
-            reverse: [0; FFT_SIZE],
-            stage_twiddle: [Complex::default(); FFT_SIZE - 1],
-            stage_begin: [0; 7],
-        };
-        for k in 0..FFT_SIZE {
-            let angle = -2.0 * PI * k as f64 / FFT_SIZE as f64;
-            fft.twiddle[k] = Complex { re: angle.cos(), im: angle.sin() };
+        let mut twiddle = [Complex::default(); QMF];
+        for k in 0..QMF {
+            let angle = -2.0 * PI * k as f64 / QMF as f64;
+            let (im, re) = angle.sin_cos();
+            twiddle[k] = Complex { re, im };
         }
-        for index in 0..FFT_SIZE {
+        let mut fft = Self {
+            reverse: [0; QMF],
+            stage_twiddle: [Complex::default(); QMF - 1],
+            stage_begin: [0; 6],
+        };
+        for index in 0..QMF {
             let mut reversed = 0usize;
-            for bit in 0..7 {
+            for bit in 0..6 {
                 reversed = (reversed << 1) | ((index >> bit) & 1);
             }
             fft.reverse[index] = reversed;
@@ -78,11 +73,11 @@ impl Fft128 {
         let mut cursor = 0usize;
         let mut stage = 0usize;
         let mut size = 2usize;
-        while size <= FFT_SIZE {
+        while size <= QMF {
             fft.stage_begin[stage] = cursor;
-            let step = FFT_SIZE / size;
+            let step = QMF / size;
             for offset in 0..size / 2 {
-                fft.stage_twiddle[cursor] = fft.twiddle[offset * step];
+                fft.stage_twiddle[cursor] = twiddle[offset * step];
                 cursor += 1;
             }
             size <<= 1;
@@ -91,13 +86,14 @@ impl Fft128 {
         fft
     }
 
+    #[inline]
     fn permuted(&self, index: usize) -> usize {
         self.reverse[index]
     }
 
-    fn butterflies(&self, data: &mut [Complex; FFT_SIZE]) {
+    fn butterflies(&self, data: &mut [Complex; QMF]) {
         let mut start = 0usize;
-        while start < FFT_SIZE {
+        while start < QMF {
             let a = data[start];
             let b = data[start + 1];
             data[start] = Complex { re: a.re + b.re, im: a.im + b.im };
@@ -105,7 +101,7 @@ impl Fft128 {
             start += 2;
         }
         start = 0;
-        while start < FFT_SIZE {
+        while start < QMF {
             let a0 = data[start];
             let b0 = data[start + 2];
             data[start] = Complex { re: a0.re + b0.re, im: a0.im + b0.im };
@@ -119,11 +115,11 @@ impl Fft128 {
         }
         let mut stage = 2usize;
         let mut length = 8usize;
-        while length <= FFT_SIZE {
+        while length <= QMF {
             let half = length >> 1;
             let table = &self.stage_twiddle[self.stage_begin[stage]..];
             let mut s = 0usize;
-            while s < FFT_SIZE {
+            while s < QMF {
                 let even0 = data[s];
                 let odd0 = data[s + half];
                 data[s] = Complex { re: even0.re + odd0.re, im: even0.im + odd0.im };
@@ -151,9 +147,9 @@ struct QmfAnalysis {
     pre_sin: [f64; QMF],
     post_cos: [f64; QMF],
     post_sin: [f64; QMF],
-    history: [[[f64; 64]; CHANNELS]; 9],
-    joined: [[[f64; 64]; CHANNELS]; 9 + MAX_SLOTS],
-    fft: Fft128,
+    ring: [[[f64; 64]; CHANNELS]; 16],
+    head: usize,
+    fft: Fft64,
 }
 
 impl QmfAnalysis {
@@ -164,9 +160,9 @@ impl QmfAnalysis {
             pre_sin: [0.0; QMF],
             post_cos: [0.0; QMF],
             post_sin: [0.0; QMF],
-            history: [[[0.0; 64]; CHANNELS]; 9],
-            joined: [[[0.0; 64]; CHANNELS]; 9 + MAX_SLOTS],
-            fft: Fft128::new(),
+            ring: [[[0.0; 64]; CHANNELS]; 16],
+            head: 0,
+            fft: Fft64::new(),
         }
     }
 
@@ -175,46 +171,54 @@ impl QmfAnalysis {
             for tap in 0..10 {
                 self.coeff[p][tap] = coefficients[p * 10 + tap];
             }
-            let pre_angle = -PI * p as f64 / FFT_SIZE as f64;
-            self.pre_cos[p] = pre_angle.cos();
-            self.pre_sin[p] = pre_angle.sin();
+            let pre_angle = -3.0 * PI * p as f64 / FFT_SIZE as f64;
+            let (ps, pc) = pre_angle.sin_cos();
+            self.pre_cos[p] = pc;
+            self.pre_sin[p] = ps;
             let post_angle = -3.0 * (p as f64 + 0.5) * PI / FFT_SIZE as f64;
-            self.post_cos[p] = post_angle.cos();
-            self.post_sin[p] = post_angle.sin();
+            let (qs, qc) = post_angle.sin_cos();
+            self.post_cos[p] = qc;
+            self.post_sin[p] = qs;
         }
     }
 
     fn reset(&mut self) {
-        self.history = [[[0.0; 64]; CHANNELS]; 9];
+        self.ring = [[[0.0; 64]; CHANNELS]; 16];
+        self.head = 0;
     }
 
     fn process(&mut self, input: &[f64], slots: usize, output: &mut [Complex]) {
-        for lag in 0..9 {
-            self.joined[lag] = self.history[lag];
-        }
         for slot in 0..slots {
-            for channel in 0..CHANNELS {
-                for p in 0..64 {
-                    self.joined[9 + slot][channel][p] = input[(slot * 64 + p) * CHANNELS + channel];
+            let head = self.head;
+            for p in 0..64 {
+                let row = &input[(slot * 64 + p) * CHANNELS..(slot * 64 + p + 1) * CHANNELS];
+                for channel in 0..CHANNELS {
+                    self.ring[head][channel][p] = row[channel];
                 }
             }
-        }
-        for slot in 0..slots {
-            let s0 = 9 + slot;
+            let i1 = (head + 15) & 15;
+            let i2 = (head + 14) & 15;
+            let i3 = (head + 13) & 15;
+            let i4 = (head + 12) & 15;
+            let i5 = (head + 11) & 15;
+            let i6 = (head + 10) & 15;
+            let i7 = (head + 9) & 15;
+            let i8 = (head + 8) & 15;
+            let i9 = (head + 7) & 15;
             for channel in 0..CHANNELS {
-                let mut combined = [Complex::default(); FFT_SIZE];
+                let mut combined = [Complex::default(); QMF];
                 let perm = &self.fft;
                 let mut non_zero = false;
-                let r0 = &self.joined[s0][channel];
-                let r1 = &self.joined[s0 - 1][channel];
-                let r2 = &self.joined[s0 - 2][channel];
-                let r3 = &self.joined[s0 - 3][channel];
-                let r4 = &self.joined[s0 - 4][channel];
-                let r5 = &self.joined[s0 - 5][channel];
-                let r6 = &self.joined[s0 - 6][channel];
-                let r7 = &self.joined[s0 - 7][channel];
-                let r8 = &self.joined[s0 - 8][channel];
-                let r9 = &self.joined[s0 - 9][channel];
+                let r0 = &self.ring[head][channel];
+                let r1 = &self.ring[i1][channel];
+                let r2 = &self.ring[i2][channel];
+                let r3 = &self.ring[i3][channel];
+                let r4 = &self.ring[i4][channel];
+                let r5 = &self.ring[i5][channel];
+                let r6 = &self.ring[i6][channel];
+                let r7 = &self.ring[i7][channel];
+                let r8 = &self.ring[i8][channel];
+                let r9 = &self.ring[i9][channel];
                 for p in 0..QMF {
                     let c = &self.coeff[p];
                     let even_re = r0[p] * c[0]
@@ -245,123 +249,129 @@ impl QmfAnalysis {
                 self.fft.butterflies(&mut combined);
                 for b in 0..QMF {
                     let sum = if b & 1 == 0 {
-                        let z1 = combined[FFT_SIZE - 1 - b];
+                        let z1 = combined[63 - (b >> 1)];
                         Complex { re: z1.im, im: z1.re }
                     } else {
-                        let z0 = combined[b];
+                        let z0 = combined[b >> 1];
                         Complex { re: z0.im, im: -z0.re }
                     };
                     let post = Complex { re: self.post_cos[b], im: self.post_sin[b] };
                     output[base + b] = mul(post, sum);
                 }
             }
-        }
-        for lag in 0..9 {
-            self.history[lag] = self.joined[slots + lag];
+            self.head = (head + 1) & 15;
         }
     }
 }
 
+#[derive(Clone, Copy)]
+struct HybridTerm {
+    parent: u8,
+    comp: u8,
+    lag: u8,
+    start_pair: u8,
+    end_pair: u8,
+    row: u8,
+}
+
 struct HybridAnalysis {
-    low: [[[[[f64; 2]; 16]; 13]; 2]; 3],
     low_by_term: [f64; 78 * 32],
-    history: [[[[f64; 2]; 3]; CHANNELS]; 12],
-    low_joined: [[[[f64; 2]; 3]; CHANNELS]; 12 + MAX_SLOTS],
-    high_history: [[[Complex; 61]; CHANNELS]; 6],
-    high_joined: [[[Complex; 61]; CHANNELS]; 6 + MAX_SLOTS],
+    active_terms: Vec<HybridTerm>,
+    low_ring: [[[[f64; 2]; 3]; CHANNELS]; 16],
+    low_head: usize,
+    high_ring: [[[Complex; 61]; CHANNELS]; 8],
+    high_head: usize,
 }
 
 impl HybridAnalysis {
     fn new() -> Self {
         Self {
-            low: [[[[[0.0; 2]; 16]; 13]; 2]; 3],
             low_by_term: [0.0; 78 * 32],
-            history: [[[[0.0; 2]; 3]; CHANNELS]; 12],
-            low_joined: [[[[0.0; 2]; 3]; CHANNELS]; 12 + MAX_SLOTS],
-            high_history: [[[Complex::default(); 61]; CHANNELS]; 6],
-            high_joined: [[[Complex::default(); 61]; CHANNELS]; 6 + MAX_SLOTS],
+            active_terms: Vec::new(),
+            low_ring: [[[[0.0; 2]; 3]; CHANNELS]; 16],
+            low_head: 0,
+            high_ring: [[[Complex::default(); 61]; CHANNELS]; 8],
+            high_head: 0,
         }
     }
 
     fn configure(&mut self, low_kernel: &[f64; 2496]) {
-        let mut cursor = 0usize;
-        for parent in 0..3 {
-            for comp in 0..2 {
-                for lag in 0..13 {
-                    for hb in 0..16 {
-                        self.low[parent][comp][lag][hb][0] = low_kernel[cursor];
-                        self.low[parent][comp][lag][hb][1] = low_kernel[cursor + 1];
-                        cursor += 2;
+        self.low_by_term.copy_from_slice(low_kernel);
+        self.active_terms.clear();
+        for term in 0..78usize {
+            let w = &self.low_by_term[term * 32..term * 32 + 32];
+            let mut start_pair = 16usize;
+            let mut end_pair = 0usize;
+            for hb in 0..16 {
+                if w[hb * 2] != 0.0 || w[hb * 2 + 1] != 0.0 {
+                    if start_pair == 16 {
+                        start_pair = hb;
                     }
+                    end_pair = hb + 1;
                 }
             }
-        }
-        cursor = 0;
-        for parent in 0..3 {
-            for comp in 0..2 {
-                for lag in 0..13 {
-                    for hb in 0..16 {
-                        self.low_by_term[cursor] = self.low[parent][comp][lag][hb][0];
-                        self.low_by_term[cursor + 1] = self.low[parent][comp][lag][hb][1];
-                        cursor += 2;
-                    }
-                }
+            if start_pair < end_pair {
+                let parent = term / 26;
+                let rem = term % 26;
+                let comp = rem / 13;
+                let lag = rem % 13;
+                self.active_terms.push(HybridTerm {
+                    parent: parent as u8,
+                    comp: comp as u8,
+                    lag: lag as u8,
+                    start_pair: start_pair as u8,
+                    end_pair: end_pair as u8,
+                    row: term as u8,
+                });
             }
         }
     }
 
     fn reset(&mut self) {
-        self.history = [[[[0.0; 2]; 3]; CHANNELS]; 12];
-        self.high_history = [[[Complex::default(); 61]; CHANNELS]; 6];
+        self.low_ring = [[[[0.0; 2]; 3]; CHANNELS]; 16];
+        self.low_head = 0;
+        self.high_ring = [[[Complex::default(); 61]; CHANNELS]; 8];
+        self.high_head = 0;
     }
 
     fn process(&mut self, qmf: &[Complex], slots: usize, output: &mut [Complex]) {
-        for lag in 0..12 {
-            self.low_joined[lag] = self.history[lag];
-        }
-        for lag in 0..6 {
-            self.high_joined[lag] = self.high_history[lag];
-        }
         for slot in 0..slots {
+            let low_head = self.low_head;
+            let high_head = self.high_head;
+            let high_out = (high_head + 2) & 7;
             for channel in 0..CHANNELS {
                 let band = &qmf[(slot * CHANNELS + channel) * QMF..];
                 for parent in 0..3 {
-                    self.low_joined[12 + slot][channel][parent][0] = band[parent].re;
-                    self.low_joined[12 + slot][channel][parent][1] = band[parent].im;
+                    self.low_ring[low_head][channel][parent][0] = band[parent].re;
+                    self.low_ring[low_head][channel][parent][1] = band[parent].im;
                 }
-                self.high_joined[6 + slot][channel].copy_from_slice(&band[3..64]);
-            }
-        }
-        for slot in 0..slots {
-            for channel in 0..CHANNELS {
-                // 78 terms in (parent, component, lag) order, 32 outputs, skipping
-                // zero terms exactly like the scalar reference.
-                let mut staged = [0.0f64; 78];
-                for parent in 0..3 {
-                    for comp in 0..2 {
-                        for lag in 0..13 {
-                            staged[(parent * 2 + comp) * 13 + lag] =
-                                self.low_joined[12 + slot - lag][channel][parent][comp];
-                        }
-                    }
-                }
+                self.high_ring[high_head][channel].copy_from_slice(&band[3..64]);
                 let mut joined = [0.0f64; 32];
-                hybrid_dot_78x32(&staged, &self.low_by_term, &mut joined);
+                for term in &self.active_terms {
+                    let ring_idx = (low_head + 16 - term.lag as usize) & 15;
+                    let value =
+                        self.low_ring[ring_idx][channel][term.parent as usize][term.comp as usize];
+                    if value == 0.0 {
+                        continue;
+                    }
+                    let w = &self.low_by_term[term.row as usize * 32..term.row as usize * 32 + 32];
+                    hybrid_term_axpy(
+                        value,
+                        w,
+                        term.start_pair as usize,
+                        term.end_pair as usize,
+                        &mut joined,
+                    );
+                }
                 let base = (slot * CHANNELS + channel) * HYBRID;
                 for hb in 0..16 {
                     output[base + hb] = Complex { re: joined[hb * 2], im: joined[hb * 2 + 1] };
                 }
-                for b in 0..61 {
-                    output[base + 16 + b] =
-                        self.high_joined[slot][channel][b];
-                }
+                output[base + 16..base + HYBRID]
+                    .copy_from_slice(&self.high_ring[high_out][channel]);
             }
-        }
-        for lag in 0..12 {
-            self.history[lag] = self.low_joined[slots + lag];
-        }
-        for lag in 0..6 {
-            self.high_history[lag] = self.high_joined[slots + lag];
+            self.low_head = (low_head + 1) & 15;
+            self.high_head = (high_head + 1) & 7;
         }
     }
 }
@@ -417,33 +427,26 @@ impl HybridSynthesis {
 }
 
 struct QmfSynthesis {
-    basis: [[[f64; FFT_SIZE]; RANK]; QMF],
     basis_by_tap: Vec<f64>,
     taps: [[[f64; RANK]; 10]; QMF],
     flat: [[[f64; FFT_SIZE]; 2]; MAX_SLOTS],
-    history: [[[[f64; RANK]; QMF]; 2]; 9],
-    joined: [[[[f64; RANK]; QMF]; 2]; 9 + MAX_SLOTS],
+    ring: [[[[f64; RANK]; QMF]; 2]; 32],
+    head: usize,
 }
 
 impl QmfSynthesis {
     fn new() -> Self {
         Self {
-            basis: [[[0.0; FFT_SIZE]; RANK]; QMF],
             basis_by_tap: vec![0.0; QMF * FFT_SIZE * RANK],
             taps: [[[0.0; RANK]; 10]; QMF],
             flat: [[[0.0; FFT_SIZE]; 2]; MAX_SLOTS],
-            history: [[[[0.0; RANK]; QMF]; 2]; 9],
-            joined: [[[[0.0; RANK]; QMF]; 2]; 9 + MAX_SLOTS],
+            ring: [[[[0.0; RANK]; QMF]; 2]; 32],
+            head: 0,
         }
     }
 
     fn configure(&mut self, basis: &[f64; 32768], taps: &[f64; 2560]) {
         for b in 0..QMF {
-            for r in 0..RANK {
-                for j in 0..FFT_SIZE {
-                    self.basis[b][r][j] = basis[(b * RANK + r) * FFT_SIZE + j];
-                }
-            }
             for lag in 0..10 {
                 for r in 0..RANK {
                     self.taps[b][lag][r] = taps[(b * 10 + lag) * RANK + r];
@@ -454,7 +457,7 @@ impl QmfSynthesis {
         for b in 0..QMF {
             for j in 0..FFT_SIZE {
                 for r in 0..RANK {
-                    self.basis_by_tap[cursor] = self.basis[b][r][j];
+                    self.basis_by_tap[cursor] = basis[(b * RANK + r) * FFT_SIZE + j];
                     cursor += 1;
                 }
             }
@@ -462,13 +465,11 @@ impl QmfSynthesis {
     }
 
     fn reset(&mut self) {
-        self.history = [[[[0.0; RANK]; QMF]; 2]; 9];
+        self.ring = [[[[0.0; RANK]; QMF]; 2]; 32];
+        self.head = 0;
     }
 
     fn process(&mut self, qmf: &[Complex], slots: usize, output: &mut [f64]) {
-        for lag in 0..9 {
-            self.joined[lag] = self.history[lag];
-        }
         for slot in 0..slots {
             for channel in 0..2 {
                 let values = &qmf[(slot * 2 + channel) * QMF..];
@@ -478,22 +479,23 @@ impl QmfSynthesis {
                 }
             }
         }
-        for row in 0..slots * 2 {
-            let slot = row / 2;
-            let channel = row % 2;
-            let source = &self.flat[slot][channel];
-            for b in 0..QMF {
-                let table = &self.basis_by_tap[b * FFT_SIZE * RANK..(b + 1) * FFT_SIZE * RANK];
-                qmf_synth_dot_128x4(source, table, &mut self.joined[9 + slot][channel][b]);
+        let head = self.head;
+        for b in 0..QMF {
+            let table = &self.basis_by_tap[b * FFT_SIZE * RANK..(b + 1) * FFT_SIZE * RANK];
+            for slot in 0..slots {
+                let ring_slot = (head + slot) & 31;
+                qmf_synth_dot_128x4(&self.flat[slot][0], table, &mut self.ring[ring_slot][0][b]);
+                qmf_synth_dot_128x4(&self.flat[slot][1], table, &mut self.ring[ring_slot][1][b]);
             }
         }
         for slot in 0..slots {
+            let cur = (head + slot) & 31;
             for channel in 0..2 {
                 let out_slice =
                     &mut output[(slot * 2 + channel) * QMF..(slot * 2 + channel + 1) * QMF];
                 out_slice.fill(0.0);
                 for lag in 0..10 {
-                    let src_slot = &self.joined[9 + slot - lag][channel];
+                    let src_slot = &self.ring[(cur + 32 - lag) & 31][channel];
                     for b in 0..QMF {
                         let s = &src_slot[b];
                         let t = &self.taps[b][lag];
@@ -503,100 +505,79 @@ impl QmfSynthesis {
                 }
             }
         }
-        for lag in 0..9 {
-            self.history[lag] = self.joined[slots + lag];
-        }
+        self.head = (head + slots) & 31;
     }
 }
+
+const SH_NORM: [[f64; ORDER + 1]; ORDER + 1] = [
+    [0.28209479177387814, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.4886025119029199, 0.48860251190292, 0.0, 0.0, 0.0, 0.0],
+    [0.6307831305050401, 0.3641828101973597, 0.18209140509867985, 0.0, 0.0, 0.0],
+    [0.7463526651802309, 0.3046971996429772, 0.09635371475468515, 0.0393362393284429, 0.0, 0.0],
+    [
+        0.8462843753216344,
+        0.2676186174229157,
+        0.063078313050504,
+        0.01685838828361839,
+        0.0059603403376112,
+        0.0,
+    ],
+    [
+        0.9356025796273888,
+        0.2415715473043717,
+        0.04565273128546023,
+        0.00931882475114763,
+        0.00219646805807518,
+        0.00069458418713246,
+    ],
+];
 
 struct RealSh;
 
 impl RealSh {
     fn evaluate(direction: &[f64; 3], basis: &mut [f64; TERMS]) {
-        let azimuth = direction[1].atan2(direction[0]);
         let x = direction[2].clamp(-1.0, 1.0);
-        let mut pmm = [0.0f64; ORDER + 1];
-        for m in 0..=ORDER {
-            pmm[m] = Self::pmm_value(m, x);
+        let s = (1.0 - x * x).max(0.0).sqrt();
+        let r_xy = direction[0].hypot(direction[1]);
+        let (c1, s1) = if r_xy > 1.0e-15 {
+            (direction[0] / r_xy, direction[1] / r_xy)
+        } else {
+            (1.0, 0.0)
+        };
+        let mut cos_m = [1.0, c1, 0.0, 0.0, 0.0, 0.0];
+        let mut sin_m = [0.0, s1, 0.0, 0.0, 0.0, 0.0];
+        for m in 2..=ORDER {
+            cos_m[m] = cos_m[m - 1] * c1 - sin_m[m - 1] * s1;
+            sin_m[m] = sin_m[m - 1] * c1 + cos_m[m - 1] * s1;
         }
-        let mut norm = [[0.0f64; ORDER + 1]; ORDER + 1];
-        for degree in 0..=ORDER {
-            for absolute in 0..=degree {
-                norm[degree][absolute] =
-                    ((2.0 * degree as f64 + 1.0) / (4.0 * PI)
-                        * Self::factorial_ratio(degree, absolute))
-                    .sqrt();
+        let mut p = [[0.0f64; ORDER + 1]; ORDER + 1];
+        p[0][0] = 1.0;
+        for m in 1..=ORDER {
+            p[m][m] = -((2 * m - 1) as f64) * s * p[m - 1][m - 1];
+        }
+        for m in 0..ORDER {
+            p[m + 1][m] = ((2 * m + 1) as f64) * x * p[m][m];
+            for l in m + 2..=ORDER {
+                p[l][m] = (((2 * l - 1) as f64) * x * p[l - 1][m]
+                    - ((l + m - 1) as f64) * p[l - 2][m])
+                    / ((l - m) as f64);
             }
         }
         let mut index = 0usize;
         for degree in 0..=ORDER {
             for order in -(degree as i32)..=(degree as i32) {
-                let absolute = order.unsigned_abs() as usize;
-                let normalization = norm[degree][absolute];
-                let legendre = Self::associated_legendre(degree, absolute, x, pmm[absolute]);
-                if order > 0 {
-                    basis[index] = 2.0f64.sqrt()
-                        * normalization
-                        * legendre
-                        * (order as f64 * azimuth).cos();
-                } else if order < 0 {
-                    basis[index] = 2.0f64.sqrt()
-                        * normalization
-                        * legendre
-                        * ((absolute as f64) * azimuth).sin();
+                if order < 0 {
+                    let a = (-order) as usize;
+                    basis[index] = SH_NORM[degree][a] * p[degree][a] * sin_m[a];
+                } else if order > 0 {
+                    let a = order as usize;
+                    basis[index] = SH_NORM[degree][a] * p[degree][a] * cos_m[a];
                 } else {
-                    basis[index] = normalization * legendre;
+                    basis[index] = SH_NORM[degree][0] * p[degree][0];
                 }
                 index += 1;
             }
         }
-    }
-
-    fn factorial_ratio(degree: usize, order: usize) -> f64 {
-        let mut ratio = 1.0;
-        let mut value = degree - order + 1;
-        while value <= degree + order {
-            ratio /= value as f64;
-            value += 1;
-        }
-        ratio
-    }
-
-    fn pmm_value(m: usize, x: f64) -> f64 {
-        if m == 0 {
-            return 1.0;
-        }
-        let mut double_factorial = 1.0;
-        let mut value = 1usize;
-        while value < 2 * m {
-            double_factorial *= value as f64;
-            value += 2;
-        }
-        let mut result = double_factorial * (1.0 - x * x).max(0.0).powf(0.5 * m as f64);
-        if m % 2 == 1 {
-            result = -result;
-        }
-        result
-    }
-
-    fn associated_legendre(degree: usize, order: usize, x: f64, pmm: f64) -> f64 {
-        if degree == order {
-            return pmm;
-        }
-        let mut pm1 = pmm;
-        let mut pmm1 = (2.0 * order as f64 + 1.0) * x * pmm;
-        if degree == order + 1 {
-            return pmm1;
-        }
-        let mut result = 0.0;
-        for l in order + 2..=degree {
-            result = ((2.0 * l as f64 - 1.0) * x * pmm1
-                - (l as f64 + order as f64 - 1.0) * pm1)
-                / (l as f64 - order as f64);
-            pm1 = pmm1;
-            pmm1 = result;
-        }
-        result
     }
 }
 
@@ -627,7 +608,6 @@ struct SourceState {
     memo_profile: i32,
     memo_special_lfe: i32,
     memo_valid: bool,
-    memo_paths: Vec<Path>,
 }
 
 impl Default for SourceState {
@@ -652,7 +632,6 @@ impl Default for SourceState {
             memo_profile: 0,
             memo_special_lfe: 0,
             memo_valid: false,
-            memo_paths: Vec::new(),
         }
     }
 }
@@ -710,6 +689,7 @@ pub struct BinauralRenderer {
     delay_coeff: [[f64; 2]; TERMS],
     delay_bounds: [[f64; 2]; 2],
     centers: [f64; HYBRID],
+    uniform_tail_step: Option<f64>,
     measurement_radius: f64,
     hrtf_slots: u32,
     dims: [f64; 3],
@@ -778,6 +758,7 @@ impl BinauralRenderer {
             delay_coeff: [[0.0; 2]; TERMS],
             delay_bounds: [[0.0; 2]; 2],
             centers: [0.0; HYBRID],
+            uniform_tail_step: None,
             measurement_radius: 1.0,
             hrtf_slots: 0,
             dims: [0.0; 3],
@@ -866,6 +847,10 @@ impl BinauralRenderer {
         for (index, value) in field.band_centers_hz.iter().enumerate() {
             self.centers[index] = *value;
         }
+        let tail_step = self.centers[17] - self.centers[16];
+        let uniform = (18..HYBRID)
+            .all(|b| ((self.centers[b] - self.centers[b - 1]) - tail_step).abs() <= 1.0e-6);
+        self.uniform_tail_step = if uniform { Some(tail_step) } else { None };
         self.measurement_radius = field.measurement_radius_m;
         let maximum = self.delay_bounds[0][1].max(self.delay_bounds[1][1]);
         self.hrtf_slots = (maximum / HOP as f64).ceil() as u32;
@@ -1024,7 +1009,6 @@ impl BinauralRenderer {
         };
         {
             let state = &mut self.sources[source];
-            state.memo_paths = paths.clone();
             state.memo_position = *position;
             state.memo_effective = effective;
             state.memo_profile = profile as i32;
@@ -1095,41 +1079,59 @@ impl BinauralRenderer {
     fn make_path(&self, direction: &[f64; 3], extra_delay: f64, amplitude: f64) -> Path {
         let mut basis = [0.0f64; TERMS];
         let direction = if self.head_turned { rotate(&self.head, direction) } else { *direction };
-        // ADM (+X right, +Y front, +Z up) -> SOFA listener (+X front, +Y left).
         let listener_direction = [direction[1], -direction[0], direction[2]];
         RealSh::evaluate(&listener_direction, &mut basis);
         let mut aligned = [[Complex::default(); HYBRID]; 2];
         let mut delay_value = [0.0f64; 2];
         for term in 0..TERMS {
-            for ear in 0..2 {
-                delay_value[ear] += basis[term] * self.delay_coeff[term][ear];
-            }
             let scale = basis[term];
-            for ear in 0..2 {
-                for band in 0..HYBRID {
-                    let field = self.field_coeff[term][ear][band];
-                    aligned[ear][band].re += field.re * scale;
-                    aligned[ear][band].im += field.im * scale;
-                }
-            }
+            delay_value[0] += scale * self.delay_coeff[term][0];
+            delay_value[1] += scale * self.delay_coeff[term][1];
         }
+        accumulate_sh_field(&mut aligned, &self.field_coeff, &basis);
         let mut delay = [0.0f64; 2];
         for ear in 0..2 {
             delay[ear] = delay_value[ear].clamp(self.delay_bounds[ear][0], self.delay_bounds[ear][1]);
         }
         let mut path = Path { delay_slots: [0; 2], transfer: [[Complex::default(); HYBRID]; 2] };
+        let k_phase = -2.0 * PI / SAMPLE_RATE;
         for ear in 0..2 {
             let total = delay[ear] + extra_delay;
             let slots = (total / HOP as f64).floor();
             path.delay_slots[ear] = slots as i32;
             let residual = total - slots * HOP as f64;
-            for band in 0..HYBRID {
-                let phase = -2.0 * PI * self.centers[band] * residual / SAMPLE_RATE;
-                let rotated = Complex {
-                    re: aligned[ear][band].re * phase.cos() - aligned[ear][band].im * phase.sin(),
-                    im: aligned[ear][band].re * phase.sin() + aligned[ear][band].im * phase.cos(),
-                };
-                path.transfer[ear][band] = mulr(rotated, amplitude);
+            let factor = k_phase * residual;
+            if let Some(step) = self.uniform_tail_step {
+                for band in 0..16 {
+                    let (sin_p, cos_p) = (self.centers[band] * factor).sin_cos();
+                    let a = aligned[ear][band];
+                    path.transfer[ear][band] = Complex {
+                        re: (a.re * cos_p - a.im * sin_p) * amplitude,
+                        im: (a.re * sin_p + a.im * cos_p) * amplitude,
+                    };
+                }
+                let (mut sin_p, mut cos_p) = (self.centers[16] * factor).sin_cos();
+                let (ds, dc) = (step * factor).sin_cos();
+                for band in 16..HYBRID {
+                    let a = aligned[ear][band];
+                    path.transfer[ear][band] = Complex {
+                        re: (a.re * cos_p - a.im * sin_p) * amplitude,
+                        im: (a.re * sin_p + a.im * cos_p) * amplitude,
+                    };
+                    let next_cos = cos_p * dc - sin_p * ds;
+                    let next_sin = sin_p * dc + cos_p * ds;
+                    cos_p = next_cos;
+                    sin_p = next_sin;
+                }
+            } else {
+                for band in 0..HYBRID {
+                    let (sin_p, cos_p) = (self.centers[band] * factor).sin_cos();
+                    let a = aligned[ear][band];
+                    path.transfer[ear][band] = Complex {
+                        re: (a.re * cos_p - a.im * sin_p) * amplitude,
+                        im: (a.re * sin_p + a.im * cos_p) * amplitude,
+                    };
+                }
             }
         }
         path
@@ -1378,32 +1380,112 @@ impl BinauralRenderer {
         self.hybrid_analysis
             .process(&self.qmf_work, slots, &mut self.hybrid_work);
 
-        // 4) per-object direct/early with crossfade
         self.direct_early.clear();
         self.direct_early.resize(slots * 2 * HYBRID, Complex::default());
-        for slot in 0..slots {
-            let hybrid_slot = &self.hybrid_work[slot * CHANNELS * HYBRID..];
-            for source in 0..CHANNELS {
-                let start = self.position as usize * HYBRID;
-                self.history[source][start..start + HYBRID]
-                    .copy_from_slice(&hybrid_slot[source * HYBRID..(source + 1) * HYBRID]);
-            }
-            let out_start = slot * 2 * HYBRID;
-            let position = self.position;
-            let history_slots = self.history_slots;
-            {
-                let history = &self.history;
-                let sources = &mut self.sources;
-                let direct = &mut self.direct_early;
-                for source in (0..CHANNELS).rev() {
-                    let state = &mut sources[source];
-                    let row = &history[source];
+        let base_position = self.position;
+        let history_slots = self.history_slots;
+        let max_safe_delay = history_slots as i32 - slots as i32;
+        let hybrid_work = &self.hybrid_work;
+        let history = &mut self.history;
+        let sources = &mut self.sources;
+        let direct = &mut self.direct_early;
+        for source in (0..CHANNELS).rev() {
+            let state = &mut sources[source];
+            let row = &mut history[source];
+            let safe_batch = state
+                .current
+                .iter()
+                .chain(state.target.iter())
+                .all(|p| {
+                    p.delay_slots[0] >= 0
+                        && p.delay_slots[0] <= max_safe_delay
+                        && p.delay_slots[1] >= 0
+                        && p.delay_slots[1] <= max_safe_delay
+                });
+            if safe_batch {
+                for slot in 0..slots {
+                    let pos = (base_position + slot as u32) % history_slots;
+                    let start = pos as usize * HYBRID;
+                    let src_off = (slot * CHANNELS + source) * HYBRID;
+                    row[start..start + HYBRID]
+                        .copy_from_slice(&hybrid_work[src_off..src_off + HYBRID]);
+                }
+                if state.fade_total == 0 {
+                    let hs = history_slots as i32;
+                    for path in &state.current {
+                        let d0 = path.delay_slots[0];
+                        let d1 = path.delay_slots[1];
+                        for slot in 0..slots {
+                            let pos = (base_position + slot as u32) % history_slots;
+                            let pos_slots = pos as i32 + hs;
+                            let r0 = pos_slots - d0;
+                            let r1 = pos_slots - d1;
+                            let i0 = if r0 >= hs { r0 - hs } else { r0 } as usize;
+                            let i1 = if r1 >= hs { r1 - hs } else { r1 } as usize;
+                            let h0 = &row[i0 * HYBRID..(i0 + 1) * HYBRID];
+                            let h1 = &row[i1 * HYBRID..(i1 + 1) * HYBRID];
+                            let out_start = slot * 2 * HYBRID;
+                            let (out_l, out_r) =
+                                direct[out_start..out_start + 2 * HYBRID].split_at_mut(HYBRID);
+                            accumulate_path_ear(out_l, h0, &path.transfer[0], 1.0);
+                            accumulate_path_ear(out_r, h1, &path.transfer[1], 1.0);
+                        }
+                    }
+                } else {
+                    for slot in 0..slots {
+                        let pos = (base_position + slot as u32) % history_slots;
+                        let out_start = slot * 2 * HYBRID;
+                        if state.fade_total == 0 {
+                            Self::render_paths(
+                                &mut direct[out_start..out_start + 2 * HYBRID],
+                                &state.current,
+                                row,
+                                pos,
+                                history_slots,
+                                1.0,
+                            );
+                            continue;
+                        }
+                        state.fade_position += 1;
+                        let amount =
+                            (state.fade_position as f64 / state.fade_total as f64).clamp(0.0, 1.0);
+                        Self::render_paths(
+                            &mut direct[out_start..out_start + 2 * HYBRID],
+                            &state.current,
+                            row,
+                            pos,
+                            history_slots,
+                            1.0 - amount,
+                        );
+                        Self::render_paths(
+                            &mut direct[out_start..out_start + 2 * HYBRID],
+                            &state.target,
+                            row,
+                            pos,
+                            history_slots,
+                            amount,
+                        );
+                        if state.fade_position >= state.fade_total {
+                            state.current = core::mem::take(&mut state.target);
+                            state.fade_position = 0;
+                            state.fade_total = 0;
+                        }
+                    }
+                }
+            } else {
+                for slot in 0..slots {
+                    let pos = (base_position + slot as u32) % history_slots;
+                    let start = pos as usize * HYBRID;
+                    let src_off = (slot * CHANNELS + source) * HYBRID;
+                    row[start..start + HYBRID]
+                        .copy_from_slice(&hybrid_work[src_off..src_off + HYBRID]);
+                    let out_start = slot * 2 * HYBRID;
                     if state.fade_total == 0 {
                         Self::render_paths(
                             &mut direct[out_start..out_start + 2 * HYBRID],
                             &state.current,
                             row,
-                            position,
+                            pos,
                             history_slots,
                             1.0,
                         );
@@ -1416,7 +1498,7 @@ impl BinauralRenderer {
                         &mut direct[out_start..out_start + 2 * HYBRID],
                         &state.current,
                         row,
-                        position,
+                        pos,
                         history_slots,
                         1.0 - amount,
                     );
@@ -1424,7 +1506,7 @@ impl BinauralRenderer {
                         &mut direct[out_start..out_start + 2 * HYBRID],
                         &state.target,
                         row,
-                        position,
+                        pos,
                         history_slots,
                         amount,
                     );
@@ -1435,9 +1517,9 @@ impl BinauralRenderer {
                     }
                 }
             }
-            self.position = (self.position + 1) % self.history_slots;
-            self.processed_slots += 1;
         }
+        self.position = (base_position + slots as u32) % history_slots;
+        self.processed_slots += slots as i64;
 
         // 5) synthesis chain
         self.hybrid_synthesis
@@ -1513,12 +1595,75 @@ impl BinauralRenderer {
 
 }
 
-fn hybrid_dot_78x32(staged: &[f64; 78], weights: &[f64; 78 * 32], joined: &mut [f64; 32]) {
+#[inline]
+fn hybrid_term_axpy(
+    value: f64,
+    weights: &[f64],
+    start_pair: usize,
+    end_pair: usize,
+    joined: &mut [f64; 32],
+) {
     #[cfg(target_arch = "aarch64")]
     {
         #[allow(unsafe_code)]
         unsafe {
-            hybrid_dot_78x32_neon(staged, weights, joined);
+            use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+            let v = vdupq_n_f64(value);
+            let wp = weights.as_ptr();
+            let op = joined.as_mut_ptr();
+            for pair in start_pair..end_pair {
+                let off = pair * 2;
+                let cur = vld1q_f64(op.add(off));
+                let w = vld1q_f64(wp.add(off));
+                vst1q_f64(op.add(off), vfmaq_f64(cur, w, v));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for out in start_pair * 2..end_pair * 2 {
+            joined[out] += value * weights[out];
+        }
+    }
+}
+
+fn accumulate_sh_field(
+    aligned: &mut [[Complex; HYBRID]; 2],
+    field_coeff: &[[[Complex; HYBRID]; 2]; TERMS],
+    basis: &[f64; TERMS],
+) {
+    const FLOATS: usize = 2 * HYBRID * 2;
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[allow(unsafe_code)]
+        unsafe {
+            use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+            let dst = aligned.as_mut_ptr() as *mut f64;
+            for term in 0..TERMS {
+                let scale = basis[term];
+                if scale == 0.0 {
+                    continue;
+                }
+                let sv = vdupq_n_f64(scale);
+                let src = field_coeff[term].as_ptr() as *const f64;
+                let mut i = 0usize;
+                while i + 8 <= FLOATS {
+                    let d0 = vld1q_f64(dst.add(i));
+                    let d1 = vld1q_f64(dst.add(i + 2));
+                    let d2 = vld1q_f64(dst.add(i + 4));
+                    let d3 = vld1q_f64(dst.add(i + 6));
+                    vst1q_f64(dst.add(i), vfmaq_f64(d0, vld1q_f64(src.add(i)), sv));
+                    vst1q_f64(dst.add(i + 2), vfmaq_f64(d1, vld1q_f64(src.add(i + 2)), sv));
+                    vst1q_f64(dst.add(i + 4), vfmaq_f64(d2, vld1q_f64(src.add(i + 4)), sv));
+                    vst1q_f64(dst.add(i + 6), vfmaq_f64(d3, vld1q_f64(src.add(i + 6)), sv));
+                    i += 8;
+                }
+                while i < FLOATS {
+                    let d0 = vld1q_f64(dst.add(i));
+                    vst1q_f64(dst.add(i), vfmaq_f64(d0, vld1q_f64(src.add(i)), sv));
+                    i += 2;
+                }
+            }
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -1527,134 +1672,53 @@ fn hybrid_dot_78x32(staged: &[f64; 78], weights: &[f64; 78 * 32], joined: &mut [
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             #[allow(unsafe_code)]
             unsafe {
-                hybrid_dot_78x32_avx2(staged, weights, joined);
+                accumulate_sh_field_avx2(aligned, field_coeff, basis);
             }
             return;
         }
-        for term in 0..78 {
-            let value = staged[term];
-            if value == 0.0 {
+        let _ = FLOATS;
+        for term in 0..TERMS {
+            let scale = basis[term];
+            if scale == 0.0 {
                 continue;
             }
-            let w = &weights[term * 32..term * 32 + 32];
-            for out in 0..32 {
-                joined[out] += value * w[out];
+            for ear in 0..2 {
+                for band in 0..HYBRID {
+                    let field = field_coeff[term][ear][band];
+                    aligned[ear][band].re += field.re * scale;
+                    aligned[ear][band].im += field.im * scale;
+                }
             }
         }
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-unsafe fn hybrid_dot_78x32_neon(
-    staged: &[f64; 78],
-    weights: &[f64; 78 * 32],
-    joined: &mut [f64; 32],
-) {
-    use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
-    let mut a0 = vdupq_n_f64(0.0);
-    let mut a1 = vdupq_n_f64(0.0);
-    let mut a2 = vdupq_n_f64(0.0);
-    let mut a3 = vdupq_n_f64(0.0);
-    let mut a4 = vdupq_n_f64(0.0);
-    let mut a5 = vdupq_n_f64(0.0);
-    let mut a6 = vdupq_n_f64(0.0);
-    let mut a7 = vdupq_n_f64(0.0);
-    let mut a8 = vdupq_n_f64(0.0);
-    let mut a9 = vdupq_n_f64(0.0);
-    let mut a10 = vdupq_n_f64(0.0);
-    let mut a11 = vdupq_n_f64(0.0);
-    let mut a12 = vdupq_n_f64(0.0);
-    let mut a13 = vdupq_n_f64(0.0);
-    let mut a14 = vdupq_n_f64(0.0);
-    let mut a15 = vdupq_n_f64(0.0);
-    let w_base = weights.as_ptr();
-    for term in 0..78 {
-        let value = staged[term];
-        if value == 0.0 {
-            continue;
-        }
-        let v = vdupq_n_f64(value);
-        let wp = w_base.add(term * 32);
-        a0 = vfmaq_f64(a0, vld1q_f64(wp), v);
-        a1 = vfmaq_f64(a1, vld1q_f64(wp.add(2)), v);
-        a2 = vfmaq_f64(a2, vld1q_f64(wp.add(4)), v);
-        a3 = vfmaq_f64(a3, vld1q_f64(wp.add(6)), v);
-        a4 = vfmaq_f64(a4, vld1q_f64(wp.add(8)), v);
-        a5 = vfmaq_f64(a5, vld1q_f64(wp.add(10)), v);
-        a6 = vfmaq_f64(a6, vld1q_f64(wp.add(12)), v);
-        a7 = vfmaq_f64(a7, vld1q_f64(wp.add(14)), v);
-        a8 = vfmaq_f64(a8, vld1q_f64(wp.add(16)), v);
-        a9 = vfmaq_f64(a9, vld1q_f64(wp.add(18)), v);
-        a10 = vfmaq_f64(a10, vld1q_f64(wp.add(20)), v);
-        a11 = vfmaq_f64(a11, vld1q_f64(wp.add(22)), v);
-        a12 = vfmaq_f64(a12, vld1q_f64(wp.add(24)), v);
-        a13 = vfmaq_f64(a13, vld1q_f64(wp.add(26)), v);
-        a14 = vfmaq_f64(a14, vld1q_f64(wp.add(28)), v);
-        a15 = vfmaq_f64(a15, vld1q_f64(wp.add(30)), v);
-    }
-    let out = joined.as_mut_ptr();
-    vst1q_f64(out, a0);
-    vst1q_f64(out.add(2), a1);
-    vst1q_f64(out.add(4), a2);
-    vst1q_f64(out.add(6), a3);
-    vst1q_f64(out.add(8), a4);
-    vst1q_f64(out.add(10), a5);
-    vst1q_f64(out.add(12), a6);
-    vst1q_f64(out.add(14), a7);
-    vst1q_f64(out.add(16), a8);
-    vst1q_f64(out.add(18), a9);
-    vst1q_f64(out.add(20), a10);
-    vst1q_f64(out.add(22), a11);
-    vst1q_f64(out.add(24), a12);
-    vst1q_f64(out.add(26), a13);
-    vst1q_f64(out.add(28), a14);
-    vst1q_f64(out.add(30), a15);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn hybrid_dot_78x32_avx2(
-    staged: &[f64; 78],
-    weights: &[f64; 78 * 32],
-    joined: &mut [f64; 32],
+unsafe fn accumulate_sh_field_avx2(
+    aligned: &mut [[Complex; HYBRID]; 2],
+    field_coeff: &[[[Complex; HYBRID]; 2]; TERMS],
+    basis: &[f64; TERMS],
 ) {
-    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
-    let mut a0 = _mm256_setzero_pd();
-    let mut a1 = _mm256_setzero_pd();
-    let mut a2 = _mm256_setzero_pd();
-    let mut a3 = _mm256_setzero_pd();
-    let mut a4 = _mm256_setzero_pd();
-    let mut a5 = _mm256_setzero_pd();
-    let mut a6 = _mm256_setzero_pd();
-    let mut a7 = _mm256_setzero_pd();
-    let w_base = weights.as_ptr();
-    for term in 0..78 {
-        let value = staged[term];
-        if value == 0.0 {
+    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+    const FLOATS: usize = 2 * HYBRID * 2;
+    let dst = aligned.as_mut_ptr() as *mut f64;
+    for term in 0..TERMS {
+        let scale = basis[term];
+        if scale == 0.0 {
             continue;
         }
-        let v = _mm256_set1_pd(value);
-        let wp = w_base.add(term * 32);
-        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(wp), v, a0);
-        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(4)), v, a1);
-        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(8)), v, a2);
-        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(12)), v, a3);
-        a4 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(16)), v, a4);
-        a5 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(20)), v, a5);
-        a6 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(24)), v, a6);
-        a7 = _mm256_fmadd_pd(_mm256_loadu_pd(wp.add(28)), v, a7);
+        let sv = _mm256_set1_pd(scale);
+        let src = field_coeff[term].as_ptr() as *const f64;
+        let mut i = 0usize;
+        while i < FLOATS {
+            let d = _mm256_loadu_pd(dst.add(i));
+            let s = _mm256_loadu_pd(src.add(i));
+            _mm256_storeu_pd(dst.add(i), _mm256_fmadd_pd(s, sv, d));
+            i += 4;
+        }
     }
-    let out = joined.as_mut_ptr();
-    _mm256_storeu_pd(out, a0);
-    _mm256_storeu_pd(out.add(4), a1);
-    _mm256_storeu_pd(out.add(8), a2);
-    _mm256_storeu_pd(out.add(12), a3);
-    _mm256_storeu_pd(out.add(16), a4);
-    _mm256_storeu_pd(out.add(20), a5);
-    _mm256_storeu_pd(out.add(24), a6);
-    _mm256_storeu_pd(out.add(28), a7);
 }
 
 fn qmf_synth_dot_128x4(source: &[f64; FFT_SIZE], table: &[f64], out: &mut [f64; RANK]) {

@@ -513,7 +513,7 @@ impl BinauralStage {
 
     fn push_virtual_714(
         &mut self,
-        v714: &[f64],
+        v714_planar: &[f32],
         samples: usize,
         sample_rate: u32,
         gain_linear: f32,
@@ -524,15 +524,17 @@ impl BinauralStage {
         let mut idx = 0usize;
         while idx < samples {
             let take = (BINAURAL_BLOCK_SAMPLES - self.staged).min(samples - idx);
+            let lfe_src = &v714_planar[3 * samples + idx..3 * samples + idx + take];
             for s in 0..take {
-                let src = (idx + s) * 12;
                 let dst = (self.staged + s) * OUTPUT_CHANNELS;
-                self.staging[dst] = v714[src + 3];
-                for (slot, &vch) in VIRTUAL_714_SRC_INDEX.iter().enumerate() {
-                    self.staging[dst + 1 + slot] = v714[src + vch];
-                }
-                for ch in 12..OUTPUT_CHANNELS {
-                    self.staging[dst + ch] = 0.0;
+                self.staging[dst] = f64::from(lfe_src[s]);
+                self.staging[dst + 12..dst + OUTPUT_CHANNELS].fill(0.0);
+            }
+            for (slot, &vch) in VIRTUAL_714_SRC_INDEX.iter().enumerate() {
+                let src_ch = &v714_planar[vch * samples + idx..vch * samples + idx + take];
+                let col = 1 + slot;
+                for s in 0..take {
+                    self.staging[(self.staged + s) * OUTPUT_CHANNELS + col] = f64::from(src_ch[s]);
                 }
             }
             self.staged += take;
@@ -1089,7 +1091,7 @@ impl OpenJocBinauralStage {
 
     fn push_virtual_speakers(
         &mut self,
-        mix: &[f64],
+        mix_planar: &[f32],
         ch_count: usize,
         samples: usize,
         sample_rate: u32,
@@ -1099,6 +1101,12 @@ impl OpenJocBinauralStage {
     ) {
         let max_chunk = self.left_buf.len();
         let sr = f64::from(sample_rate.max(1));
+        let interactive = controls.walk[0] != 0.0
+            || controls.walk[1] != 0.0
+            || controls.walk[2] != 0.0
+            || controls.focus > 0.0;
+        let out_gain = gain_linear * OPENJOC_BINAURAL_REF_GAIN;
+        let unity_out = (out_gain - 1.0).abs() < 1.0e-7;
         let mut offset = 0usize;
         while offset < samples {
             let chunk = (samples - offset).min(max_chunk);
@@ -1111,25 +1119,29 @@ impl OpenJocBinauralStage {
             };
             let inv_chunk = 1.0 / (chunk as f64);
             for c in 0..ch_count {
-                let target_w = self.channel_interaction_weight(c, &head, controls);
+                let target_w = if interactive {
+                    self.channel_interaction_weight(c, &head, controls)
+                } else {
+                    1.0
+                };
                 let prev_w = self.prev_ch_weights[c];
                 let delta_w = target_w - prev_w;
+                let src = &mix_planar[c * samples + offset..c * samples + offset + chunk];
                 let plane = &mut self.planar[c][..chunk];
                 if delta_w.abs() > 1.0e-6 {
-                    for i in 0..chunk {
-                        let v = mix[(offset + i) * ch_count + c];
-                        let w = prev_w + delta_w * ((i + 1) as f64 * inv_chunk);
-                        plane[i] = if v.is_finite() { v * w } else { 0.0 };
+                    let step = delta_w * inv_chunk;
+                    let mut w = prev_w;
+                    for (dst, &v) in plane.iter_mut().zip(src.iter()) {
+                        w += step;
+                        *dst = f64::from(v) * w;
                     }
                 } else if (target_w - 1.0).abs() > 1.0e-6 {
-                    for i in 0..chunk {
-                        let v = mix[(offset + i) * ch_count + c];
-                        plane[i] = if v.is_finite() { v * target_w } else { 0.0 };
+                    for (dst, &v) in plane.iter_mut().zip(src.iter()) {
+                        *dst = f64::from(v) * target_w;
                     }
                 } else {
-                    for i in 0..chunk {
-                        let v = mix[(offset + i) * ch_count + c];
-                        plane[i] = if v.is_finite() { v } else { 0.0 };
+                    for (dst, &v) in plane.iter_mut().zip(src.iter()) {
+                        *dst = f64::from(v);
                     }
                 }
                 self.prev_ch_weights[c] = target_w;
@@ -1160,21 +1172,35 @@ impl OpenJocBinauralStage {
                     let prev_lfe = self.prev_lfe_gain;
                     let delta_lfe = target_lfe - prev_lfe;
                     let lfe_plane = &self.planar[lfe_ch][..chunk];
-                    for i in 0..chunk {
-                        let lg = prev_lfe + delta_lfe * ((i + 1) as f64 * inv_chunk);
-                        let lfe_v = self.lfe_delay.process_sample(lfe_plane[i]) * lg;
-                        left[i] += lfe_v;
-                        right[i] += lfe_v;
+                    if delta_lfe.abs() > 1.0e-9 {
+                        let step = delta_lfe * inv_chunk;
+                        let mut lg = prev_lfe;
+                        for i in 0..chunk {
+                            lg += step;
+                            let lfe_v = self.lfe_delay.process_sample(lfe_plane[i]) * lg;
+                            left[i] += lfe_v;
+                            right[i] += lfe_v;
+                        }
+                    } else {
+                        for i in 0..chunk {
+                            let lfe_v = self.lfe_delay.process_sample(lfe_plane[i]) * target_lfe;
+                            left[i] += lfe_v;
+                            right[i] += lfe_v;
+                        }
                     }
                     self.prev_lfe_gain = target_lfe;
                 }
-                let out_gain = gain_linear * OPENJOC_BINAURAL_REF_GAIN;
                 out_pcm.reserve(chunk * 2);
-                for i in 0..chunk {
-                    let lv = (left[i] as f32) * out_gain;
-                    let rv = (right[i] as f32) * out_gain;
-                    out_pcm.push(if lv.is_finite() { lv } else { 0.0 });
-                    out_pcm.push(if rv.is_finite() { rv } else { 0.0 });
+                if unity_out {
+                    for i in 0..chunk {
+                        out_pcm.push(left[i] as f32);
+                        out_pcm.push(right[i] as f32);
+                    }
+                } else {
+                    for i in 0..chunk {
+                        out_pcm.push((left[i] as f32) * out_gain);
+                        out_pcm.push((right[i] as f32) * out_gain);
+                    }
                 }
             }
             offset += chunk;
@@ -1247,7 +1273,7 @@ impl BinauralBackend {
 
     fn push_virtual(
         &mut self,
-        mix: &[f64],
+        mix_planar: &[f32],
         ch_count: usize,
         samples: usize,
         sample_rate: u32,
@@ -1257,11 +1283,18 @@ impl BinauralBackend {
     ) {
         match self {
             Self::Legacy(stage) => {
-                stage.push_virtual_714(mix, samples, sample_rate, gain_linear, controls, out_pcm);
+                stage.push_virtual_714(
+                    mix_planar,
+                    samples,
+                    sample_rate,
+                    gain_linear,
+                    controls,
+                    out_pcm,
+                );
             }
             Self::OpenJoc(stage) => {
                 stage.push_virtual_speakers(
-                    mix,
+                    mix_planar,
                     ch_count,
                     samples,
                     sample_rate,
@@ -1285,9 +1318,9 @@ struct Ac4SpatialRenderer {
     layout: &'static SpeakerLayout,
     binaural: Option<BinauralBackend>,
     controls: SpatialControls,
-    prev_gains: Vec<[f64; MAX_SPEAKER_CHANNELS]>,
+    prev_gains: Vec<[f32; MAX_SPEAKER_CHANNELS]>,
     initialized: bool,
-    scratch: Vec<f64>,
+    scratch: Vec<f32>,
     last_scene: Option<[f32; AC4_SCENE_V3_FLOATS]>,
     last_scene_meta: Option<Ac4SceneMeta>,
     cur_spk_gains: [f64; AC4_MAX_CHANNELS],
@@ -1558,6 +1591,24 @@ impl Ac4SpatialRenderer {
         const ATTACK: f64 = 0.15;
         const RELEASE: f64 = 0.0004;
 
+        if !do_gain_ramp && self.lim_gain >= 0.999999 && target_gain.is_finite() {
+            let thresh = (KNEE / target_gain.abs().max(1.0e-12)) as f32;
+            let mut needs_slow = false;
+            for &s in &out_pcm[out_start..] {
+                needs_slow |= !(s.abs() <= thresh);
+            }
+            if !needs_slow {
+                if (target_gain - 1.0).abs() >= 1.0e-6 {
+                    let mg = target_gain as f32;
+                    for s in &mut out_pcm[out_start..] {
+                        *s *= mg;
+                    }
+                }
+                self.cur_master_gain = target_gain;
+                return;
+            }
+        }
+
         for (idx, frame) in out_pcm[out_start..].chunks_exact_mut(out_ch).enumerate() {
             let mg = if do_gain_ramp && idx < ramp_len {
                 start_gain + gain_delta * ((idx + 1) as f64 * inv_ramp)
@@ -1628,6 +1679,7 @@ impl Ac4SpatialRenderer {
         let mut scene_out = [0.0f32; AC4_SCENE_V3_FLOATS];
         let is_openjoc_binaural = matches!(self.binaural, Some(BinauralBackend::OpenJoc(_)));
         let visible_count = n_obj.min(AC4_MAX_OBJECTS);
+        let mut any_non_finite = false;
 
         for o in 0..n_obj {
             let (u, v, z_signed, base_gain) = if let Some(m) = scene.meta.get(o) {
@@ -1642,15 +1694,25 @@ impl Ac4SpatialRenderer {
             };
             let src = &scene.objects[o];
             let n = samples.min(src.len());
-            let mut sum_sq = 0.0f64;
+            let mut sum_sq_f32 = 0.0f32;
             for &raw in &src[..n] {
-                let s = f64::from(raw);
-                if s.is_finite() {
-                    sum_sq += s * s;
-                } else {
-                    self.non_finite_samples = self.non_finite_samples.saturating_add(1);
-                }
+                sum_sq_f32 += raw * raw;
             }
+            let sum_sq = if sum_sq_f32.is_finite() {
+                f64::from(sum_sq_f32)
+            } else {
+                let mut acc = 0.0f64;
+                for &raw in &src[..n] {
+                    let s = f64::from(raw);
+                    if s.is_finite() {
+                        acc += s * s;
+                    } else {
+                        any_non_finite = true;
+                        self.non_finite_samples = self.non_finite_samples.saturating_add(1);
+                    }
+                }
+                acc
+            };
             let raw_rms = if n > 0 { (sum_sq / n as f64).sqrt() } else { 0.0 };
             let eff_rms = raw_rms * base_gain.abs();
             if o < AC4_MAX_OBJECTS {
@@ -1673,7 +1735,7 @@ impl Ac4SpatialRenderer {
                 continue;
             }
             let sub_len = s_end - s_start;
-            let inv_sub = 1.0 / (sub_len as f64);
+            let inv_sub = 1.0f32 / (sub_len as f32);
             let sub_meta: &[AjocObjectState] = if scene.subblocks.is_empty() {
                 &scene.meta
             } else {
@@ -1701,67 +1763,106 @@ impl Ac4SpatialRenderer {
                 } else {
                     w_pan
                 };
-                let target = compute_object_gains(self.layout, u, v, w_render, obj_gain);
+                let target64 = compute_object_gains(self.layout, u, v, w_render, obj_gain);
+                let mut target = [0.0f32; MAX_SPEAKER_CHANNELS];
+                for c in 0..ch_count {
+                    target[c] = target64[c] as f32;
+                }
                 let prev = if self.initialized {
                     self.prev_gains[o]
                 } else {
                     target
                 };
-                let mut prev_e = 0.0f64;
-                let mut target_e = 0.0f64;
+                let mut active_chs = [0usize; MAX_SPEAKER_CHANNELS];
+                let mut active_len = 0usize;
+                let mut prev_e = 0.0f32;
+                let mut target_e = 0.0f32;
                 let mut changed = false;
                 for c in 0..ch_count {
-                    prev_e += prev[c] * prev[c];
-                    target_e += target[c] * target[c];
-                    if (target[c] - prev[c]).abs() > 1.0e-7 {
-                        changed = true;
+                    let pc = prev[c];
+                    let tc = target[c];
+                    if pc != 0.0 || tc != 0.0 {
+                        active_chs[active_len] = c;
+                        active_len += 1;
+                        prev_e += pc * pc;
+                        target_e += tc * tc;
+                        if (tc - pc).abs() > 1.0e-7 {
+                            changed = true;
+                        }
                     }
                 }
-                let prev_norm = prev_e.sqrt();
-                let target_norm = target_e.sqrt();
                 let src = &scene.objects[o];
                 let n_end = s_end.min(src.len());
-                if n_end > s_start {
+                if active_len > 0 && n_end > s_start {
                     if changed {
-                        let mut cur_g = [0.0f64; MAX_SPEAKER_CHANNELS];
-                        for i in s_start..n_end {
-                            let s = f64::from(src[i]);
-                            if !s.is_finite() || s == 0.0 {
-                                continue;
-                            }
-                            let t = (i - s_start + 1) as f64 * inv_sub;
-                            let omt = 1.0 - t;
-                            let mut lin_e = 0.0f64;
-                            for c in 0..ch_count {
-                                let g = prev[c] * omt + target[c] * t;
-                                cur_g[c] = g;
+                        let prev_norm = prev_e.sqrt();
+                        let target_norm = target_e.sqrt();
+                        let mut g_cur = [0.0f32; MAX_SPEAKER_CHANNELS];
+                        for (k, &c) in active_chs[..active_len].iter().enumerate() {
+                            g_cur[k] = prev[c];
+                        }
+                        let mut i0 = s_start;
+                        while i0 < n_end {
+                            let i1 = (i0 + 16).min(n_end);
+                            let inv_seg = 1.0f32 / ((i1 - i0) as f32);
+                            let t1 = (i1 - s_start) as f32 * inv_sub;
+                            let omt1 = 1.0 - t1;
+                            let mut g_next = [0.0f32; MAX_SPEAKER_CHANNELS];
+                            let mut lin_e = 0.0f32;
+                            for (k, &c) in active_chs[..active_len].iter().enumerate() {
+                                let g = prev[c] * omt1 + target[c] * t1;
+                                g_next[k] = g;
                                 lin_e += g * g;
                             }
-                            let amp_want = prev_norm * omt + target_norm * t;
+                            let amp_want = prev_norm * omt1 + target_norm * t1;
                             let norm_scale = if lin_e > 1.0e-18 && amp_want > 1.0e-9 {
-                                (amp_want / lin_e.sqrt()).min(1.4142135623730951)
+                                (amp_want / lin_e.sqrt()).min(std::f32::consts::SQRT_2)
                             } else {
                                 1.0
                             };
-                            let row = i * ch_count;
-                            for c in 0..ch_count {
-                                let g = cur_g[c] * norm_scale;
-                                if g != 0.0 {
-                                    mix[row + c] += s * g;
-                                }
+                            for g in g_next.iter_mut().take(active_len) {
+                                *g *= norm_scale;
                             }
+                            let src_seg = &src[i0..i1];
+                            for (k, &c) in active_chs[..active_len].iter().enumerate() {
+                                let g0 = g_cur[k];
+                                let g1 = g_next[k];
+                                let dg = (g1 - g0) * inv_seg;
+                                let dst = &mut mix[c * samples + i0..c * samples + i1];
+                                let mut g = g0;
+                                if !any_non_finite {
+                                    for (d, &s) in dst.iter_mut().zip(src_seg.iter()) {
+                                        g += dg;
+                                        *d += s * g;
+                                    }
+                                } else {
+                                    for (d, &s) in dst.iter_mut().zip(src_seg.iter()) {
+                                        g += dg;
+                                        if s.is_finite() {
+                                            *d += s * g;
+                                        }
+                                    }
+                                }
+                                g_cur[k] = g1;
+                            }
+                            i0 = i1;
                         }
                     } else {
-                        for i in s_start..n_end {
-                            let s = f64::from(src[i]);
-                            if !s.is_finite() || s == 0.0 {
-                                continue;
-                            }
-                            let row = i * ch_count;
-                            for c in 0..ch_count {
-                                let g = target[c];
-                                if g != 0.0 {
-                                    mix[row + c] += s * g;
+                        let src_slice = &src[s_start..n_end];
+                        for &c in &active_chs[..active_len] {
+                            let g = target[c];
+                            if g != 0.0 {
+                                let dst = &mut mix[c * samples + s_start..c * samples + n_end];
+                                if !any_non_finite {
+                                    for (d, &s) in dst.iter_mut().zip(src_slice.iter()) {
+                                        *d += s * g;
+                                    }
+                                } else {
+                                    for (d, &s) in dst.iter_mut().zip(src_slice.iter()) {
+                                        if s.is_finite() {
+                                            *d += s * g;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1775,30 +1876,57 @@ impl Ac4SpatialRenderer {
         let mut lfe_rms = 0.0f64;
         if let Some(lfe_pcm) = scene.lfe.as_ref() {
             let n = samples.min(lfe_pcm.len());
-            let mut lfe_sq = 0.0f64;
-            if let Some(lfe_ch) = self.layout.lfe_channel {
-                for i in 0..n {
-                    let s = f64::from(lfe_pcm[i]);
-                    if s.is_finite() {
-                        lfe_sq += s * s;
-                        mix[i * ch_count + lfe_ch] += s;
-                    } else {
-                        self.non_finite_samples = self.non_finite_samples.saturating_add(1);
-                    }
-                }
-            } else if ch_count >= 2 {
-                for i in 0..n {
-                    let s = f64::from(lfe_pcm[i]);
-                    if s.is_finite() {
-                        lfe_sq += s * s;
-                        let row = i * ch_count;
-                        mix[row] += s * 0.25;
-                        mix[row + 1] += s * 0.25;
-                    } else {
-                        self.non_finite_samples = self.non_finite_samples.saturating_add(1);
-                    }
-                }
+            let mut lfe_sq_f32 = 0.0f32;
+            for &raw in &lfe_pcm[..n] {
+                lfe_sq_f32 += raw * raw;
             }
+            let lfe_ok = lfe_sq_f32.is_finite();
+            let lfe_sq = if lfe_ok {
+                if let Some(lfe_ch) = self.layout.lfe_channel {
+                    let dst = &mut mix[lfe_ch * samples..lfe_ch * samples + n];
+                    for (d, &s) in dst.iter_mut().zip(lfe_pcm[..n].iter()) {
+                        *d += s;
+                    }
+                } else if ch_count >= 2 {
+                    let (ch0, rest) = mix.split_at_mut(samples);
+                    let ch1 = &mut rest[..samples];
+                    for i in 0..n {
+                        let v = lfe_pcm[i] * 0.25;
+                        ch0[i] += v;
+                        ch1[i] += v;
+                    }
+                }
+                f64::from(lfe_sq_f32)
+            } else {
+                let mut acc = 0.0f64;
+                if let Some(lfe_ch) = self.layout.lfe_channel {
+                    let dst = &mut mix[lfe_ch * samples..lfe_ch * samples + n];
+                    for i in 0..n {
+                        let s = lfe_pcm[i];
+                        if s.is_finite() {
+                            acc += f64::from(s) * f64::from(s);
+                            dst[i] += s;
+                        } else {
+                            self.non_finite_samples = self.non_finite_samples.saturating_add(1);
+                        }
+                    }
+                } else if ch_count >= 2 {
+                    let (ch0, rest) = mix.split_at_mut(samples);
+                    let ch1 = &mut rest[..samples];
+                    for i in 0..n {
+                        let s = lfe_pcm[i];
+                        if s.is_finite() {
+                            acc += f64::from(s) * f64::from(s);
+                            let v = s * 0.25;
+                            ch0[i] += v;
+                            ch1[i] += v;
+                        } else {
+                            self.non_finite_samples = self.non_finite_samples.saturating_add(1);
+                        }
+                    }
+                }
+                acc
+            };
             if n > 0 {
                 lfe_rms = (lfe_sq / n as f64).sqrt();
             }
@@ -1815,24 +1943,23 @@ impl Ac4SpatialRenderer {
         let is_binaural = self.binaural.is_some();
 
         if is_binaural {
-            let mut spk_sq = [0.0f64; 16];
             let mg = if gain_linear.is_finite() {
-                f64::from(gain_linear).abs()
+                gain_linear.abs()
             } else {
                 1.0
             };
-            for i in 0..samples {
-                let row = i * ch_count;
-                for c in 0..spk_n {
-                    let v = mix[row + c] * mg;
-                    if v.is_finite() {
-                        spk_sq[c] += v * v;
-                    }
-                }
-            }
-            let inv_s = 1.0 / (samples as f64);
+            let inv_s = 1.0f32 / (samples as f32);
             for c in 0..spk_n {
-                speaker_rms[c] = (spk_sq[c] * inv_s).sqrt() as f32;
+                let plane = &mix[c * samples..(c + 1) * samples];
+                let mut sq = 0.0f32;
+                for &v in plane {
+                    sq += v * v;
+                }
+                speaker_rms[c] = if sq.is_finite() {
+                    (sq * inv_s).sqrt() * mg
+                } else {
+                    0.0
+                };
             }
             if let Some(bin) = self.binaural.as_mut() {
                 bin.push_virtual(
@@ -1848,27 +1975,43 @@ impl Ac4SpatialRenderer {
             self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
         } else {
             out_pcm.reserve(needed);
-            let spk_ramp = samples.min(256);
-            let inv_spk_ramp = 1.0 / (spk_ramp.max(1) as f64);
-            for i in 0..samples {
-                let row = i * ch_count;
-                let t = if i < spk_ramp {
-                    (i + 1) as f64 * inv_spk_ramp
-                } else {
-                    1.0
-                };
-                for c in 0..ch_count {
-                    let ch_gain = if c < AC4_MAX_CHANNELS {
-                        self.cur_spk_gains[c] + (self.controls.gains[c] - self.cur_spk_gains[c]) * t
+            let unity_spk = (0..ch_count.min(AC4_MAX_CHANNELS)).all(|c| {
+                (self.cur_spk_gains[c] - 1.0).abs() < 1.0e-7
+                    && (self.controls.gains[c] - 1.0).abs() < 1.0e-7
+            });
+            if unity_spk {
+                let old_len = out_pcm.len();
+                out_pcm.resize(old_len + needed, 0.0);
+                let dst_all = &mut out_pcm[old_len..];
+                for i in 0..samples {
+                    let row = i * ch_count;
+                    for c in 0..ch_count {
+                        dst_all[row + c] = mix[c * samples + i];
+                    }
+                }
+            } else {
+                let spk_ramp = samples.min(256);
+                let inv_spk_ramp = 1.0 / (spk_ramp.max(1) as f64);
+                for i in 0..samples {
+                    let t = if i < spk_ramp {
+                        (i + 1) as f64 * inv_spk_ramp
                     } else {
                         1.0
                     };
-                    let sv = (mix[row + c] * ch_gain) as f32;
-                    out_pcm.push(if sv.is_finite() { sv } else { 0.0 });
+                    for c in 0..ch_count {
+                        let ch_gain = if c < AC4_MAX_CHANNELS {
+                            self.cur_spk_gains[c]
+                                + (self.controls.gains[c] - self.cur_spk_gains[c]) * t
+                        } else {
+                            1.0
+                        };
+                        let sv = mix[c * samples + i] * (ch_gain as f32);
+                        out_pcm.push(if sv.is_finite() { sv } else { 0.0 });
+                    }
                 }
-            }
-            for c in 0..ch_count.min(AC4_MAX_CHANNELS) {
-                self.cur_spk_gains[c] = self.controls.gains[c];
+                for c in 0..ch_count.min(AC4_MAX_CHANNELS) {
+                    self.cur_spk_gains[c] = self.controls.gains[c];
+                }
             }
             self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
             let out_frames = (out_pcm.len() - out_start) / ch_count.max(1);
@@ -1945,6 +2088,7 @@ fn build_decoder(
     dec.set_error_concealment(true);
     dec.set_latency_mode(LatencyMode::Raw);
     dec.set_decoding_mode(DecodingMode::Full);
+    dec.set_ajoc_scene_only(true);
     if dialogue_enhancement_db > 0 {
         dec.set_dialogue_enhancement_gain_db(dialogue_enhancement_db.clamp(0, 12) as f32);
     }

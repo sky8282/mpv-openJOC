@@ -851,6 +851,7 @@ pub unsafe extern "C" fn joc_open_file(
 pub unsafe extern "C" fn joc_needs_bed_pcm(stream: *const JocStream) -> u32 {
     match stream.as_ref().map(|s| &s.backend) {
         Some(JocBackend::Legacy(_)) => 1,
+        Some(JocBackend::OpenJoc(eng)) => u32::from(eng.needs_bed_pcm()),
         _ => 0,
     }
 }
@@ -968,7 +969,10 @@ pub unsafe extern "C" fn joc_push_pcm(
                 Err(error) => report(error),
             }
         }
-        JocBackend::OpenJoc(_) => 0,
+        JocBackend::OpenJoc(eng) => match eng.push_pcm(samples, channels) {
+            Ok(()) => 0,
+            Err(error) => report(error),
+        },
     }
 }
 
@@ -1203,6 +1207,16 @@ pub unsafe extern "C" fn joc_set_controls(
         }
         JocBackend::OpenJoc(eng) => {
             eng.set_full_controls(fyaw, fpitch, froll, fx, fy, fz, ffocus, fheight);
+            if !gains.is_null() {
+                let mut obj_gains = [1.0f64; 16];
+                for (slot, value) in obj_gains
+                    .iter_mut()
+                    .zip(std::slice::from_raw_parts(gains, 16))
+                {
+                    *slot = f64::from(*value);
+                }
+                eng.set_object_gains(&obj_gains);
+            }
             0
         }
     }
@@ -1571,7 +1585,10 @@ pub unsafe extern "C" fn joc_flush_pending(stream: *mut JocStream) -> i32 {
             Ok(()) => 0,
             Err(error) => report(error),
         },
-        Some(JocBackend::OpenJoc(_)) => 0,
+        Some(JocBackend::OpenJoc(eng)) => match eng.flush_pending() {
+            Ok(()) => 0,
+            Err(error) => report(error),
+        },
         None => report("null stream"),
     }
 }

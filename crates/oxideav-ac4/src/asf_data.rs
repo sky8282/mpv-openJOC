@@ -26,8 +26,7 @@ use oxideav_core::bits::BitReader;
 use oxideav_core::{Error, Result};
 
 use crate::huffman::{
-    CB_DIM, HCB_SCALEFAC_CW, HCB_SCALEFAC_LEN, HCB_SNF_CW, HCB_SNF_LEN, UNSIGNED_CB, asf_hcb,
-    ext_decode, huff_decode, split_qspec,
+    CB_DIM, UNSIGNED_CB, asf_fast_hcb, ext_decode, scalefac_tree, snf_tree,
 };
 use crate::tables::num_sfb_48;
 
@@ -142,59 +141,138 @@ pub fn parse_asf_spectral_data(
     let end_bin = sfb_offset[max_sfb as usize] as usize;
     let mut quant_spec = vec![0i32; end_bin];
     let mut max_quant_idx = vec![0u32; max_sfb as usize];
+    let last = max_sfb as usize;
     for i in 0..sections.num_sec_lsf as usize {
         let cb = sections.sect_cb[i] as u32;
         if cb == 0 || cb > 11 {
             continue;
         }
-        let hcb =
-            asf_hcb(cb).ok_or_else(|| Error::invalid("ac4: asf_spectral_data: bad codebook"))?;
+        let fast =
+            asf_fast_hcb(cb).ok_or_else(|| Error::invalid("ac4: asf_spectral_data: bad codebook"))?;
+        let tree = &fast.tree;
+        let lut = fast.qspec_lut.as_slice();
         let dim = CB_DIM[cb as usize];
         let unsig = UNSIGNED_CB[cb as usize];
-        // A section may announce bands past `max_sfb` (a malformed or
-        // straddling length): the coded lines stop at the last band.
-        let last = max_sfb as usize;
         let sect_start_line = sfb_offset[(sections.sect_start[i] as usize).min(last)] as usize;
         let sect_end_line = sfb_offset[(sections.sect_end[i] as usize).min(last)] as usize;
         let mut k = sect_start_line;
-        let mut tmp = [0i32; 4];
-        while k < sect_end_line {
-            let cb_idx = huff_decode(br, hcb.len, hcb.cw)?;
-            split_qspec(hcb, cb_idx, &mut tmp);
-            let step = dim as usize;
-            // Table 40: the sign bits of the whole tuple come first
-            // (`quad_sign_bits` / `pair_sign_bits`, one per non-zero
-            // line of an unsigned codebook), then — codebook 11 only —
-            // one `ext_code` per line whose magnitude decoded to 16.
-            if unsig {
-                for q in tmp.iter_mut().take(step) {
-                    if *q != 0 && br.read_u32(1)? == 1 {
-                        *q = -*q;
+        if dim == 4 {
+            if !unsig {
+                while k < sect_end_line {
+                    let q4 = lut[tree.decode(br)? as usize];
+                    if k + 4 <= end_bin {
+                        quant_spec[k] = q4[0] as i32;
+                        quant_spec[k + 1] = q4[1] as i32;
+                        quant_spec[k + 2] = q4[2] as i32;
+                        quant_spec[k + 3] = q4[3] as i32;
+                    } else {
+                        for t in 0..4 {
+                            if k + t < end_bin {
+                                quant_spec[k + t] = q4[t] as i32;
+                            }
+                        }
                     }
+                    k += 4;
                 }
-            }
-            if cb == 11 {
-                for q in tmp.iter_mut().take(step) {
-                    if q.unsigned_abs() == 16 {
-                        let ext = ext_decode(br)? as i32;
-                        *q = if q.is_negative() { -ext } else { ext };
+            } else {
+                while k < sect_end_line {
+                    let q4 = lut[tree.decode(br)? as usize];
+                    let mut q0 = q4[0] as i32;
+                    let mut q1 = q4[1] as i32;
+                    let mut q2 = q4[2] as i32;
+                    let mut q3 = q4[3] as i32;
+                    if q0 != 0 && br.read_bit()? {
+                        q0 = -q0;
                     }
+                    if q1 != 0 && br.read_bit()? {
+                        q1 = -q1;
+                    }
+                    if q2 != 0 && br.read_bit()? {
+                        q2 = -q2;
+                    }
+                    if q3 != 0 && br.read_bit()? {
+                        q3 = -q3;
+                    }
+                    if k + 4 <= end_bin {
+                        quant_spec[k] = q0;
+                        quant_spec[k + 1] = q1;
+                        quant_spec[k + 2] = q2;
+                        quant_spec[k + 3] = q3;
+                    } else {
+                        let vals = [q0, q1, q2, q3];
+                        for t in 0..4 {
+                            if k + t < end_bin {
+                                quant_spec[k + t] = vals[t];
+                            }
+                        }
+                    }
+                    k += 4;
                 }
             }
-            for (t, &q) in tmp.iter().enumerate().take(step) {
-                if k + t < quant_spec.len() {
-                    quant_spec[k + t] = q;
+        } else if !unsig {
+            while k < sect_end_line {
+                let q4 = lut[tree.decode(br)? as usize];
+                if k + 2 <= end_bin {
+                    quant_spec[k] = q4[0] as i32;
+                    quant_spec[k + 1] = q4[1] as i32;
+                } else if k < end_bin {
+                    quant_spec[k] = q4[0] as i32;
                 }
+                k += 2;
             }
-            k += step;
+        } else if cb != 11 {
+            while k < sect_end_line {
+                let q4 = lut[tree.decode(br)? as usize];
+                let mut q0 = q4[0] as i32;
+                let mut q1 = q4[1] as i32;
+                if q0 != 0 && br.read_bit()? {
+                    q0 = -q0;
+                }
+                if q1 != 0 && br.read_bit()? {
+                    q1 = -q1;
+                }
+                if k + 2 <= end_bin {
+                    quant_spec[k] = q0;
+                    quant_spec[k + 1] = q1;
+                } else if k < end_bin {
+                    quant_spec[k] = q0;
+                }
+                k += 2;
+            }
+        } else {
+            while k < sect_end_line {
+                let q4 = lut[tree.decode(br)? as usize];
+                let mut q0 = q4[0] as i32;
+                let mut q1 = q4[1] as i32;
+                if q0 != 0 && br.read_bit()? {
+                    q0 = -q0;
+                }
+                if q1 != 0 && br.read_bit()? {
+                    q1 = -q1;
+                }
+                if q0 == 16 || q0 == -16 {
+                    let ext = ext_decode(br)? as i32;
+                    q0 = if q0 < 0 { -ext } else { ext };
+                }
+                if q1 == 16 || q1 == -16 {
+                    let ext = ext_decode(br)? as i32;
+                    q1 = if q1 < 0 { -ext } else { ext };
+                }
+                if k + 2 <= end_bin {
+                    quant_spec[k] = q0;
+                    quant_spec[k + 1] = q1;
+                } else if k < end_bin {
+                    quant_spec[k] = q0;
+                }
+                k += 2;
+            }
         }
     }
-    // Compute max_quant_idx per sfb.
     for sfb in 0..max_sfb as usize {
         let a = sfb_offset[sfb] as usize;
-        let b = sfb_offset[sfb + 1] as usize;
+        let b = (sfb_offset[sfb + 1] as usize).min(end_bin);
         let mut m: u32 = 0;
-        for &q in &quant_spec[a..b.min(quant_spec.len())] {
+        for &q in &quant_spec[a..b] {
             m = m.max(q.unsigned_abs());
         }
         max_quant_idx[sfb] = m;
@@ -220,21 +298,20 @@ pub fn parse_asf_scalefac_data(
     let mut scale_factor: i32 = reference_scale_factor as i32;
     let mut first_scf_found = false;
     let max_sfb_eff = max_sfb.min(num_sfb_lsf);
+    let sf_tree = scalefac_tree();
     for sfb in 0..max_sfb_eff as usize {
         let cb = sections.sfb_cb[sfb];
         if cb == 0 || max_quant_idx[sfb] == 0 {
             continue;
         }
         if first_scf_found {
-            let cw_idx = huff_decode(br, HCB_SCALEFAC_LEN, HCB_SCALEFAC_CW)?;
-            // dpcm: diff = cw_idx - 60 (index offset for the codebook).
+            let cw_idx = sf_tree.decode(br)?;
             scale_factor += cw_idx as i32 - 60;
         } else {
             first_scf_found = true;
         }
-        let sf = scale_factor;
-        let exp = (sf as f32 - 160.0) * 0.25;
-        sf_gain[sfb] = 2.0_f32.powf(exp);
+        let exp = (scale_factor as f32 - 160.0) * 0.25;
+        sf_gain[sfb] = exp.exp2();
     }
     Ok(sf_gain)
 }
@@ -261,11 +338,11 @@ pub fn parse_asf_snf_data(
         num_sfb_48(transform_length).ok_or_else(|| Error::invalid("ac4: snf: bad tl"))?;
     let mut dpcm_snf = vec![0i32; max_sfb as usize];
     let max_sfb_eff = max_sfb.min(num_sfb_lsf);
+    let tree = snf_tree();
     for sfb in 0..max_sfb_eff as usize {
         let cb = sections.sfb_cb[sfb];
         if cb == 0 || max_quant_idx[sfb] == 0 {
-            let idx = huff_decode(br, HCB_SNF_LEN, HCB_SNF_CW)?;
-            dpcm_snf[sfb] = idx as i32;
+            dpcm_snf[sfb] = tree.decode(br)? as i32;
         }
     }
     Ok(Some(dpcm_snf))
@@ -373,6 +450,7 @@ pub fn parse_asf_scalefac_data_grouped(
     let mut scale_factor: i32 = reference_scale_factor as i32;
     let mut first_scf_found = false;
     let mut out = Vec::with_capacity(n);
+    let sf_tree = scalefac_tree();
     for g in 0..n {
         let max_sfb = max_sfb_per_group[g];
         let tl = transform_length_per_group[g];
@@ -388,14 +466,13 @@ pub fn parse_asf_scalefac_data_grouped(
                 continue;
             }
             if first_scf_found {
-                let cw_idx = huff_decode(br, HCB_SCALEFAC_LEN, HCB_SCALEFAC_CW)?;
+                let cw_idx = sf_tree.decode(br)?;
                 scale_factor += cw_idx as i32 - 60;
             } else {
                 first_scf_found = true;
             }
-            let sf = scale_factor;
-            let exp = (sf as f32 - 160.0) * 0.25;
-            sf_gain[sfb] = 2.0_f32.powf(exp);
+            let exp = (scale_factor as f32 - 160.0) * 0.25;
+            sf_gain[sfb] = exp.exp2();
         }
         out.push(sf_gain);
     }
@@ -427,6 +504,7 @@ pub fn parse_asf_snf_data_grouped(
         return Ok(None);
     }
     let mut out = Vec::with_capacity(n);
+    let tree = snf_tree();
     for g in 0..n {
         let max_sfb = max_sfb_per_group[g];
         let tl = transform_length_per_group[g];
@@ -439,8 +517,7 @@ pub fn parse_asf_snf_data_grouped(
         for sfb in 0..max_sfb_eff as usize {
             let cb = sections.sfb_cb[sfb];
             if cb == 0 || mqi[sfb] == 0 {
-                let idx = huff_decode(br, HCB_SNF_LEN, HCB_SNF_CW)?;
-                dpcm_snf[sfb] = idx as i32;
+                dpcm_snf[sfb] = tree.decode(br)? as i32;
             }
         }
         out.push(dpcm_snf);
@@ -450,6 +527,49 @@ pub fn parse_asf_snf_data_grouped(
 
 /// Apply Pseudocode 18 (dequantisation reconstruction) to the raw
 /// quantised spectral lines and scale them by `sf_gain[sfb]`.
+fn pow43_table() -> &'static [f32; 1024] {
+    static T: std::sync::OnceLock<[f32; 1024]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0.0f32; 1024];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = (i as f32).powf(4.0 / 3.0);
+        }
+        t
+    })
+}
+
+pub(crate) fn dequantise_and_scale_into(
+    quant_spec: &[i32],
+    sf_gain: &[f32],
+    sfb_offset: &[u16],
+    max_sfb: u32,
+    scaled: &mut [f32],
+) {
+    let end_bin = (sfb_offset[max_sfb as usize] as usize).min(scaled.len());
+    let lut = pow43_table();
+    for sfb in 0..max_sfb as usize {
+        let gain = sf_gain[sfb];
+        if gain == 0.0 {
+            continue;
+        }
+        let a = sfb_offset[sfb] as usize;
+        let b = (sfb_offset[sfb + 1] as usize).min(end_bin);
+        for k in a..b {
+            let q = quant_spec[k];
+            if q == 0 {
+                continue;
+            }
+            let mag = q.unsigned_abs() as usize;
+            let rec = if mag < lut.len() {
+                lut[mag]
+            } else {
+                (mag as f32).powf(4.0 / 3.0)
+            };
+            scaled[k] = if q < 0 { -gain * rec } else { gain * rec };
+        }
+    }
+}
+
 pub fn dequantise_and_scale(
     quant_spec: &[i32],
     sf_gain: &[f32],
@@ -458,21 +578,7 @@ pub fn dequantise_and_scale(
 ) -> Vec<f32> {
     let end_bin = sfb_offset[max_sfb as usize] as usize;
     let mut scaled = vec![0.0_f32; end_bin];
-    for sfb in 0..max_sfb as usize {
-        let gain = sf_gain[sfb];
-        if gain == 0.0 {
-            continue;
-        }
-        let a = sfb_offset[sfb] as usize;
-        let b = sfb_offset[sfb + 1] as usize;
-        for k in a..b.min(end_bin) {
-            let q = quant_spec[k];
-            // rec_spec = sign(q) * |q|^(4/3).
-            let rec = (q.unsigned_abs() as f32).powf(4.0 / 3.0);
-            let rec_signed = if q < 0 { -rec } else { rec };
-            scaled[k] = gain * rec_signed;
-        }
-    }
+    dequantise_and_scale_into(quant_spec, sf_gain, sfb_offset, max_sfb, &mut scaled);
     scaled
 }
 

@@ -1,12 +1,17 @@
 /subprojects/*
 !/subprojects/packagefiles
 !/subprojects/*.wrap
-crates/joc-native/target/
+
+target/
+/build/
+/dist/
+/macos编译用/
 
 .DS_Store
+*.bak
+/*.txt
 
-crates/joc-native/target/
-dist/
-macos编译用/
-未命名.txt
-说明.txt
+/mpv
+/mpv.exe
+/mpv.com
+/airpods-joc-udp

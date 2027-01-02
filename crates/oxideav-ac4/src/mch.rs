@@ -339,9 +339,21 @@ pub fn parse_two_channel_data_ex(
     if enable_mdct_stereo {
         let ti = parse_asf_transform_info(br, frame_len_base)?;
         let psy = parse_asf_psy_info(br, &ti, frame_len_base, false, false)?;
-        let chparam = parse_chparam_info(br, &shared_sf_info_grid(&ti, &psy))?;
-        let mut scaled = decode_mch_sf_data_channels(br, &ti, &psy, 2);
-        apply_channel_data_matrix(&mut scaled, &ti, &psy, ChannelDataMatrix::Two(&chparam));
+        let layout = crate::asf_blocks::AsfLayout::new(&ti, &psy, psy.max_sfb_0, psy.max_sfb_1);
+        let grid = match layout.as_ref() {
+            Some(l) => l.grid(),
+            None => vec![psy.max_sfb_0; psy.num_window_groups.max(1) as usize],
+        };
+        let chparam = parse_chparam_info(br, &grid)?;
+        let mut scaled = decode_mch_sf_data_channels_with_layout(br, layout.as_ref(), 2);
+        if let Some(l) = layout.as_ref() {
+            apply_channel_data_matrix_with_layout(
+                &mut scaled,
+                l,
+                &grid,
+                ChannelDataMatrix::Two(&chparam),
+            );
+        }
         Ok((
             TwoChannelData {
                 transform_info: Some(ti),
@@ -448,14 +460,21 @@ pub fn parse_three_channel_data(
 ) -> Result<ThreeChannelData> {
     let ti = parse_asf_transform_info(br, frame_len_base)?;
     let psy = parse_asf_psy_info(br, &ti, frame_len_base, false, false)?;
-    let info = parse_three_channel_info(br, &shared_sf_info_grid(&ti, &psy))?;
-    let mut scaled = decode_mch_sf_data_channels(br, &ti, &psy, 3);
-    apply_channel_data_matrix(
-        &mut scaled,
-        &ti,
-        &psy,
-        ChannelDataMatrix::Three(info.chel_matsel, &info.chparam),
-    );
+    let layout = crate::asf_blocks::AsfLayout::new(&ti, &psy, psy.max_sfb_0, psy.max_sfb_1);
+    let grid = match layout.as_ref() {
+        Some(l) => l.grid(),
+        None => vec![psy.max_sfb_0; psy.num_window_groups.max(1) as usize],
+    };
+    let info = parse_three_channel_info(br, &grid)?;
+    let mut scaled = decode_mch_sf_data_channels_with_layout(br, layout.as_ref(), 3);
+    if let Some(l) = layout.as_ref() {
+        apply_channel_data_matrix_with_layout(
+            &mut scaled,
+            l,
+            &grid,
+            ChannelDataMatrix::Three(info.chel_matsel, &info.chparam),
+        );
+    }
     Ok(ThreeChannelData {
         transform_info: Some(ti),
         psy_info: Some(psy),
@@ -464,21 +483,27 @@ pub fn parse_three_channel_data(
     })
 }
 
-/// `four_channel_data()` per Table 28 — outer shell + 4x `sf_data(ASF)`.
 pub fn parse_four_channel_data(
     br: &mut BitReader<'_>,
     frame_len_base: u32,
 ) -> Result<FourChannelData> {
     let ti = parse_asf_transform_info(br, frame_len_base)?;
     let psy = parse_asf_psy_info(br, &ti, frame_len_base, false, false)?;
-    let info = parse_four_channel_info(br, &shared_sf_info_grid(&ti, &psy))?;
-    let mut scaled = decode_mch_sf_data_channels(br, &ti, &psy, 4);
-    apply_channel_data_matrix(
-        &mut scaled,
-        &ti,
-        &psy,
-        ChannelDataMatrix::Four(&info.chparam),
-    );
+    let layout = crate::asf_blocks::AsfLayout::new(&ti, &psy, psy.max_sfb_0, psy.max_sfb_1);
+    let grid = match layout.as_ref() {
+        Some(l) => l.grid(),
+        None => vec![psy.max_sfb_0; psy.num_window_groups.max(1) as usize],
+    };
+    let info = parse_four_channel_info(br, &grid)?;
+    let mut scaled = decode_mch_sf_data_channels_with_layout(br, layout.as_ref(), 4);
+    if let Some(l) = layout.as_ref() {
+        apply_channel_data_matrix_with_layout(
+            &mut scaled,
+            l,
+            &grid,
+            ChannelDataMatrix::Four(&info.chparam),
+        );
+    }
     Ok(FourChannelData {
         transform_info: Some(ti),
         psy_info: Some(psy),
@@ -487,21 +512,27 @@ pub fn parse_four_channel_data(
     })
 }
 
-/// `five_channel_data()` per Table 29 — outer shell + 5x `sf_data(ASF)`.
 pub fn parse_five_channel_data(
     br: &mut BitReader<'_>,
     frame_len_base: u32,
 ) -> Result<FiveChannelData> {
     let ti = parse_asf_transform_info(br, frame_len_base)?;
     let psy = parse_asf_psy_info(br, &ti, frame_len_base, false, false)?;
-    let info = parse_five_channel_info(br, &shared_sf_info_grid(&ti, &psy))?;
-    let mut scaled = decode_mch_sf_data_channels(br, &ti, &psy, 5);
-    apply_channel_data_matrix(
-        &mut scaled,
-        &ti,
-        &psy,
-        ChannelDataMatrix::Five(info.chel_matsel, &info.chparam),
-    );
+    let layout = crate::asf_blocks::AsfLayout::new(&ti, &psy, psy.max_sfb_0, psy.max_sfb_1);
+    let grid = match layout.as_ref() {
+        Some(l) => l.grid(),
+        None => vec![psy.max_sfb_0; psy.num_window_groups.max(1) as usize],
+    };
+    let info = parse_five_channel_info(br, &grid)?;
+    let mut scaled = decode_mch_sf_data_channels_with_layout(br, layout.as_ref(), 5);
+    if let Some(l) = layout.as_ref() {
+        apply_channel_data_matrix_with_layout(
+            &mut scaled,
+            l,
+            &grid,
+            ChannelDataMatrix::Five(info.chel_matsel, &info.chparam),
+        );
+    }
     Ok(FiveChannelData {
         transform_info: Some(ti),
         psy_info: Some(psy),
@@ -510,55 +541,32 @@ pub fn parse_five_channel_data(
     })
 }
 
-/// Walk `n_channels` consecutive `sf_data(ASF)` bodies sharing the same
-/// `(transform_info, psy_info)` per Tables 26 / 27 / 28 / 29 of TS 103
-/// 190-1.
-///
-/// Each body decodes as one `asf_section_data()` then `asf_spectral_data()`
-/// then `asf_scalefac_data()` then `asf_snf_data()` chain (§4.2.8.3-6) and
-/// produces a dequantised + scaled MDCT spectrum of length
-/// `sfb_offset[max_sfb]`. The Huffman codebooks reused from
-/// [`crate::huffman`] are: `HCB_1` .. `HCB_11` for spectral lines (per
-/// `sect_cb`), `HCB_SCALEFAC` (codebook ID `SCF`, 121 entries) for
-/// scale-factor DPCM and `HCB_SNF` (22 entries) for spectral noise
-/// fill. Annex A.1 shares the codebooks across mono / stereo /
-/// multichannel — there is no separate "MCH" codebook set.
-///
-/// Bodies past a Huffman / bit-stream miss return `None` for the
-/// remaining channels (we can't re-sync mid-bitstream); the entries
-/// before the miss are still populated.
-///
-/// Round 24 extends the previous (long-frame, `num_window_groups == 1`)
-/// path to also walk **short / grouped** frames where
-/// `num_window_groups > 1`. In that case each per-channel body fires
-/// `num_window_groups` independent
-/// `(asf_section_data + asf_spectral_data + asf_scalefac_data +
-/// asf_snf_data)` cycles — one per window group — and the
-/// per-channel spectrum is the concatenation of the
-/// `num_window_groups` per-group spectra (each of length
-/// `sfb_offset[max_sfb]` at the per-window transform length).
-/// `b_dual_maxsfb == 0` means the same `max_sfb_0` applies to every
-/// group; per-group `max_sfb` selection (Pseudocode 5
-/// `get_max_sfb(g)`) collapses to that single value for the
-/// non-side-channel multichannel path.
+fn decode_mch_sf_data_channels_with_layout(
+    br: &mut BitReader<'_>,
+    layout: Option<&crate::asf_blocks::AsfLayout>,
+    n_channels: usize,
+) -> Vec<Option<Vec<f32>>> {
+    let mut out = vec![None; n_channels];
+    let Some(layout) = layout else {
+        return out;
+    };
+    for slot in out.iter_mut() {
+        match crate::asf_blocks::decode_sf_data(br, layout) {
+            Some(v) => *slot = Some(v),
+            None => break,
+        }
+    }
+    out
+}
+
 pub(crate) fn decode_mch_sf_data_channels(
     br: &mut BitReader<'_>,
     ti: &AsfTransformInfo,
     psy: &AsfPsyInfo,
     n_channels: usize,
 ) -> Vec<Option<Vec<f32>>> {
-    let mut out = vec![None; n_channels];
-    let Some(layout) = crate::asf_blocks::AsfLayout::new(ti, psy, psy.max_sfb_0, psy.max_sfb_1)
-    else {
-        return out;
-    };
-    for slot in out.iter_mut() {
-        match crate::asf_blocks::decode_sf_data(br, &layout) {
-            Some(v) => *slot = Some(v),
-            None => break,
-        }
-    }
-    out
+    let layout = crate::asf_blocks::AsfLayout::new(ti, psy, psy.max_sfb_0, psy.max_sfb_1);
+    decode_mch_sf_data_channels_with_layout(br, layout.as_ref(), n_channels)
 }
 
 // =====================================================================
@@ -718,20 +726,83 @@ enum ChannelDataMatrix<'a> {
 /// A track that failed to decode leaves the element untouched (the
 /// matrix needs every input), as does a `chel_matsel` outside
 /// Tables 178 / 179.
-fn apply_channel_data_matrix(
+#[inline]
+fn apply_2ch_ms_slice(v0: &mut [f32], v1: &mut [f32]) {
+    let n = v0.len().min(v1.len());
+    let mut k = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vaddq_f32, vld1q_f32, vst1q_f32, vsubq_f32};
+        let p0 = v0.as_mut_ptr();
+        let p1 = v1.as_mut_ptr();
+        while k + 4 <= n {
+            let x0 = vld1q_f32(p0.add(k));
+            let x1 = vld1q_f32(p1.add(k));
+            vst1q_f32(p0.add(k), vaddq_f32(x0, x1));
+            vst1q_f32(p1.add(k), vsubq_f32(x0, x1));
+            k += 4;
+        }
+    }
+    while k < n {
+        let x0 = v0[k];
+        let x1 = v1[k];
+        v0[k] = x0 + x1;
+        v1[k] = x0 - x1;
+        k += 1;
+    }
+}
+
+#[inline]
+fn apply_2ch_mat_slice(v0: &mut [f32], v1: &mut [f32], a: f32, b: f32, c: f32, d: f32) {
+    let n = v0.len().min(v1.len());
+    let mut k = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+        let p0 = v0.as_mut_ptr();
+        let p1 = v1.as_mut_ptr();
+        let va = vdupq_n_f32(a);
+        let vb = vdupq_n_f32(b);
+        let vc = vdupq_n_f32(c);
+        let vd = vdupq_n_f32(d);
+        while k + 4 <= n {
+            let x0 = vld1q_f32(p0.add(k));
+            let x1 = vld1q_f32(p1.add(k));
+            vst1q_f32(p0.add(k), vfmaq_f32(vmulq_f32(va, x0), vb, x1));
+            vst1q_f32(p1.add(k), vfmaq_f32(vmulq_f32(vc, x0), vd, x1));
+            k += 4;
+        }
+    }
+    while k < n {
+        let x0 = v0[k];
+        let x1 = v1[k];
+        v0[k] = a * x0 + b * x1;
+        v1[k] = c * x0 + d * x1;
+        k += 1;
+    }
+}
+
+fn apply_channel_data_matrix_with_layout(
     tracks: &mut [Option<Vec<f32>>],
-    ti: &AsfTransformInfo,
-    psy: &AsfPsyInfo,
+    layout: &crate::asf_blocks::AsfLayout,
+    grid: &[u32],
     which: ChannelDataMatrix<'_>,
 ) {
+    let all_none = match which {
+        ChannelDataMatrix::Two(cp) => cp.sap_mode == 0,
+        ChannelDataMatrix::Three(_, cps) => cps.iter().all(|c| c.sap_mode == 0),
+        ChannelDataMatrix::Four(cps) => cps.iter().all(|c| c.sap_mode == 0),
+        ChannelDataMatrix::Five(_, cps) => cps.iter().all(|c| c.sap_mode == 0),
+    };
+    if all_none {
+        return;
+    }
     let n = tracks.len();
     if n < 2 || tracks.iter().any(|t| t.is_none()) {
         return;
     }
-    let Some(layout) = crate::asf_blocks::AsfLayout::new(ti, psy, psy.max_sfb_0, psy.max_sfb_1)
-    else {
-        return;
-    };
     let need = layout.out_len();
     if tracks
         .iter()
@@ -739,80 +810,209 @@ fn apply_channel_data_matrix(
     {
         return;
     }
-    let grid = layout.grid();
     let groups = layout.groups.len();
-    let quartets = |cp: &ChparamInfo| crate::asf::extract_sap_abcd(cp, &grid).abcd;
-    let rows: Vec<Vec<Vec<Quartet>>> = match which {
-        ChannelDataMatrix::Two(cp) => vec![quartets(cp)],
-        ChannelDataMatrix::Three(_, cps) => cps.iter().map(quartets).collect(),
-        ChannelDataMatrix::Four(cps) => cps.iter().map(quartets).collect(),
-        ChannelDataMatrix::Five(_, cps) => cps.iter().map(quartets).collect(),
-    };
     let identity: Quartet = (1.0, 0.0, 0.0, 1.0);
-    let q = |i: usize, g: usize, sfb: usize| -> Quartet {
-        rows.get(i)
-            .and_then(|r| r.get(g))
-            .and_then(|r| r.get(sfb))
-            .copied()
-            .unwrap_or(identity)
-    };
-    let mut x = [0.0f32; 5];
-    for g in 0..groups {
-        for sfb in 0..layout.groups[g].max_sfb as usize {
-            // Build this tile's matrix (row-major, n × n).
-            let mut m = [[0.0f32; 5]; 5];
-            match which {
-                ChannelDataMatrix::Two(_) => {
-                    let (a, b, c, d) = q(0, g, sfb);
-                    m[0][..2].copy_from_slice(&[a, b]);
-                    m[1][..2].copy_from_slice(&[c, d]);
-                }
-                ChannelDataMatrix::Three(sel, _) => {
-                    let Some(t) = table_178_matrix(sel, q(0, g, sfb), q(1, g, sfb)) else {
-                        return;
-                    };
-                    for (dst, src) in m.iter_mut().zip(t.iter()) {
-                        dst[..3].copy_from_slice(src);
+    match which {
+        ChannelDataMatrix::Two(cp) => {
+            if n < 2 {
+                return;
+            }
+            let (t0, t1) = tracks.split_at_mut(1);
+            let (Some(v0), Some(v1)) = (t0[0].as_deref_mut(), t1[0].as_deref_mut()) else {
+                return;
+            };
+            if cp.sap_mode == 2 {
+                for g in 0..groups {
+                    for sfb in 0..layout.groups[g].max_sfb as usize {
+                        for r in layout.band_ranges(g, sfb) {
+                            apply_2ch_ms_slice(&mut v0[r.clone()], &mut v1[r]);
+                        }
                     }
                 }
-                ChannelDataMatrix::Four(_) => {
-                    let t = four_channel_matrix(&[
-                        q(0, g, sfb),
-                        q(1, g, sfb),
-                        q(2, g, sfb),
-                        q(3, g, sfb),
-                    ]);
-                    for (dst, src) in m.iter_mut().zip(t.iter()) {
-                        dst[..4].copy_from_slice(src);
+                return;
+            }
+            let abcd = crate::asf::extract_sap_abcd(cp, grid).abcd;
+            for g in 0..groups {
+                for sfb in 0..layout.groups[g].max_sfb as usize {
+                    let (a, b, c, d) = abcd
+                        .get(g)
+                        .and_then(|r| r.get(sfb))
+                        .copied()
+                        .unwrap_or(identity);
+                    if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 {
+                        continue;
                     }
-                }
-                ChannelDataMatrix::Five(sel, _) => {
-                    let p = [
-                        q(0, g, sfb),
-                        q(1, g, sfb),
-                        q(2, g, sfb),
-                        q(3, g, sfb),
-                        q(4, g, sfb),
-                    ];
-                    let Some(t) = table_179_matrix(sel, &p) else {
-                        return;
-                    };
-                    m = t;
+                    if a == 1.0 && b == 1.0 && c == 1.0 && d == -1.0 {
+                        for r in layout.band_ranges(g, sfb) {
+                            apply_2ch_ms_slice(&mut v0[r.clone()], &mut v1[r]);
+                        }
+                    } else {
+                        for r in layout.band_ranges(g, sfb) {
+                            apply_2ch_mat_slice(&mut v0[r.clone()], &mut v1[r], a, b, c, d);
+                        }
+                    }
                 }
             }
-            for k in layout.band_ranges(g, sfb).flatten() {
-                for (i, t) in tracks.iter().enumerate() {
-                    x[i] = t.as_ref().map(|v| v[k]).unwrap_or(0.0);
+        }
+        ChannelDataMatrix::Three(sel, cps) => {
+            if n < 3 {
+                return;
+            }
+            let (s0, rest) = tracks.split_at_mut(1);
+            let (s1, s2) = rest.split_at_mut(1);
+            let (Some(v0), Some(v1), Some(v2)) =
+                (s0[0].as_deref_mut(), s1[0].as_deref_mut(), s2[0].as_deref_mut())
+            else {
+                return;
+            };
+            let r0 = crate::asf::extract_sap_abcd(&cps[0], grid).abcd;
+            let r1 = crate::asf::extract_sap_abcd(&cps[1], grid).abcd;
+            for g in 0..groups {
+                for sfb in 0..layout.groups[g].max_sfb as usize {
+                    let q0 = r0.get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let q1 = r1.get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let Some(m) = table_178_matrix(sel, q0, q1) else {
+                        return;
+                    };
+                    if q0 == identity && q1 == identity {
+                        continue;
+                    }
+                    for r in layout.band_ranges(g, sfb) {
+                        for k in r {
+                            let (x0, x1, x2) = (v0[k], v1[k], v2[k]);
+                            v0[k] = m[0][0] * x0 + m[0][1] * x1 + m[0][2] * x2;
+                            v1[k] = m[1][0] * x0 + m[1][1] * x1 + m[1][2] * x2;
+                            v2[k] = m[2][0] * x0 + m[2][1] * x1 + m[2][2] * x2;
+                        }
+                    }
                 }
-                for (o, t) in tracks.iter_mut().enumerate() {
-                    let y: f32 = (0..n).map(|i| m[o][i] * x[i]).sum();
-                    if let Some(v) = t.as_mut() {
-                        v[k] = y;
+            }
+        }
+        ChannelDataMatrix::Four(cps) => {
+            if n < 4 {
+                return;
+            }
+            let (s0, rest) = tracks.split_at_mut(1);
+            let (s1, rest) = rest.split_at_mut(1);
+            let (s2, s3) = rest.split_at_mut(1);
+            let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
+                s0[0].as_deref_mut(),
+                s1[0].as_deref_mut(),
+                s2[0].as_deref_mut(),
+                s3[0].as_deref_mut(),
+            ) else {
+                return;
+            };
+            let rows: Vec<Vec<Vec<Quartet>>> =
+                cps.iter().map(|cp| crate::asf::extract_sap_abcd(cp, grid).abcd).collect();
+            for g in 0..groups {
+                for sfb in 0..layout.groups[g].max_sfb as usize {
+                    let q0 = rows[0].get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let q1 = rows[1].get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let q2 = rows[2].get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let q3 = rows[3].get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    if q0 == identity && q1 == identity && q2 == identity && q3 == identity {
+                        continue;
+                    }
+                    let m = four_channel_matrix(&[q0, q1, q2, q3]);
+                    for r in layout.band_ranges(g, sfb) {
+                        for k in r {
+                            let (x0, x1, x2, x3) = (v0[k], v1[k], v2[k], v3[k]);
+                            v0[k] = m[0][0] * x0 + m[0][1] * x1 + m[0][2] * x2 + m[0][3] * x3;
+                            v1[k] = m[1][0] * x0 + m[1][1] * x1 + m[1][2] * x2 + m[1][3] * x3;
+                            v2[k] = m[2][0] * x0 + m[2][1] * x1 + m[2][2] * x2 + m[2][3] * x3;
+                            v3[k] = m[3][0] * x0 + m[3][1] * x1 + m[3][2] * x2 + m[3][3] * x3;
+                        }
+                    }
+                }
+            }
+        }
+        ChannelDataMatrix::Five(sel, cps) => {
+            if n < 5 {
+                return;
+            }
+            let (s0, rest) = tracks.split_at_mut(1);
+            let (s1, rest) = rest.split_at_mut(1);
+            let (s2, rest) = rest.split_at_mut(1);
+            let (s3, s4) = rest.split_at_mut(1);
+            let (Some(v0), Some(v1), Some(v2), Some(v3), Some(v4)) = (
+                s0[0].as_deref_mut(),
+                s1[0].as_deref_mut(),
+                s2[0].as_deref_mut(),
+                s3[0].as_deref_mut(),
+                s4[0].as_deref_mut(),
+            ) else {
+                return;
+            };
+            let rows: Vec<Vec<Vec<Quartet>>> =
+                cps.iter().map(|cp| crate::asf::extract_sap_abcd(cp, grid).abcd).collect();
+            for g in 0..groups {
+                for sfb in 0..layout.groups[g].max_sfb as usize {
+                    let q0 = rows[0].get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let q1 = rows[1].get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let q2 = rows[2].get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let q3 = rows[3].get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let q4 = rows[4].get(g).and_then(|r| r.get(sfb)).copied().unwrap_or(identity);
+                    let Some(m) = table_179_matrix(sel, &[q0, q1, q2, q3, q4]) else {
+                        return;
+                    };
+                    if q0 == identity
+                        && q1 == identity
+                        && q2 == identity
+                        && q3 == identity
+                        && q4 == identity
+                    {
+                        continue;
+                    }
+                    for r in layout.band_ranges(g, sfb) {
+                        for k in r {
+                            let (x0, x1, x2, x3, x4) = (v0[k], v1[k], v2[k], v3[k], v4[k]);
+                            v0[k] = m[0][0] * x0
+                                + m[0][1] * x1
+                                + m[0][2] * x2
+                                + m[0][3] * x3
+                                + m[0][4] * x4;
+                            v1[k] = m[1][0] * x0
+                                + m[1][1] * x1
+                                + m[1][2] * x2
+                                + m[1][3] * x3
+                                + m[1][4] * x4;
+                            v2[k] = m[2][0] * x0
+                                + m[2][1] * x1
+                                + m[2][2] * x2
+                                + m[2][3] * x3
+                                + m[2][4] * x4;
+                            v3[k] = m[3][0] * x0
+                                + m[3][1] * x1
+                                + m[3][2] * x2
+                                + m[3][3] * x3
+                                + m[3][4] * x4;
+                            v4[k] = m[4][0] * x0
+                                + m[4][1] * x1
+                                + m[4][2] * x2
+                                + m[4][3] * x3
+                                + m[4][4] * x4;
+                        }
                     }
                 }
             }
         }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn apply_channel_data_matrix(
+    tracks: &mut [Option<Vec<f32>>],
+    ti: &AsfTransformInfo,
+    psy: &AsfPsyInfo,
+    which: ChannelDataMatrix<'_>,
+) {
+    let Some(layout) = crate::asf_blocks::AsfLayout::new(ti, psy, psy.max_sfb_0, psy.max_sfb_1)
+    else {
+        return;
+    };
+    let grid = layout.grid();
+    apply_channel_data_matrix_with_layout(tracks, &layout, &grid, which);
 }
 
 // =====================================================================

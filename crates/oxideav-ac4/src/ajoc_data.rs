@@ -101,6 +101,8 @@ pub fn parse_ajoc_data(
         }
         let nb = ctrl.num_bands[o] as usize;
         let qs = ctrl.quant_select[o];
+        mix_mtx_dry[o].reserve(num_dp);
+        mix_mtx_wet[o].reserve(num_dp);
         for dp in 0..num_dp {
             let b_dfonly = dp == 0 && b_nodt;
             let mut dry_rows: Vec<AjocHuffRow> = Vec::with_capacity(num_dmx);
@@ -216,6 +218,41 @@ fn adapt_prev_row(
     }
 }
 
+struct AjocDequantLuts {
+    dry_fine: [f64; 101],
+    dry_coarse: [f64; 51],
+    wet_fine: [f64; 41],
+    wet_coarse: [f64; 21],
+}
+
+fn ajoc_dequant_luts() -> &'static AjocDequantLuts {
+    static LUTS: std::sync::OnceLock<AjocDequantLuts> = std::sync::OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut dry_fine = [0.0f64; 101];
+        for (i, slot) in dry_fine.iter_mut().enumerate() {
+            *slot = dequantize_dry(i as u32, AjocQuantMode::Fine);
+        }
+        let mut dry_coarse = [0.0f64; 51];
+        for (i, slot) in dry_coarse.iter_mut().enumerate() {
+            *slot = dequantize_dry(i as u32, AjocQuantMode::Coarse);
+        }
+        let mut wet_fine = [0.0f64; 41];
+        for (i, slot) in wet_fine.iter_mut().enumerate() {
+            *slot = dequantize_wet(i as u32, AjocQuantMode::Fine);
+        }
+        let mut wet_coarse = [0.0f64; 21];
+        for (i, slot) in wet_coarse.iter_mut().enumerate() {
+            *slot = dequantize_wet(i as u32, AjocQuantMode::Coarse);
+        }
+        AjocDequantLuts {
+            dry_fine,
+            dry_coarse,
+            wet_fine,
+            wet_coarse,
+        }
+    })
+}
+
 pub fn dequantize_ajoc_frame(
     ctrl: &AjocCtrlInfo,
     data: &AjocData,
@@ -285,8 +322,20 @@ pub fn dequantize_ajoc_frame(
             state.prev_num_bands[o] = nb as u32;
             state.prev_quant_select[o] = qs;
         }
+        let luts = ajoc_dequant_luts();
+        let (dry_lut, wet_lut): (&[f64], &[f64]) = match qs {
+            AjocQuantMode::Fine => (&luts.dry_fine, &luts.wet_fine),
+            AjocQuantMode::Coarse => (&luts.dry_coarse, &luts.wet_coarse),
+        };
+        let dry_zero_idx = qs.zero_index(AjocMatrixKind::Dry) as i32;
+        let wet_zero_idx = qs.zero_index(AjocMatrixKind::Wet) as i32;
+        let dry_zero_val = dry_lut[dry_zero_idx as usize];
+        let wet_zero_val = wet_lut[wet_zero_idx as usize];
+        let dry_nquant = dry_lut.len() as i32;
+        let wet_nquant = wet_lut.len() as i32;
+        matrices.dry_dq[o].reserve(num_dp);
+        matrices.wet_dq[o].reserve(num_dp);
         for dp in 0..num_dp {
-            // Dry matrix rows.
             let mut dry_dq = Vec::with_capacity(num_dmx);
             for ch in 0..num_dmx {
                 let row = data
@@ -303,20 +352,27 @@ pub fn dequantize_ajoc_frame(
                 if prev.len() < nb {
                     return Err(Error::invalid("ac4: A-JOC diff state undersized (bands)"));
                 }
-                let (diff_type, deltas, present) = match row {
-                    Some((dt, d)) => (*dt, d.as_slice(), true),
-                    None => (AjocDiffType::Freq, &[][..], false),
-                };
-                let q = differential_decode_dry(deltas, diff_type, qs, present, &mut prev[..nb]);
-                let nquant = qs.nquant(AjocMatrixKind::Dry) as i32;
-                if q.iter().any(|&v| !(0..nquant).contains(&v)) {
-                    return Err(Error::invalid("ac4: A-JOC dry index out of range"));
+                match row {
+                    None => {
+                        prev[..nb].fill(dry_zero_idx);
+                        dry_dq.push(vec![dry_zero_val; nb]);
+                    }
+                    Some((dt, d)) => {
+                        let q =
+                            differential_decode_dry(d.as_slice(), *dt, qs, true, &mut prev[..nb]);
+                        let mut vals = Vec::with_capacity(q.len());
+                        for &v in &q {
+                            if !(0..dry_nquant).contains(&v) {
+                                return Err(Error::invalid("ac4: A-JOC dry index out of range"));
+                            }
+                            vals.push(dry_lut[v as usize]);
+                        }
+                        dry_dq.push(vals);
+                    }
                 }
-                dry_dq.push(q.iter().map(|&v| dequantize_dry(v as u32, qs)).collect());
             }
             matrices.dry_dq[o].push(dry_dq);
 
-            // Wet matrix rows.
             let mut wet_dq = Vec::with_capacity(num_decorr);
             for de in 0..num_decorr {
                 let row = data
@@ -333,16 +389,24 @@ pub fn dequantize_ajoc_frame(
                 if prev.len() < nb {
                     return Err(Error::invalid("ac4: A-JOC diff state undersized (bands)"));
                 }
-                let (diff_type, deltas, present) = match row {
-                    Some((dt, d)) => (*dt, d.as_slice(), true),
-                    None => (AjocDiffType::Freq, &[][..], false),
-                };
-                let q = differential_decode_wet(deltas, diff_type, qs, present, &mut prev[..nb]);
-                let nquant = qs.nquant(AjocMatrixKind::Wet) as i32;
-                if q.iter().any(|&v| !(0..nquant).contains(&v)) {
-                    return Err(Error::invalid("ac4: A-JOC wet index out of range"));
+                match row {
+                    None => {
+                        prev[..nb].fill(wet_zero_idx);
+                        wet_dq.push(vec![wet_zero_val; nb]);
+                    }
+                    Some((dt, d)) => {
+                        let q =
+                            differential_decode_wet(d.as_slice(), *dt, qs, true, &mut prev[..nb]);
+                        let mut vals = Vec::with_capacity(q.len());
+                        for &v in &q {
+                            if !(0..wet_nquant).contains(&v) {
+                                return Err(Error::invalid("ac4: A-JOC wet index out of range"));
+                            }
+                            vals.push(wet_lut[v as usize]);
+                        }
+                        wet_dq.push(vals);
+                    }
                 }
-                wet_dq.push(q.iter().map(|&v| dequantize_wet(v as u32, qs)).collect());
             }
             matrices.wet_dq[o].push(wet_dq);
         }

@@ -38,13 +38,185 @@ pub struct Hcb {
 /// Binary decode tree of one `(lens, cws)` codebook: `nodes[n][bit]`
 /// is `0` for "no codeword continues here", a positive node index, or
 /// `−(index + 1)` for the codeword `index` ending on that bit.
+const FAST_LUT_BITS: u32 = 9;
+const FAST_LUT_SIZE: usize = 1 << FAST_LUT_BITS;
+
+thread_local! {
+    static FAST_BIT_BINDING: std::cell::Cell<Option<(usize, *const u8, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct FastBitScope<'a> {
+    prev: Option<(usize, *const u8, usize)>,
+    _marker: core::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> FastBitScope<'a> {
+    #[inline]
+    pub(crate) fn new(br_id: usize, data: &'a [u8]) -> Self {
+        let cur = Some((br_id, data.as_ptr(), data.len()));
+        let prev = FAST_BIT_BINDING.with(|cell| cell.replace(cur));
+        Self {
+            prev,
+            _marker: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for FastBitScope<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.prev;
+        FAST_BIT_BINDING.with(|cell| cell.set(prev));
+    }
+}
+
+pub(crate) struct FastBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+    buf: u64,
+    avail: u32,
+}
+
+impl<'a> FastBitReader<'a> {
+    #[inline]
+    pub(crate) fn new(data: &'a [u8], start_bit: usize) -> Self {
+        let mut r = Self {
+            data,
+            bit_pos: start_bit,
+            buf: 0,
+            avail: 0,
+        };
+        r.refill();
+        r
+    }
+
+    #[inline(always)]
+    pub(crate) fn bit_pos(&self) -> usize {
+        self.bit_pos
+    }
+
+    #[inline(always)]
+    pub(crate) fn refill(&mut self) {
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = (self.bit_pos & 7) as u32;
+        let len = self.data.len();
+        if byte_idx + 8 <= len {
+            let word = u64::from_be_bytes(
+                self.data[byte_idx..byte_idx + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            self.buf = word << bit_off;
+            self.avail = 64 - bit_off;
+        } else if byte_idx < len {
+            let rem = len - byte_idx;
+            let mut word = 0u64;
+            for i in 0..rem {
+                word |= u64::from(self.data[byte_idx + i]) << (56 - i * 8);
+            }
+            self.buf = word << bit_off;
+            self.avail = (rem * 8).saturating_sub(bit_off as usize) as u32;
+        } else {
+            self.buf = 0;
+            self.avail = 0;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn ensure(&mut self, bits: u32) {
+        if self.avail < bits {
+            self.refill();
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn consume(&mut self, bits: u32) {
+        self.buf = self.buf.wrapping_shl(bits);
+        self.avail -= bits;
+        self.bit_pos += bits as usize;
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_bit(&mut self) -> Result<bool> {
+        if self.avail == 0 {
+            self.refill();
+            if self.avail == 0 {
+                return Err(Error::invalid("ac4: unexpected end of bitstream"));
+            }
+        }
+        let b = (self.buf >> 63) != 0;
+        self.buf <<= 1;
+        self.avail -= 1;
+        self.bit_pos += 1;
+        Ok(b)
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_u32(&mut self, bits: u32) -> Result<u32> {
+        if bits == 0 {
+            return Ok(0);
+        }
+        if self.avail < bits {
+            self.refill();
+            if self.avail < bits {
+                return Err(Error::invalid("ac4: unexpected end of bitstream"));
+            }
+        }
+        let v = (self.buf >> (64 - bits)) as u32;
+        self.buf = self.buf.wrapping_shl(bits);
+        self.avail -= bits;
+        self.bit_pos += bits as usize;
+        Ok(v)
+    }
+}
+
+#[inline]
+pub(crate) fn with_fast_reader<R>(
+    br: &mut BitReader<'_>,
+    f: impl FnOnce(&mut FastBitReader<'_>) -> Result<R>,
+) -> Option<Result<R>> {
+    let br_id = br as *const BitReader<'_> as usize;
+    let (id, ptr, len) = FAST_BIT_BINDING.with(|cell| cell.get())?;
+    if id != br_id {
+        return None;
+    }
+    let start_bit = br.bit_position() as usize;
+    if start_bit > len.saturating_mul(8) {
+        return None;
+    }
+    #[allow(unsafe_code)]
+    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let mut fbr = FastBitReader::new(slice, start_bit);
+    let res = f(&mut fbr);
+    if res.is_ok() {
+        let consumed = fbr.bit_pos().saturating_sub(start_bit);
+        if consumed > 0 {
+            if let Err(e) = br.skip(consumed as u32) {
+                return Some(Err(e));
+            }
+        }
+    }
+    Some(res)
+}
+
+#[derive(Clone, Copy)]
+struct SkipNode {
+    bits: u8,
+    offset: u32,
+}
+
 pub(crate) struct HuffTree {
-    nodes: Vec<[i16; 2]>,
+    lut: Box<[u16; FAST_LUT_SIZE]>,
+    bin_nodes: Vec<[i16; 2]>,
+    nodes: Vec<SkipNode>,
+    table: Vec<i16>,
 }
 
 impl HuffTree {
     pub(crate) fn build(lens: &[u8], cws: &[u32]) -> Self {
-        let mut nodes: Vec<[i16; 2]> = vec![[0, 0]];
+        const MAX_SKIP: u8 = 10;
+        let mut bin_nodes: Vec<[i16; 2]> = vec![[0, 0]];
         for (i, (&l, &cw)) in lens.iter().zip(cws).enumerate() {
             if l == 0 || l > 32 {
                 continue;
@@ -52,33 +224,187 @@ impl HuffTree {
             let mut n = 0usize;
             for depth in (0..l).rev() {
                 let bit = ((cw >> depth) & 1) as usize;
-                let slot = nodes[n][bit];
+                let slot = bin_nodes[n][bit];
                 if depth == 0 {
                     if slot >= 0 {
-                        nodes[n][bit] = -(i as i16 + 1);
+                        bin_nodes[n][bit] = -(i as i16 + 1);
                     }
                 } else if slot < 0 {
                     break;
                 } else if slot == 0 {
-                    nodes.push([0, 0]);
-                    let next = nodes.len() - 1;
-                    nodes[n][bit] = next as i16;
+                    bin_nodes.push([0, 0]);
+                    let next = bin_nodes.len() - 1;
+                    bin_nodes[n][bit] = next as i16;
                     n = next;
                 } else {
                     n = slot as usize;
                 }
             }
         }
-        Self { nodes }
+        let mut lut = Box::new([0u16; FAST_LUT_SIZE]);
+        for idx in 0..FAST_LUT_SIZE {
+            let mut n = 0usize;
+            let mut entry = 0u16;
+            let mut done = false;
+            for shift in (0..FAST_LUT_BITS).rev() {
+                let b = (idx >> shift) & 1;
+                let slot = bin_nodes[n][b];
+                if slot < 0 {
+                    let sym = (-slot - 1) as u32;
+                    let clen = FAST_LUT_BITS - shift;
+                    entry = if sym < 2048 {
+                        ((clen as u16) << 11) | (sym as u16)
+                    } else {
+                        0xFFFF
+                    };
+                    done = true;
+                    break;
+                }
+                if slot == 0 {
+                    entry = 0;
+                    done = true;
+                    break;
+                }
+                n = slot as usize;
+            }
+            if !done {
+                entry = if n < 0x7FFF {
+                    0x8000 | (n as u16)
+                } else {
+                    0xFFFF
+                };
+            }
+            lut[idx] = entry;
+        }
+        let mut min_d = vec![1u8; bin_nodes.len()];
+        for n in (0..bin_nodes.len()).rev() {
+            let s0 = bin_nodes[n][0];
+            let s1 = bin_nodes[n][1];
+            let d0 = if s0 <= 0 {
+                1
+            } else {
+                min_d[s0 as usize].saturating_add(1)
+            };
+            let d1 = if s1 <= 0 {
+                1
+            } else {
+                min_d[s1 as usize].saturating_add(1)
+            };
+            min_d[n] = d0.min(d1);
+        }
+        let mut nodes = vec![SkipNode { bits: 0, offset: 0 }];
+        let mut table: Vec<i16> = Vec::new();
+        let mut memo = vec![0i16; bin_nodes.len()];
+        fn convert(
+            bin_idx: usize,
+            bin_nodes: &[[i16; 2]],
+            min_d: &[u8],
+            nodes: &mut Vec<SkipNode>,
+            table: &mut Vec<i16>,
+            memo: &mut [i16],
+        ) -> i16 {
+            if memo[bin_idx] != 0 {
+                return memo[bin_idx];
+            }
+            let k = min_d[bin_idx].min(MAX_SKIP);
+            let my_idx = nodes.len() as i16;
+            memo[bin_idx] = my_idx;
+            let off = table.len();
+            nodes.push(SkipNode {
+                bits: k,
+                offset: off as u32,
+            });
+            let span = 1usize << k;
+            table.resize(off + span, 0);
+            for bits_val in 0..span {
+                let mut cur = bin_idx;
+                let mut res = 0i16;
+                let mut terminated = false;
+                for shift in (0..k).rev() {
+                    let b = (bits_val >> shift) & 1;
+                    let slot = bin_nodes[cur][b];
+                    if slot <= 0 {
+                        res = slot;
+                        terminated = true;
+                        break;
+                    }
+                    cur = slot as usize;
+                }
+                if !terminated {
+                    res = convert(cur, bin_nodes, min_d, nodes, table, memo);
+                }
+                table[off + bits_val] = res;
+            }
+            my_idx
+        }
+        let _ = convert(0, &bin_nodes, &min_d, &mut nodes, &mut table, &mut memo);
+        Self {
+            lut,
+            bin_nodes,
+            nodes,
+            table,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn decode_fast(&self, fbr: &mut FastBitReader<'_>) -> Result<u32> {
+        if fbr.avail < 24 {
+            fbr.refill();
+        }
+        let idx = (fbr.buf >> (64 - FAST_LUT_BITS)) as usize;
+        let entry = self.lut[idx];
+        if (entry & 0x8000) == 0 {
+            if entry == 0 {
+                return Err(Error::invalid("ac4: no matching Huffman codeword"));
+            }
+            let clen = u32::from(entry >> 11);
+            if clen > fbr.avail {
+                return Err(Error::invalid("ac4: unexpected end of bitstream"));
+            }
+            fbr.consume(clen);
+            return Ok(u32::from(entry & 0x7FF));
+        }
+        self.decode_fast_slow(fbr, entry)
+    }
+
+    #[cold]
+    fn decode_fast_slow(&self, fbr: &mut FastBitReader<'_>, entry: u16) -> Result<u32> {
+        let mut n = if entry == 0xFFFF {
+            0usize
+        } else {
+            if fbr.avail < FAST_LUT_BITS {
+                return Err(Error::invalid("ac4: unexpected end of bitstream"));
+            }
+            fbr.consume(FAST_LUT_BITS);
+            (entry & 0x7FFF) as usize
+        };
+        let bin_nodes = self.bin_nodes.as_slice();
+        loop {
+            let b = usize::from(fbr.read_bit()?);
+            let slot = bin_nodes[n][b];
+            if slot < 0 {
+                return Ok((-slot - 1) as u32);
+            }
+            if slot == 0 {
+                return Err(Error::invalid("ac4: no matching Huffman codeword"));
+            }
+            n = slot as usize;
+        }
     }
 
     #[inline(always)]
     pub(crate) fn decode(&self, br: &mut BitReader<'_>) -> Result<u32> {
         let nodes = self.nodes.as_slice();
-        let mut n = 0usize;
+        let table = self.table.as_slice();
+        let mut n = 1usize;
         loop {
-            let b = usize::from(br.read_bit()?);
-            let slot = nodes[n][b];
+            let node = nodes[n];
+            let chunk = if node.bits == 1 {
+                usize::from(br.read_bit()?)
+            } else {
+                br.read_u32(u32::from(node.bits))? as usize
+            };
+            let slot = table[node.offset as usize + chunk];
             if slot < 0 {
                 return Ok((-slot - 1) as u32);
             }
@@ -179,9 +505,15 @@ pub fn asf_hcb(cb_idx: u32) -> Option<&'static Hcb> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct QspecEntry {
+    pub(crate) q: [i8; 4],
+    pub(crate) nz: u8,
+}
+
 pub(crate) struct AsfHcbFast {
     pub(crate) tree: HuffTree,
-    pub(crate) qspec_lut: Vec<[i8; 4]>,
+    pub(crate) qspec_lut: Vec<QspecEntry>,
 }
 
 impl AsfHcbFast {
@@ -191,7 +523,14 @@ impl AsfHcbFast {
         for idx in 0..hcb.len.len() as u32 {
             let mut tmp = [0i32; 4];
             split_qspec(hcb, idx, &mut tmp);
-            qspec_lut.push([tmp[0] as i8, tmp[1] as i8, tmp[2] as i8, tmp[3] as i8]);
+            let nz = u8::from(tmp[0] != 0)
+                + u8::from(tmp[1] != 0)
+                + u8::from(tmp[2] != 0)
+                + u8::from(tmp[3] != 0);
+            qspec_lut.push(QspecEntry {
+                q: [tmp[0] as i8, tmp[1] as i8, tmp[2] as i8, tmp[3] as i8],
+                nz,
+            });
         }
         Self { tree, qspec_lut }
     }
@@ -307,6 +646,28 @@ pub fn ext_decode(br: &mut BitReader<'_>) -> Result<u32> {
     }
     let bits = n_ext + 4;
     let ext_val = br.read_u32(bits)?;
+    Ok((1u32 << bits) + ext_val)
+}
+
+#[inline]
+pub(crate) fn ext_decode_fast(fbr: &mut FastBitReader<'_>) -> Result<u32> {
+    fbr.ensure(32);
+    let ones = (!fbr.buf).leading_zeros();
+    if ones < fbr.avail && ones <= 20 {
+        fbr.consume(ones + 1);
+        let bits = ones + 4;
+        let ext_val = fbr.read_u32(bits)?;
+        return Ok((1u32 << bits) + ext_val);
+    }
+    let mut n_ext: u32 = 0;
+    while fbr.read_bit()? {
+        n_ext += 1;
+        if n_ext > 20 {
+            return Err(Error::invalid("ac4: ext_decode escape run too long"));
+        }
+    }
+    let bits = n_ext + 4;
+    let ext_val = fbr.read_u32(bits)?;
     Ok((1u32 << bits) + ext_val)
 }
 

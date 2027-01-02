@@ -590,18 +590,37 @@ pub fn parse_ac4_toc(bytes: &[u8]) -> Result<Ac4FrameInfo> {
                 br.skip(16 * 8)?;
             }
         }
-        let mut total_n_substream_groups: u32 = 0;
+        let mut max_group_index: Option<u32> = None;
+        let mut group_fr_factors: Vec<u32> = Vec::new();
         for _ in 0..n_presentations {
-            let (pi, n_sg) =
+            let (pi, group_indices, fr_factor) =
                 parse_presentation_v1_info(&mut br, bitstream_version, fs_index, frame_rate_index)?;
-            total_n_substream_groups += n_sg;
+            for idx in group_indices {
+                max_group_index = Some(max_group_index.map_or(idx, |m| m.max(idx)));
+                let i = idx as usize;
+                if i < 64 {
+                    if group_fr_factors.len() <= i {
+                        group_fr_factors.resize(i + 1, 1);
+                    }
+                    group_fr_factors[i] = fr_factor;
+                }
+            }
             presentations.push(pi);
+        }
+        let total_n_substream_groups = max_group_index.map_or(0, |m| m.saturating_add(1));
+        if total_n_substream_groups > 64 {
+            return Err(Error::invalid("ac4: total_n_substream_groups too big"));
         }
         let mut first_group_channels: u16 = 0;
         let mut first_group_sf_mul: u32 = 0;
         for j in 0..total_n_substream_groups {
-            let g =
-                parse_substream_group_info(&mut br, bitstream_version, fs_index, frame_rate_index)?;
+            let fr_factor = group_fr_factors.get(j as usize).copied().unwrap_or(1);
+            let g = parse_substream_group_info(
+                &mut br,
+                bitstream_version,
+                fs_index,
+                fr_factor,
+            )?;
             if j == 0 {
                 first_group_channels = g.first_channels;
                 first_group_sf_mul = g.first_sf_multiplier;
@@ -804,7 +823,7 @@ fn parse_emdf_reserved(br: &mut BitReader<'_>) -> Result<()> {
 fn parse_substream_info(
     br: &mut BitReader<'_>,
     fs_index: u32,
-    frame_rate_index: u32,
+    fr_factor: u32,
 ) -> Result<SubstreamInfo> {
     // §4.2.3.6 ac4_substream_info().
     let mode = decode_channel_mode_v0(br)?;
@@ -840,9 +859,8 @@ fn parse_substream_info(
     if b_content_type {
         parse_content_type(br)?;
     }
-    let factor = frame_rate_factor(frame_rate_index, false, 0);
     let mut b_iframe = false;
-    for _ in 0..factor.max(1) {
+    for _ in 0..fr_factor.max(1) {
         let f = br.read_bit()?;
         if !b_iframe {
             b_iframe = f;
@@ -953,10 +971,11 @@ fn parse_presentation_info(
         if b_belongs_to_presentation_id {
             let _presentation_id = variable_bits(br, 2)?;
         }
-        let (_b_mult, _mult_bit) = parse_frame_rate_multiply_info(br, frame_rate_index)?;
+        let (b_mult, mult_bit) = parse_frame_rate_multiply_info(br, frame_rate_index)?;
+        let fr_factor = frame_rate_factor(frame_rate_index, b_mult, mult_bit);
         parse_emdf_info(br)?;
         if b_single_substream {
-            let si = parse_substream_info(br, fs_index, frame_rate_index)?;
+            let si = parse_substream_info(br, fs_index, fr_factor)?;
             info.channels = si.channels;
             info.sf_multiplier = si.sf_multiplier;
             info.b_iframe = si.b_iframe;
@@ -964,11 +983,10 @@ fn parse_presentation_info(
             info.first_substream_index = Some(si.substream_index);
             info.n_substream_info = 1;
         } else {
-            let _b_hsf_ext = br.read_bit()?;
-            let b_hsf_ext = _b_hsf_ext;
+            let b_hsf_ext = br.read_bit()?;
             match presentation_config {
                 0..=2 => {
-                    let first = parse_substream_info(br, fs_index, frame_rate_index)?;
+                    let first = parse_substream_info(br, fs_index, fr_factor)?;
                     info.channels = first.channels;
                     info.sf_multiplier = first.sf_multiplier;
                     info.b_iframe = first.b_iframe;
@@ -979,11 +997,11 @@ fn parse_presentation_info(
                         parse_hsf_ext_substream_info(br)?;
                         info.n_hsf_ext += 1;
                     }
-                    let _second = parse_substream_info(br, fs_index, frame_rate_index)?;
+                    let _second = parse_substream_info(br, fs_index, fr_factor)?;
                     info.n_substream_info += 1;
                 }
                 3 | 4 => {
-                    let first = parse_substream_info(br, fs_index, frame_rate_index)?;
+                    let first = parse_substream_info(br, fs_index, fr_factor)?;
                     info.channels = first.channels;
                     info.sf_multiplier = first.sf_multiplier;
                     info.b_iframe = first.b_iframe;
@@ -994,12 +1012,12 @@ fn parse_presentation_info(
                         parse_hsf_ext_substream_info(br)?;
                         info.n_hsf_ext += 1;
                     }
-                    let _second = parse_substream_info(br, fs_index, frame_rate_index)?;
-                    let _third = parse_substream_info(br, fs_index, frame_rate_index)?;
+                    let _second = parse_substream_info(br, fs_index, fr_factor)?;
+                    let _third = parse_substream_info(br, fs_index, fr_factor)?;
                     info.n_substream_info += 2;
                 }
                 5 => {
-                    let first = parse_substream_info(br, fs_index, frame_rate_index)?;
+                    let first = parse_substream_info(br, fs_index, fr_factor)?;
                     info.channels = first.channels;
                     info.sf_multiplier = first.sf_multiplier;
                     info.b_iframe = first.b_iframe;
@@ -1045,7 +1063,7 @@ fn parse_presentation_v1_info(
     bitstream_version: u32,
     fs_index: u32,
     frame_rate_index: u32,
-) -> Result<(PresentationInfo, u32)> {
+) -> Result<(PresentationInfo, Vec<u32>, u32)> {
     let mut info = PresentationInfo::default();
     let b_single_substream_group = br.read_bit()?;
     info.b_single_substream = b_single_substream_group;
@@ -1071,7 +1089,8 @@ fn parse_presentation_v1_info(
         }
         info.version = ver;
     }
-    let mut n_substream_groups: u32 = 0;
+    let mut group_indices: Vec<u32> = Vec::new();
+    let mut fr_factor = 1u32;
     let b_add_emdf_substreams = if !b_single_substream_group && presentation_config == 6 {
         true
     } else {
@@ -1082,43 +1101,40 @@ fn parse_presentation_v1_info(
         if b_presentation_id {
             let _presentation_id = variable_bits(br, 2)?;
         }
-        let (_b_mult, _mult_bit) = parse_frame_rate_multiply_info(br, frame_rate_index)?;
-        parse_frame_rate_fractions_info(br, frame_rate_index)?;
+        let (b_mult, mult_bit) = parse_frame_rate_multiply_info(br, frame_rate_index)?;
+        fr_factor = frame_rate_factor(frame_rate_index, b_mult, mult_bit);
+        parse_frame_rate_fractions_info(br, frame_rate_index, fr_factor)?;
         parse_emdf_info(br)?;
         let b_presentation_filter = br.read_bit()?;
         if b_presentation_filter {
             let _b_enable_presentation = br.read_bit()?;
         }
         if b_single_substream_group {
-            // ac4_sgi_specifier(): group_index field only on
-            // bitstream_version != 1 — bitstream_version == 1 inlines the
-            // group itself, which we don't emit.
-            parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-            n_substream_groups = 1;
+            if let Some(gi) =
+                parse_sgi_specifier(br, bitstream_version, fs_index, fr_factor)?
+            {
+                group_indices.push(gi);
+            }
         } else {
             let _b_multi_pid = br.read_bit()?;
             match presentation_config {
-                0 | 2 => {
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    n_substream_groups = 2;
+                0 | 1 | 2 => {
+                    for _ in 0..2 {
+                        if let Some(gi) =
+                            parse_sgi_specifier(br, bitstream_version, fs_index, fr_factor)?
+                        {
+                            group_indices.push(gi);
+                        }
+                    }
                 }
-                1 => {
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    n_substream_groups = 1;
-                }
-                3 => {
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    n_substream_groups = 3;
-                }
-                4 => {
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
-                    n_substream_groups = 2;
+                3 | 4 => {
+                    for _ in 0..3 {
+                        if let Some(gi) =
+                            parse_sgi_specifier(br, bitstream_version, fs_index, fr_factor)?
+                        {
+                            group_indices.push(gi);
+                        }
+                    }
                 }
                 5 => {
                     let n_minus2 = br.read_u32(2)?;
@@ -1132,9 +1148,12 @@ fn parse_presentation_v1_info(
                         return Err(Error::invalid("ac4: presentation_config=5 n too big"));
                     }
                     for _ in 0..n {
-                        parse_sgi_specifier(br, bitstream_version, fs_index, frame_rate_index)?;
+                        if let Some(gi) =
+                            parse_sgi_specifier(br, bitstream_version, fs_index, fr_factor)?
+                        {
+                            group_indices.push(gi);
+                        }
                     }
-                    n_substream_groups = n;
                 }
                 _ => {
                     parse_presentation_config_ext_info(br)?;
@@ -1143,13 +1162,8 @@ fn parse_presentation_v1_info(
         }
         let _b_pre_virtualized = br.read_bit()?;
         let b_add_emdf = br.read_bit()?;
-        // ac4_presentation_substream_info() — per §6.2.1.12: b_alternative,
-        // b_pres_ndot, substream_index (2 + optional variable_bits(2)).
         let _b_alternative = br.read_bit()?;
         let b_pres_ndot = br.read_bit()?;
-        // §6.3.2.11.2: ndot = "no dependency over time" — true means
-        // the presentation substream decodes independently from
-        // preceding frames, i.e. it IS the I-frame flag (no inversion).
         info.b_iframe = b_pres_ndot;
         let si = br.read_u32(2)?;
         if si == 3 {
@@ -1169,23 +1183,18 @@ fn parse_presentation_v1_info(
         }
         info.n_add_emdf_substreams = n;
     }
-    Ok((info, n_substream_groups))
+    Ok((info, group_indices, fr_factor))
 }
 
-/// `ac4_sgi_specifier()` per ETSI TS 103 190-2 §6.2.1.7.
-///
-/// On `bitstream_version == 1` this inlines `ac4_substream_group_info()`
-/// directly; on `bitstream_version != 1` it reads a 3-bit `group_index`
-/// (with `variable_bits(2)` extension on the escape value 7).
 fn parse_sgi_specifier(
     br: &mut BitReader<'_>,
     bitstream_version: u32,
     fs_index: u32,
-    frame_rate_index: u32,
-) -> Result<u32> {
+    fr_factor: u32,
+) -> Result<Option<u32>> {
     if bitstream_version == 1 {
-        parse_substream_group_info(br, bitstream_version, fs_index, frame_rate_index)?;
-        Ok(0)
+        parse_substream_group_info(br, bitstream_version, fs_index, fr_factor)?;
+        Ok(None)
     } else {
         let mut group_index = br.read_u32(3)?;
         if group_index == 7 {
@@ -1195,22 +1204,15 @@ fn parse_sgi_specifier(
                     oxideav_core::Error::invalid("ac4: variable_bits escape overflow")
                 })?;
         }
-        Ok(group_index)
+        Ok(Some(group_index))
     }
 }
 
-/// `ac4_substream_group_info()` per ETSI TS 103 190-2 §6.3.2.5 (syntax
-/// box mirror in §6.2.1.6).
-///
-/// Returns a [`SubstreamGroupSummary`] describing the first
-/// channel-coded substream in the group — the rest of the substream
-/// descriptors (object / a-joc paths) are not yet implemented, so the
-/// walker returns `Unsupported` if it hits one.
 fn parse_substream_group_info(
     br: &mut BitReader<'_>,
     bitstream_version: u32,
     fs_index: u32,
-    frame_rate_index: u32,
+    fr_factor: u32,
 ) -> Result<SubstreamGroupSummary> {
     let mut summary = SubstreamGroupSummary::default();
     let b_substreams_present = br.read_bit()?;
@@ -1237,8 +1239,7 @@ fn parse_substream_group_info(
             if bitstream_version == 1 {
                 let _sus_ver = br.read_bit()?;
             }
-            let chan =
-                parse_substream_info_chan(br, fs_index, frame_rate_index, b_substreams_present)?;
+            let chan = parse_substream_info_chan(br, fs_index, fr_factor, b_substreams_present)?;
             if sus == 0 {
                 summary.first_channels = chan.channels;
                 summary.first_sf_multiplier = chan.sf_multiplier;
@@ -1258,7 +1259,6 @@ fn parse_substream_group_info(
     } else {
         let b_oamd_substream = br.read_bit()?;
         if b_oamd_substream {
-            // oamd_substream_info(b_substreams_present), §6.2.1.13.
             let b_oamd_ndot = br.read_bit()?;
             let substream_index = if b_substreams_present {
                 let mut si = br.read_u32(2)?;
@@ -1276,16 +1276,13 @@ fn parse_substream_group_info(
                 substream_index,
             });
         }
-        // §6.2.1.6 non-channel-coded substream loop: each substream is
-        // either A-JOC coded (`ac4_substream_info_ajoc()`, §6.2.1.9) or
-        // direct-coded objects (`ac4_substream_info_obj()`, §6.2.1.11).
         for _ in 0..n_lf_substreams {
             let b_ajoc = br.read_bit()?;
             if b_ajoc {
-                let info = parse_substream_info_ajoc(
+                let info = parse_substream_info_ajoc_factor(
                     br,
                     fs_index,
-                    frame_rate_index,
+                    fr_factor,
                     b_substreams_present,
                 )?;
                 if summary.first_sf_multiplier == 0 {
@@ -1293,8 +1290,12 @@ fn parse_substream_group_info(
                 }
                 summary.ajoc.push(info);
             } else {
-                let info =
-                    parse_substream_info_obj(br, fs_index, frame_rate_index, b_substreams_present)?;
+                let info = parse_substream_info_obj_factor(
+                    br,
+                    fs_index,
+                    fr_factor,
+                    b_substreams_present,
+                )?;
                 if summary.first_sf_multiplier == 0 {
                     summary.first_sf_multiplier = info.sf_multiplier;
                 }
@@ -1315,20 +1316,13 @@ fn parse_substream_group_info(
     Ok(summary)
 }
 
-/// `ac4_substream_info_chan(b_substreams_present)` per ETSI TS 103 190-2
-/// §6.2.1.8. Reads the channel-coded substream descriptor inside an
-/// `ac4_substream_group_info()` element.
 fn parse_substream_info_chan(
     br: &mut BitReader<'_>,
     fs_index: u32,
-    frame_rate_index: u32,
+    fr_factor: u32,
     b_substreams_present: bool,
 ) -> Result<SubstreamInfoChan> {
     let mode = decode_channel_mode_v2(br)?;
-    // §6.2.1.8: the immersive channel modes (7.0.4 / 7.1.4 / 9.0.4 /
-    // 9.1.4 — codes 0b11111100 / 0b11111101 / 0b111111100 /
-    // 0b111111101) carry three content-presence fields right after the
-    // channel_mode (Tables 79-81).
     let mut immersive_presence = None;
     if mode.is_immersive() {
         immersive_presence = Some(ImmersivePresence {
@@ -1351,15 +1345,12 @@ fn parse_substream_info_chan(
             let _ = br.read_u32(2)?;
         }
     }
-    // §6.2.1.8: `add_ch_base` for channel_mode codes 0b1111010 ..
-    // 0b1111101 (ch_mode 7..=10), same gate as part-1 Table 9.
     let mut add_ch_base = false;
     if (7..=10).contains(&mode.ch_mode) {
         add_ch_base = br.read_bit()?;
     }
-    let factor = frame_rate_factor(frame_rate_index, false, 0);
     let mut b_audio_ndot = false;
-    for _ in 0..factor.max(1) {
+    for _ in 0..fr_factor.max(1) {
         let f = br.read_bit()?;
         if !b_audio_ndot {
             b_audio_ndot = f;
@@ -1455,10 +1446,155 @@ pub const ISF_OBJECT_COUNT: [u32; 6] = [4, 8, 10, 14, 15, 30];
 /// Table 84: `bed_chan_assign_code` → number of bed channels.
 pub const BED_CHAN_ASSIGN_COUNT: [u32; 8] = [2, 3, 6, 8, 10, 8, 10, 12];
 
-/// Table 86: per-flag channel counts for
-/// `std_bed_channel_assignment_mask` (array position 0 = L/R pair …
-/// 9 = LFE2).
 pub const STD_BED_FLAG_CHANNELS: [u32; 10] = [2, 1, 1, 2, 2, 2, 2, 2, 2, 1];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BedChannel {
+    L,
+    R,
+    C,
+    Lfe,
+    Ls,
+    Rs,
+    Lb,
+    Rb,
+    Tfl,
+    Tfr,
+    Tsl,
+    Tsr,
+    Tbl,
+    Tbr,
+    Lw,
+    Rw,
+    Lfe2,
+}
+
+impl BedChannel {
+    pub fn oamd_position(self) -> (u8, u8, i8) {
+        match self {
+            BedChannel::L => (0, 0, 0),
+            BedChannel::R => (62, 0, 0),
+            BedChannel::C => (31, 0, 0),
+            BedChannel::Lfe | BedChannel::Lfe2 => (31, 0, 0),
+            BedChannel::Ls => (0, 31, 0),
+            BedChannel::Rs => (62, 31, 0),
+            BedChannel::Lb => (0, 62, 0),
+            BedChannel::Rb => (62, 62, 0),
+            BedChannel::Tfl => (0, 16, 15),
+            BedChannel::Tfr => (62, 16, 15),
+            BedChannel::Tsl => (0, 31, 15),
+            BedChannel::Tsr => (62, 31, 15),
+            BedChannel::Tbl => (0, 47, 15),
+            BedChannel::Tbr => (62, 47, 15),
+            BedChannel::Lw => (0, 10, 0),
+            BedChannel::Rw => (62, 10, 0),
+        }
+    }
+}
+
+const NONSTD_BED_CHANNELS: [BedChannel; 17] = [
+    BedChannel::L,
+    BedChannel::R,
+    BedChannel::C,
+    BedChannel::Lfe,
+    BedChannel::Ls,
+    BedChannel::Rs,
+    BedChannel::Lb,
+    BedChannel::Rb,
+    BedChannel::Tfl,
+    BedChannel::Tfr,
+    BedChannel::Tsl,
+    BedChannel::Tsr,
+    BedChannel::Tbl,
+    BedChannel::Tbr,
+    BedChannel::Lw,
+    BedChannel::Rw,
+    BedChannel::Lfe2,
+];
+
+const STD_BED_GROUPS: [&[BedChannel]; 10] = [
+    &[BedChannel::L, BedChannel::R],
+    &[BedChannel::C],
+    &[BedChannel::Lfe],
+    &[BedChannel::Ls, BedChannel::Rs],
+    &[BedChannel::Lb, BedChannel::Rb],
+    &[BedChannel::Tfl, BedChannel::Tfr],
+    &[BedChannel::Tsl, BedChannel::Tsr],
+    &[BedChannel::Tbl, BedChannel::Tbr],
+    &[BedChannel::Lw, BedChannel::Rw],
+    &[BedChannel::Lfe2],
+];
+
+const BED_CODE_CHANNELS: [&[BedChannel]; 8] = [
+    &[BedChannel::L, BedChannel::R],
+    &[BedChannel::L, BedChannel::R, BedChannel::C],
+    &[
+        BedChannel::L,
+        BedChannel::R,
+        BedChannel::C,
+        BedChannel::Lfe,
+        BedChannel::Ls,
+        BedChannel::Rs,
+    ],
+    &[
+        BedChannel::L,
+        BedChannel::R,
+        BedChannel::C,
+        BedChannel::Lfe,
+        BedChannel::Ls,
+        BedChannel::Rs,
+        BedChannel::Lb,
+        BedChannel::Rb,
+    ],
+    &[
+        BedChannel::L,
+        BedChannel::R,
+        BedChannel::C,
+        BedChannel::Lfe,
+        BedChannel::Ls,
+        BedChannel::Rs,
+        BedChannel::Lb,
+        BedChannel::Rb,
+        BedChannel::Lw,
+        BedChannel::Rw,
+    ],
+    &[
+        BedChannel::L,
+        BedChannel::R,
+        BedChannel::C,
+        BedChannel::Lfe,
+        BedChannel::Ls,
+        BedChannel::Rs,
+        BedChannel::Tfl,
+        BedChannel::Tfr,
+    ],
+    &[
+        BedChannel::L,
+        BedChannel::R,
+        BedChannel::C,
+        BedChannel::Lfe,
+        BedChannel::Ls,
+        BedChannel::Rs,
+        BedChannel::Tfl,
+        BedChannel::Tfr,
+        BedChannel::Tbl,
+        BedChannel::Tbr,
+    ],
+    &[
+        BedChannel::L,
+        BedChannel::R,
+        BedChannel::C,
+        BedChannel::Lfe,
+        BedChannel::Ls,
+        BedChannel::Rs,
+        BedChannel::Lb,
+        BedChannel::Rb,
+        BedChannel::Tfl,
+        BedChannel::Tfr,
+        BedChannel::Tbl,
+        BedChannel::Tbr,
+    ],
+];
 
 /// `bed_dyn_obj_assignment(n_signals)` per TS 103 190-2 §6.2.1.10 —
 /// how the (static) objects of an A-JOC signal set are positioned.
@@ -1497,10 +1633,6 @@ pub enum BedDynObjAssignment {
 }
 
 impl BedDynObjAssignment {
-    /// Number of *static* (bed / ISF) objects this assignment
-    /// describes. Per §6.3.2.8.0 the static objects precede the dynamic
-    /// objects; the dynamic count is the difference to the signal
-    /// count.
     pub fn n_static_objects(&self) -> u32 {
         match self {
             BedDynObjAssignment::DynObjectsOnly => 0,
@@ -1508,29 +1640,83 @@ impl BedDynObjAssignment {
                 ISF_OBJECT_COUNT[(*isf_config).min(5) as usize]
             }
             BedDynObjAssignment::BedCode { code } => BED_CHAN_ASSIGN_COUNT[(*code & 7) as usize],
-            BedDynObjAssignment::BedNonStdMask { mask } => mask.count_ones(),
+            BedDynObjAssignment::BedNonStdMask { mask } => (mask & 0x1FFFF).count_ones(),
             BedDynObjAssignment::BedStdMask { mask } => (0..10)
-                .filter(|b| mask & (1 << b) != 0)
-                .map(|b| STD_BED_FLAG_CHANNELS[b as usize])
+                .filter(|idx| mask & (1 << (9 - idx)) != 0)
+                .map(|idx| STD_BED_FLAG_CHANNELS[idx as usize])
                 .sum(),
             BedDynObjAssignment::BedIndividual { assignments } => assignments.len() as u32,
         }
     }
 
-    /// Per-object types for `n_signals` fullband signals: the derived
-    /// static objects first (Bed or Isf), the remainder dynamic
-    /// (§6.3.2.8.0).
-    pub fn obj_types(&self, n_signals: u32) -> Vec<crate::oamd::ObjType> {
+    pub fn fullband_bed_channels(&self, b_lfe: bool) -> Vec<BedChannel> {
+        let mut out = Vec::new();
+        match self {
+            BedDynObjAssignment::DynObjectsOnly | BedDynObjAssignment::Isf { .. } => {}
+            BedDynObjAssignment::BedCode { code } => {
+                for &ch in BED_CODE_CHANNELS[(*code & 7) as usize] {
+                    if !(b_lfe && ch == BedChannel::Lfe) {
+                        out.push(ch);
+                    }
+                }
+            }
+            BedDynObjAssignment::BedNonStdMask { mask } => {
+                for (idx, &ch) in NONSTD_BED_CHANNELS.iter().enumerate() {
+                    if (mask & (1 << (16 - idx))) != 0 && !(b_lfe && ch == BedChannel::Lfe) {
+                        out.push(ch);
+                    }
+                }
+            }
+            BedDynObjAssignment::BedStdMask { mask } => {
+                for (idx, grp) in STD_BED_GROUPS.iter().enumerate() {
+                    if (mask & (1 << (9 - idx))) != 0 {
+                        for &ch in *grp {
+                            if !(b_lfe && ch == BedChannel::Lfe) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            BedDynObjAssignment::BedIndividual { assignments } => {
+                for &raw in assignments {
+                    let idx = (16usize).saturating_sub(raw as usize);
+                    let ch = NONSTD_BED_CHANNELS
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(BedChannel::C);
+                    out.push(ch);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn n_fullband_static_objects(&self, b_lfe: bool) -> u32 {
+        match self {
+            BedDynObjAssignment::DynObjectsOnly => 0,
+            BedDynObjAssignment::Isf { isf_config } => {
+                ISF_OBJECT_COUNT[(*isf_config).min(5) as usize]
+            }
+            _ => self.fullband_bed_channels(b_lfe).len() as u32,
+        }
+    }
+
+    pub fn obj_types_with_lfe(&self, n_signals: u32, b_lfe: bool) -> Vec<crate::oamd::ObjType> {
         use crate::oamd::ObjType;
         let static_kind = match self {
             BedDynObjAssignment::DynObjectsOnly => ObjType::Dyn,
             BedDynObjAssignment::Isf { .. } => ObjType::Isf,
             _ => ObjType::Bed,
         };
-        let n_static = self.n_static_objects().min(n_signals);
+        let n_static = self.n_fullband_static_objects(b_lfe).min(n_signals);
         let mut v = vec![static_kind; n_static as usize];
         v.resize(n_signals as usize, ObjType::Dyn);
         v
+    }
+
+    pub fn obj_types(&self, n_signals: u32) -> Vec<crate::oamd::ObjType> {
+        self.obj_types_with_lfe(n_signals, false)
     }
 }
 
@@ -1633,6 +1819,23 @@ impl AjocSubstreamInfo {
     /// Object types for the downmix signal set (LFE slot first when
     /// present, typed dynamic per §6.3.2.8.1; a static 5.X downmix is a
     /// bed).
+    pub fn dmx_bed_channels(&self) -> Vec<BedChannel> {
+        match &self.dmx_assignment {
+            Some(a) => a.fullband_bed_channels(self.b_lfe),
+            None => vec![
+                BedChannel::L,
+                BedChannel::R,
+                BedChannel::C,
+                BedChannel::Ls,
+                BedChannel::Rs,
+            ],
+        }
+    }
+
+    pub fn umx_bed_channels(&self) -> Vec<BedChannel> {
+        self.umx_assignment.fullband_bed_channels(self.b_lfe)
+    }
+
     pub fn obj_type_dmx(&self) -> Vec<crate::oamd::ObjType> {
         use crate::oamd::ObjType;
         let mut v = Vec::with_capacity((self.n_dmx_signals() as usize).min(64));
@@ -1640,21 +1843,22 @@ impl AjocSubstreamInfo {
             v.push(ObjType::Dyn);
         }
         match &self.dmx_assignment {
-            Some(a) => v.extend(a.obj_types(self.n_fullband_dmx_signals)),
+            Some(a) => v.extend(a.obj_types_with_lfe(self.n_fullband_dmx_signals, self.b_lfe)),
             None => v.extend(vec![ObjType::Bed; self.n_fullband_dmx_signals as usize]),
         }
         v
     }
 
-    /// Object types for the upmix signal set (LFE slot first when
-    /// present).
     pub fn obj_type_umx(&self) -> Vec<crate::oamd::ObjType> {
         use crate::oamd::ObjType;
         let mut v = Vec::with_capacity((self.n_umx_signals() as usize).min(64));
         if self.b_lfe {
             v.push(ObjType::Dyn);
         }
-        v.extend(self.umx_assignment.obj_types(self.n_fullband_upmix_signals));
+        v.extend(
+            self.umx_assignment
+                .obj_types_with_lfe(self.n_fullband_upmix_signals, self.b_lfe),
+        );
         v
     }
 
@@ -1697,6 +1901,16 @@ pub fn parse_substream_info_ajoc(
     frame_rate_index: u32,
     b_substreams_present: bool,
 ) -> Result<AjocSubstreamInfo> {
+    let fr_factor = frame_rate_factor(frame_rate_index, false, 0);
+    parse_substream_info_ajoc_factor(br, fs_index, fr_factor, b_substreams_present)
+}
+
+fn parse_substream_info_ajoc_factor(
+    br: &mut BitReader<'_>,
+    fs_index: u32,
+    fr_factor: u32,
+    b_substreams_present: bool,
+) -> Result<AjocSubstreamInfo> {
     let b_lfe = br.read_bit()?;
     let b_static_dmx = br.read_bit()?;
     let (n_fullband_dmx_signals, dmx_assignment) = if b_static_dmx {
@@ -1732,7 +1946,7 @@ pub fn parse_substream_info_ajoc(
     } else {
         None
     };
-    let factor = frame_rate_factor(frame_rate_index, false, 0).max(1);
+    let factor = fr_factor.max(1);
     let mut b_audio_ndot = Vec::with_capacity((factor as usize).min(64));
     for _ in 0..factor {
         b_audio_ndot.push(br.read_bit()?);
@@ -1840,6 +2054,16 @@ pub fn parse_substream_info_obj(
     frame_rate_index: u32,
     b_substreams_present: bool,
 ) -> Result<ObjSubstreamInfo> {
+    let fr_factor = frame_rate_factor(frame_rate_index, false, 0);
+    parse_substream_info_obj_factor(br, fs_index, fr_factor, b_substreams_present)
+}
+
+fn parse_substream_info_obj_factor(
+    br: &mut BitReader<'_>,
+    fs_index: u32,
+    fr_factor: u32,
+    b_substreams_present: bool,
+) -> Result<ObjSubstreamInfo> {
     let n_objects_code = br.read_u32(3)? as u8;
     let b_dynamic_objects = br.read_bit()?;
     let mut b_lfe = false;
@@ -1888,7 +2112,7 @@ pub fn parse_substream_info_obj(
     } else {
         None
     };
-    let factor = frame_rate_factor(frame_rate_index, false, 0).max(1);
+    let factor = fr_factor.max(1);
     let mut b_audio_ndot = Vec::with_capacity((factor as usize).min(64));
     for _ in 0..factor {
         b_audio_ndot.push(br.read_bit()?);
@@ -1916,31 +2140,23 @@ pub fn parse_substream_info_obj(
     })
 }
 
-/// `frame_rate_fractions_info()` per ETSI TS 103 190-2 §6.2.1.4 — gated
-/// on `frame_rate_index`. Consumes 0, 1, or 2 bits depending on the
-/// frame-rate slot.
-fn parse_frame_rate_fractions_info(br: &mut BitReader<'_>, frame_rate_index: u32) -> Result<()> {
+fn parse_frame_rate_fractions_info(
+    br: &mut BitReader<'_>,
+    frame_rate_index: u32,
+    fr_factor: u32,
+) -> Result<()> {
     match frame_rate_index {
         5..=9 => {
-            // Spec gates the read on `frame_rate_factor == 1`. We don't
-            // re-derive the factor here — `frame_rate_multiply_info()`
-            // determines it via `b_multiplier`, which is already consumed
-            // above this call. For the b_multiplier=0 default path
-            // (factor == 1) the fraction bit IS present; for the
-            // b_multiplier=1 high-FPS variants (factor == 2) it isn't.
-            // Round 47 only round-trips the `frame_rate_index == 1`
-            // (24 fps) and `b_multiplier == 0` paths via the IMS encoder
-            // — for those, frame_rate_index is outside [5, 9] so this
-            // branch is unreachable. For full robustness we'd need to
-            // thread `b_multiplier` through; deferred until a real v2
-            // fixture forces the issue.
-            let _b_frame_rate_fraction = br.read_bit()?;
-            // No second bit for indices 5..=9.
+            if fr_factor == 1 {
+                let _b_frame_rate_fraction = br.read_bit()?;
+            }
         }
         10..=12 => {
-            let b_frame_rate_fraction = br.read_bit()?;
-            if b_frame_rate_fraction {
-                let _b_frame_rate_fraction_is_4 = br.read_bit()?;
+            if fr_factor == 1 {
+                let b_frame_rate_fraction = br.read_bit()?;
+                if b_frame_rate_fraction {
+                    let _b_frame_rate_fraction_is_4 = br.read_bit()?;
+                }
             }
         }
         _ => {}
@@ -2287,10 +2503,19 @@ mod tests {
             BedDynObjAssignment::BedNonStdMask { mask: 0b101 }.n_static_objects(),
             2
         );
-        // Table 86: L/R + C + LFE + Ls/Rs = 6.
         assert_eq!(
-            BedDynObjAssignment::BedStdMask { mask: 0b0000001111 }.n_static_objects(),
+            BedDynObjAssignment::BedStdMask { mask: 0b1111_0000_00 }.n_static_objects(),
             6
+        );
+        assert_eq!(
+            BedDynObjAssignment::BedStdMask { mask: 0b1111_0000_00 }.fullband_bed_channels(true),
+            vec![
+                BedChannel::L,
+                BedChannel::R,
+                BedChannel::C,
+                BedChannel::Ls,
+                BedChannel::Rs,
+            ]
         );
         // Static objects precede dynamics.
         let types = BedDynObjAssignment::BedCode { code: 0 }.obj_types(4);
@@ -2358,12 +2583,11 @@ mod tests {
         // dmx: LFE slot + 4 dynamic fullband objects.
         assert_eq!(info.obj_type_dmx(), vec![ObjType::Dyn; 5]);
         assert_eq!(info.is_lfe_dmx(), vec![true, false, false, false, false]);
-        // umx: LFE slot + 6 bed + 6 dynamic.
         let umx = info.obj_type_umx();
         assert_eq!(umx.len(), 13);
         assert_eq!(umx[0], ObjType::Dyn);
-        assert!(umx[1..7].iter().all(|t| *t == ObjType::Bed));
-        assert!(umx[7..].iter().all(|t| *t == ObjType::Dyn));
+        assert!(umx[1..6].iter().all(|t| *t == ObjType::Bed));
+        assert!(umx[6..].iter().all(|t| *t == ObjType::Dyn));
     }
 
     #[test]

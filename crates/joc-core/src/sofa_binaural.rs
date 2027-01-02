@@ -14,6 +14,7 @@ const CHANNELS: usize = 16;
 const HOP: usize = 64;
 const QMF: usize = 64;
 const HYBRID: usize = 77;
+const HYBRID_PAD: usize = 80;
 const RANK: usize = 4;
 const LATENCY: usize = 961;
 const ORDER: usize = 5;
@@ -39,161 +40,471 @@ pub struct Complex {
     pub im: f64,
 }
 
-#[inline]
-fn mul(a: Complex, b: Complex) -> Complex {
-    Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+#[cfg(not(target_arch = "aarch64"))]
+const PERM16: [usize; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
+struct Fft64Tables {
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    tw_re: [f32; 64],
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    tw_im: [f32; 64],
+    s2_w1_re: [f32; 4],
+    s2_w1_im: [f32; 4],
+    s2_w2_re: [f32; 4],
+    s2_w2_im: [f32; 4],
+    s2_w3_re: [f32; 4],
+    s2_w3_im: [f32; 4],
+    s3_w1_re: [f32; 16],
+    s3_w1_im: [f32; 16],
+    s3_w2_re: [f32; 16],
+    s3_w2_im: [f32; 16],
+    s3_w3_re: [f32; 16],
+    s3_w3_im: [f32; 16],
 }
 
-struct Fft64 {
-    reverse: [usize; QMF],
-    stage_twiddle: [Complex; QMF - 1],
-    stage_begin: [usize; 6],
-}
-
-impl Fft64 {
+impl Fft64Tables {
     fn new() -> Self {
-        let mut twiddle = [Complex::default(); QMF];
-        for k in 0..QMF {
-            let angle = -2.0 * PI * k as f64 / QMF as f64;
-            let (im, re) = angle.sin_cos();
-            twiddle[k] = Complex { re, im };
+        let mut tw_re = [0.0f32; 64];
+        let mut tw_im = [0.0f32; 64];
+        for k in 0..64 {
+            let a = -2.0 * PI * k as f64 / 64.0;
+            let (s, c) = a.sin_cos();
+            tw_re[k] = c as f32;
+            tw_im[k] = s as f32;
         }
-        let mut fft = Self {
-            reverse: [0; QMF],
-            stage_twiddle: [Complex::default(); QMF - 1],
-            stage_begin: [0; 6],
-        };
-        for index in 0..QMF {
-            let mut reversed = 0usize;
-            for bit in 0..6 {
-                reversed = (reversed << 1) | ((index >> bit) & 1);
-            }
-            fft.reverse[index] = reversed;
+        let mut s2_w1_re = [0.0f32; 4];
+        let mut s2_w1_im = [0.0f32; 4];
+        let mut s2_w2_re = [0.0f32; 4];
+        let mut s2_w2_im = [0.0f32; 4];
+        let mut s2_w3_re = [0.0f32; 4];
+        let mut s2_w3_im = [0.0f32; 4];
+        for k in 0..4 {
+            s2_w1_re[k] = tw_re[k * 4];
+            s2_w1_im[k] = tw_im[k * 4];
+            s2_w2_re[k] = tw_re[k * 8];
+            s2_w2_im[k] = tw_im[k * 8];
+            s2_w3_re[k] = tw_re[k * 12];
+            s2_w3_im[k] = tw_im[k * 12];
         }
-        let mut cursor = 0usize;
-        let mut stage = 0usize;
-        let mut size = 2usize;
-        while size <= QMF {
-            fft.stage_begin[stage] = cursor;
-            let step = QMF / size;
-            for offset in 0..size / 2 {
-                fft.stage_twiddle[cursor] = twiddle[offset * step];
-                cursor += 1;
-            }
-            size <<= 1;
-            stage += 1;
+        let mut s3_w1_re = [0.0f32; 16];
+        let mut s3_w1_im = [0.0f32; 16];
+        let mut s3_w2_re = [0.0f32; 16];
+        let mut s3_w2_im = [0.0f32; 16];
+        let mut s3_w3_re = [0.0f32; 16];
+        let mut s3_w3_im = [0.0f32; 16];
+        for k in 0..16 {
+            s3_w1_re[k] = tw_re[k];
+            s3_w1_im[k] = tw_im[k];
+            s3_w2_re[k] = tw_re[k * 2];
+            s3_w2_im[k] = tw_im[k * 2];
+            s3_w3_re[k] = tw_re[k * 3];
+            s3_w3_im[k] = tw_im[k * 3];
         }
-        fft
+        Self {
+            tw_re,
+            tw_im,
+            s2_w1_re,
+            s2_w1_im,
+            s2_w2_re,
+            s2_w2_im,
+            s2_w3_re,
+            s2_w3_im,
+            s3_w1_re,
+            s3_w1_im,
+            s3_w2_re,
+            s3_w2_im,
+            s3_w3_re,
+            s3_w3_im,
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline]
+unsafe fn fft64_fwd_radix4_neon(
+    src_re: &[f32; 64],
+    src_im: &[f32; 64],
+    re: &mut [f32; 64],
+    im: &mut [f32; 64],
+    tables: &Fft64Tables,
+) {
+    use std::arch::aarch64::{
+        vaddq_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vreinterpretq_f32_f64,
+        vreinterpretq_f64_f32, vst1q_f32, vsubq_f32, vtrn1q_f32, vtrn2q_f32, vzip1q_f64,
+        vzip2q_f64,
+    };
+    let sr = src_re.as_ptr();
+    let si = src_im.as_ptr();
+    let dr = re.as_mut_ptr();
+    let di = im.as_mut_ptr();
+
+    for g in 0..4usize {
+        let rb = g * 4;
+        let ar = vld1q_f32(sr.add(rb));
+        let ai = vld1q_f32(si.add(rb));
+        let br = vld1q_f32(sr.add(rb + 16));
+        let bi = vld1q_f32(si.add(rb + 16));
+        let cr = vld1q_f32(sr.add(rb + 32));
+        let ci = vld1q_f32(si.add(rb + 32));
+        let dr0 = vld1q_f32(sr.add(rb + 48));
+        let di0 = vld1q_f32(si.add(rb + 48));
+
+        let s0r = vaddq_f32(ar, cr);
+        let s0i = vaddq_f32(ai, ci);
+        let s1r = vsubq_f32(ar, cr);
+        let s1i = vsubq_f32(ai, ci);
+        let s2r = vaddq_f32(br, dr0);
+        let s2i = vaddq_f32(bi, di0);
+        let s3r = vsubq_f32(br, dr0);
+        let s3i = vsubq_f32(bi, di0);
+
+        let y0r = vaddq_f32(s0r, s2r);
+        let y1r = vaddq_f32(s1r, s3i);
+        let y2r = vsubq_f32(s0r, s2r);
+        let y3r = vsubq_f32(s1r, s3i);
+
+        let t0 = vtrn1q_f32(y0r, y1r);
+        let t1 = vtrn2q_f32(y0r, y1r);
+        let t2 = vtrn1q_f32(y2r, y3r);
+        let t3 = vtrn2q_f32(y2r, y3r);
+        vst1q_f32(
+            dr.add(rb),
+            vreinterpretq_f32_f64(vzip1q_f64(
+                vreinterpretq_f64_f32(t0),
+                vreinterpretq_f64_f32(t2),
+            )),
+        );
+        vst1q_f32(
+            dr.add(16 + rb),
+            vreinterpretq_f32_f64(vzip1q_f64(
+                vreinterpretq_f64_f32(t1),
+                vreinterpretq_f64_f32(t3),
+            )),
+        );
+        vst1q_f32(
+            dr.add(32 + rb),
+            vreinterpretq_f32_f64(vzip2q_f64(
+                vreinterpretq_f64_f32(t0),
+                vreinterpretq_f64_f32(t2),
+            )),
+        );
+        vst1q_f32(
+            dr.add(48 + rb),
+            vreinterpretq_f32_f64(vzip2q_f64(
+                vreinterpretq_f64_f32(t1),
+                vreinterpretq_f64_f32(t3),
+            )),
+        );
+
+        let y0i = vaddq_f32(s0i, s2i);
+        let y1i = vsubq_f32(s1i, s3r);
+        let y2i = vsubq_f32(s0i, s2i);
+        let y3i = vaddq_f32(s1i, s3r);
+
+        let u0 = vtrn1q_f32(y0i, y1i);
+        let u1 = vtrn2q_f32(y0i, y1i);
+        let u2 = vtrn1q_f32(y2i, y3i);
+        let u3 = vtrn2q_f32(y2i, y3i);
+        vst1q_f32(
+            di.add(rb),
+            vreinterpretq_f32_f64(vzip1q_f64(
+                vreinterpretq_f64_f32(u0),
+                vreinterpretq_f64_f32(u2),
+            )),
+        );
+        vst1q_f32(
+            di.add(16 + rb),
+            vreinterpretq_f32_f64(vzip1q_f64(
+                vreinterpretq_f64_f32(u1),
+                vreinterpretq_f64_f32(u3),
+            )),
+        );
+        vst1q_f32(
+            di.add(32 + rb),
+            vreinterpretq_f32_f64(vzip2q_f64(
+                vreinterpretq_f64_f32(u0),
+                vreinterpretq_f64_f32(u2),
+            )),
+        );
+        vst1q_f32(
+            di.add(48 + rb),
+            vreinterpretq_f32_f64(vzip2q_f64(
+                vreinterpretq_f64_f32(u1),
+                vreinterpretq_f64_f32(u3),
+            )),
+        );
     }
 
-    #[inline]
-    fn permuted(&self, index: usize) -> usize {
-        self.reverse[index]
+    let w1r = vld1q_f32(tables.s2_w1_re.as_ptr());
+    let w1i = vld1q_f32(tables.s2_w1_im.as_ptr());
+    let w2r = vld1q_f32(tables.s2_w2_re.as_ptr());
+    let w2i = vld1q_f32(tables.s2_w2_im.as_ptr());
+    let w3r = vld1q_f32(tables.s2_w3_re.as_ptr());
+    let w3i = vld1q_f32(tables.s2_w3_im.as_ptr());
+    let mut base = 0usize;
+    while base < 64 {
+        let ar = vld1q_f32(dr.add(base));
+        let ai = vld1q_f32(di.add(base));
+        let r1 = vld1q_f32(dr.add(base + 4));
+        let im1 = vld1q_f32(di.add(base + 4));
+        let r2 = vld1q_f32(dr.add(base + 8));
+        let im2 = vld1q_f32(di.add(base + 8));
+        let r3 = vld1q_f32(dr.add(base + 12));
+        let im3 = vld1q_f32(di.add(base + 12));
+
+        let br = vfmsq_f32(vmulq_f32(r1, w1r), im1, w1i);
+        let bi = vfmaq_f32(vmulq_f32(r1, w1i), im1, w1r);
+        let cr = vfmsq_f32(vmulq_f32(r2, w2r), im2, w2i);
+        let ci = vfmaq_f32(vmulq_f32(r2, w2i), im2, w2r);
+        let dr0 = vfmsq_f32(vmulq_f32(r3, w3r), im3, w3i);
+        let di0 = vfmaq_f32(vmulq_f32(r3, w3i), im3, w3r);
+
+        let s0r = vaddq_f32(ar, cr);
+        let s0i = vaddq_f32(ai, ci);
+        let s1r = vsubq_f32(ar, cr);
+        let s1i = vsubq_f32(ai, ci);
+        let s2r = vaddq_f32(br, dr0);
+        let s2i = vaddq_f32(bi, di0);
+        let s3r = vsubq_f32(br, dr0);
+        let s3i = vsubq_f32(bi, di0);
+
+        vst1q_f32(dr.add(base), vaddq_f32(s0r, s2r));
+        vst1q_f32(di.add(base), vaddq_f32(s0i, s2i));
+        vst1q_f32(dr.add(base + 4), vaddq_f32(s1r, s3i));
+        vst1q_f32(di.add(base + 4), vsubq_f32(s1i, s3r));
+        vst1q_f32(dr.add(base + 8), vsubq_f32(s0r, s2r));
+        vst1q_f32(di.add(base + 8), vsubq_f32(s0i, s2i));
+        vst1q_f32(dr.add(base + 12), vsubq_f32(s1r, s3i));
+        vst1q_f32(di.add(base + 12), vaddq_f32(s1i, s3r));
+        base += 16;
     }
 
-    fn butterflies(&self, data: &mut [Complex; QMF]) {
-        let mut start = 0usize;
-        while start < QMF {
-            let a = data[start];
-            let b = data[start + 1];
-            data[start] = Complex { re: a.re + b.re, im: a.im + b.im };
-            data[start + 1] = Complex { re: a.re - b.re, im: a.im - b.im };
-            start += 2;
+    let mut k = 0usize;
+    while k < 16 {
+        let w1r = vld1q_f32(tables.s3_w1_re.as_ptr().add(k));
+        let w1i = vld1q_f32(tables.s3_w1_im.as_ptr().add(k));
+        let w2r = vld1q_f32(tables.s3_w2_re.as_ptr().add(k));
+        let w2i = vld1q_f32(tables.s3_w2_im.as_ptr().add(k));
+        let w3r = vld1q_f32(tables.s3_w3_re.as_ptr().add(k));
+        let w3i = vld1q_f32(tables.s3_w3_im.as_ptr().add(k));
+
+        let ar = vld1q_f32(dr.add(k));
+        let ai = vld1q_f32(di.add(k));
+        let r1 = vld1q_f32(dr.add(k + 16));
+        let im1 = vld1q_f32(di.add(k + 16));
+        let r2 = vld1q_f32(dr.add(k + 32));
+        let im2 = vld1q_f32(di.add(k + 32));
+        let r3 = vld1q_f32(dr.add(k + 48));
+        let im3 = vld1q_f32(di.add(k + 48));
+
+        let br = vfmsq_f32(vmulq_f32(r1, w1r), im1, w1i);
+        let bi = vfmaq_f32(vmulq_f32(r1, w1i), im1, w1r);
+        let cr = vfmsq_f32(vmulq_f32(r2, w2r), im2, w2i);
+        let ci = vfmaq_f32(vmulq_f32(r2, w2i), im2, w2r);
+        let dr0 = vfmsq_f32(vmulq_f32(r3, w3r), im3, w3i);
+        let di0 = vfmaq_f32(vmulq_f32(r3, w3i), im3, w3r);
+
+        let s0r = vaddq_f32(ar, cr);
+        let s0i = vaddq_f32(ai, ci);
+        let s1r = vsubq_f32(ar, cr);
+        let s1i = vsubq_f32(ai, ci);
+        let s2r = vaddq_f32(br, dr0);
+        let s2i = vaddq_f32(bi, di0);
+        let s3r = vsubq_f32(br, dr0);
+        let s3i = vsubq_f32(bi, di0);
+
+        vst1q_f32(dr.add(k), vaddq_f32(s0r, s2r));
+        vst1q_f32(di.add(k), vaddq_f32(s0i, s2i));
+        vst1q_f32(dr.add(k + 16), vaddq_f32(s1r, s3i));
+        vst1q_f32(di.add(k + 16), vsubq_f32(s1i, s3r));
+        vst1q_f32(dr.add(k + 32), vsubq_f32(s0r, s2r));
+        vst1q_f32(di.add(k + 32), vsubq_f32(s0i, s2i));
+        vst1q_f32(dr.add(k + 48), vsubq_f32(s1r, s3i));
+        vst1q_f32(di.add(k + 48), vaddq_f32(s1i, s3r));
+        k += 4;
+    }
+}
+
+#[inline]
+fn fft64_fwd_radix4(
+    src_re: &[f32; 64],
+    src_im: &[f32; 64],
+    re: &mut [f32; 64],
+    im: &mut [f32; 64],
+    tables: &Fft64Tables,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[allow(unsafe_code)]
+        unsafe {
+            fft64_fwd_radix4_neon(src_re, src_im, re, im, tables);
         }
-        start = 0;
-        while start < QMF {
-            let a0 = data[start];
-            let b0 = data[start + 2];
-            data[start] = Complex { re: a0.re + b0.re, im: a0.im + b0.im };
-            data[start + 2] = Complex { re: a0.re - b0.re, im: a0.im - b0.im };
-            let a1 = data[start + 1];
-            let raw = data[start + 3];
-            let b1 = Complex { re: raw.im, im: -raw.re };
-            data[start + 1] = Complex { re: a1.re + b1.re, im: a1.im + b1.im };
-            data[start + 3] = Complex { re: a1.re - b1.re, im: a1.im - b1.im };
-            start += 4;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for m in 0..16 {
+            let r = PERM16[m];
+            let (ar, ai) = (src_re[r], src_im[r]);
+            let (br, bi) = (src_re[r + 16], src_im[r + 16]);
+            let (cr, ci) = (src_re[r + 32], src_im[r + 32]);
+            let (dr, di) = (src_re[r + 48], src_im[r + 48]);
+            let (s0r, s0i) = (ar + cr, ai + ci);
+            let (s1r, s1i) = (ar - cr, ai - ci);
+            let (s2r, s2i) = (br + dr, bi + di);
+            let (s3r, s3i) = (br - dr, bi - di);
+            let base = m * 4;
+            re[base] = s0r + s2r;
+            im[base] = s0i + s2i;
+            re[base + 1] = s1r + s3i;
+            im[base + 1] = s1i - s3r;
+            re[base + 2] = s0r - s2r;
+            im[base + 2] = s0i - s2i;
+            re[base + 3] = s1r - s3i;
+            im[base + 3] = s1i + s3r;
         }
-        let mut stage = 2usize;
-        let mut length = 8usize;
-        while length <= QMF {
-            let half = length >> 1;
-            let table = &self.stage_twiddle[self.stage_begin[stage]..];
-            let mut s = 0usize;
-            while s < QMF {
-                let even0 = data[s];
-                let odd0 = data[s + half];
-                data[s] = Complex { re: even0.re + odd0.re, im: even0.im + odd0.im };
-                data[s + half] = Complex { re: even0.re - odd0.re, im: even0.im - odd0.im };
-                for offset in 1..half {
-                    let even = data[s + offset];
-                    let odd = mul(data[s + offset + half], table[offset]);
-                    data[s + offset] = Complex { re: even.re + odd.re, im: even.im + odd.im };
-                    data[s + offset + half] = Complex {
-                        re: even.re - odd.re,
-                        im: even.im - odd.im,
-                    };
-                }
-                s += length;
+        let mut base = 0usize;
+        while base < 64 {
+            for k in 0..4 {
+                let (w1r, w1i) = (tables.tw_re[k * 4], tables.tw_im[k * 4]);
+                let (w2r, w2i) = (tables.tw_re[k * 8], tables.tw_im[k * 8]);
+                let (w3r, w3i) = (tables.tw_re[k * 12], tables.tw_im[k * 12]);
+                let i0 = base + k;
+                let (ar, ai) = (re[i0], im[i0]);
+                let (r1, im1) = (re[i0 + 4], im[i0 + 4]);
+                let (br, bi) = (r1 * w1r - im1 * w1i, r1 * w1i + im1 * w1r);
+                let (r2, im2) = (re[i0 + 8], im[i0 + 8]);
+                let (cr, ci) = (r2 * w2r - im2 * w2i, r2 * w2i + im2 * w2r);
+                let (r3, im3) = (re[i0 + 12], im[i0 + 12]);
+                let (dr, di) = (r3 * w3r - im3 * w3i, r3 * w3i + im3 * w3r);
+                let (s0r, s0i) = (ar + cr, ai + ci);
+                let (s1r, s1i) = (ar - cr, ai - ci);
+                let (s2r, s2i) = (br + dr, bi + di);
+                let (s3r, s3i) = (br - dr, bi - di);
+                re[i0] = s0r + s2r;
+                im[i0] = s0i + s2i;
+                re[i0 + 4] = s1r + s3i;
+                im[i0 + 4] = s1i - s3r;
+                re[i0 + 8] = s0r - s2r;
+                im[i0 + 8] = s0i - s2i;
+                re[i0 + 12] = s1r - s3i;
+                im[i0 + 12] = s1i + s3r;
             }
-            length <<= 1;
-            stage += 1;
+            base += 16;
+        }
+        for k in 0..16 {
+            let (w1r, w1i) = (tables.tw_re[k], tables.tw_im[k]);
+            let (w2r, w2i) = (tables.tw_re[k * 2], tables.tw_im[k * 2]);
+            let (w3r, w3i) = (tables.tw_re[k * 3], tables.tw_im[k * 3]);
+            let (ar, ai) = (re[k], im[k]);
+            let (r1, im1) = (re[k + 16], im[k + 16]);
+            let (br, bi) = (r1 * w1r - im1 * w1i, r1 * w1i + im1 * w1r);
+            let (r2, im2) = (re[k + 32], im[k + 32]);
+            let (cr, ci) = (r2 * w2r - im2 * w2i, r2 * w2i + im2 * w2r);
+            let (r3, im3) = (re[k + 48], im[k + 48]);
+            let (dr, di) = (r3 * w3r - im3 * w3i, r3 * w3i + im3 * w3r);
+            let (s0r, s0i) = (ar + cr, ai + ci);
+            let (s1r, s1i) = (ar - cr, ai - ci);
+            let (s2r, s2i) = (br + dr, bi + di);
+            let (s3r, s3i) = (br - dr, bi - di);
+            re[k] = s0r + s2r;
+            im[k] = s0i + s2i;
+            re[k + 16] = s1r + s3i;
+            im[k + 16] = s1i - s3r;
+            re[k + 32] = s0r - s2r;
+            im[k + 32] = s0i - s2i;
+            re[k + 48] = s1r - s3i;
+            im[k + 48] = s1i + s3r;
         }
     }
 }
 
 struct QmfAnalysis {
-    coeff: [[f64; 10]; QMF],
-    pre_cos: [f64; QMF],
-    pre_sin: [f64; QMF],
-    post_cos: [f64; QMF],
-    post_sin: [f64; QMF],
-    ring: [[[f64; 64]; CHANNELS]; 16],
+    coeff: [[f32; QMF]; 10],
+    pre_cos: [f32; QMF],
+    pre_sin: [f32; QMF],
+    post_even_cos: [f32; 32],
+    post_even_sin: [f32; 32],
+    post_odd_cos: [f32; 32],
+    post_odd_sin: [f32; 32],
+    ring: [[[f32; 64]; CHANNELS]; 16],
+    nonzero_countdown: [u8; CHANNELS],
     head: usize,
-    fft: Fft64,
+    fft: Fft64Tables,
 }
 
 impl QmfAnalysis {
     fn new() -> Self {
         Self {
-            coeff: [[0.0; 10]; QMF],
+            coeff: [[0.0; QMF]; 10],
             pre_cos: [0.0; QMF],
             pre_sin: [0.0; QMF],
-            post_cos: [0.0; QMF],
-            post_sin: [0.0; QMF],
+            post_even_cos: [0.0; 32],
+            post_even_sin: [0.0; 32],
+            post_odd_cos: [0.0; 32],
+            post_odd_sin: [0.0; 32],
             ring: [[[0.0; 64]; CHANNELS]; 16],
+            nonzero_countdown: [0; CHANNELS],
             head: 0,
-            fft: Fft64::new(),
+            fft: Fft64Tables::new(),
         }
     }
 
     fn configure(&mut self, coefficients: &[f64; 640]) {
         for p in 0..QMF {
             for tap in 0..10 {
-                self.coeff[p][tap] = coefficients[p * 10 + tap];
+                self.coeff[tap][p] = coefficients[p * 10 + tap] as f32;
             }
             let pre_angle = -3.0 * PI * p as f64 / FFT_SIZE as f64;
             let (ps, pc) = pre_angle.sin_cos();
-            self.pre_cos[p] = pc;
-            self.pre_sin[p] = ps;
-            let post_angle = -3.0 * (p as f64 + 0.5) * PI / FFT_SIZE as f64;
-            let (qs, qc) = post_angle.sin_cos();
-            self.post_cos[p] = qc;
-            self.post_sin[p] = qs;
+            self.pre_cos[p] = pc as f32;
+            self.pre_sin[p] = ps as f32;
+        }
+        for k in 0..32 {
+            let a0 = -3.0 * ((2 * k) as f64 + 0.5) * PI / FFT_SIZE as f64;
+            let (s0, c0) = a0.sin_cos();
+            self.post_even_cos[k] = c0 as f32;
+            self.post_even_sin[k] = s0 as f32;
+            let a1 = -3.0 * ((2 * k + 1) as f64 + 0.5) * PI / FFT_SIZE as f64;
+            let (s1, c1) = a1.sin_cos();
+            self.post_odd_cos[k] = c1 as f32;
+            self.post_odd_sin[k] = s1 as f32;
         }
     }
 
     fn reset(&mut self) {
         self.ring = [[[0.0; 64]; CHANNELS]; 16];
+        self.nonzero_countdown = [0; CHANNELS];
         self.head = 0;
     }
 
-    fn process(&mut self, input: &[f64], slots: usize, output: &mut [Complex]) {
+    fn process(
+        &mut self,
+        input: Option<&[f64]>,
+        slots: usize,
+        out_re: &mut [[[f32; QMF]; CHANNELS]; MAX_SLOTS],
+        out_im: &mut [[[f32; QMF]; CHANNELS]; MAX_SLOTS],
+        slot_nonzero: &mut [[bool; CHANNELS]; MAX_SLOTS],
+    ) {
         for slot in 0..slots {
             let head = self.head;
-            for p in 0..64 {
-                let row = &input[(slot * 64 + p) * CHANNELS..(slot * 64 + p + 1) * CHANNELS];
+            let mut ch_in_nz = [false; CHANNELS];
+            if let Some(input) = input {
+                for p in 0..64 {
+                    let row = &input[(slot * 64 + p) * CHANNELS..(slot * 64 + p + 1) * CHANNELS];
+                    for channel in 0..CHANNELS {
+                        let v = row[channel] as f32;
+                        self.ring[head][channel][p] = v;
+                        if v != 0.0 {
+                            ch_in_nz[channel] = true;
+                        }
+                    }
+                }
+            } else {
                 for channel in 0..CHANNELS {
-                    self.ring[head][channel][p] = row[channel];
+                    if self.nonzero_countdown[channel] > 0 {
+                        self.ring[head][channel].fill(0.0);
+                    }
                 }
             }
             let i1 = (head + 15) & 15;
@@ -206,9 +517,16 @@ impl QmfAnalysis {
             let i8 = (head + 8) & 15;
             let i9 = (head + 7) & 15;
             for channel in 0..CHANNELS {
-                let mut combined = [Complex::default(); QMF];
-                let perm = &self.fft;
-                let mut non_zero = false;
+                if ch_in_nz[channel] {
+                    self.nonzero_countdown[channel] = 10;
+                } else if self.nonzero_countdown[channel] == 0 {
+                    slot_nonzero[slot][channel] = false;
+                    continue;
+                } else {
+                    self.nonzero_countdown[channel] -= 1;
+                }
+                slot_nonzero[slot][channel] = true;
+
                 let r0 = &self.ring[head][channel];
                 let r1 = &self.ring[i1][channel];
                 let r2 = &self.ring[i2][channel];
@@ -219,44 +537,136 @@ impl QmfAnalysis {
                 let r7 = &self.ring[i7][channel];
                 let r8 = &self.ring[i8][channel];
                 let r9 = &self.ring[i9][channel];
-                for p in 0..QMF {
-                    let c = &self.coeff[p];
-                    let even_re = r0[p] * c[0]
-                        + r2[p] * c[2]
-                        + r4[p] * c[4]
-                        + r6[p] * c[6]
-                        + r8[p] * c[8];
-                    let odd_re = r1[p] * c[1]
-                        + r3[p] * c[3]
-                        + r5[p] * c[5]
-                        + r7[p] * c[7]
-                        + r9[p] * c[9];
-                    if even_re != 0.0 || odd_re != 0.0 {
-                        non_zero = true;
-                        let pc = self.pre_cos[p];
-                        let ps = self.pre_sin[p];
-                        combined[perm.permuted(p)] = Complex {
-                            re: even_re * pc - odd_re * ps,
-                            im: even_re * ps + odd_re * pc,
-                        };
+                let mut in_re = [0.0f32; QMF];
+                let mut in_im = [0.0f32; QMF];
+                #[cfg(target_arch = "aarch64")]
+                #[allow(unsafe_code)]
+                unsafe {
+                    use std::arch::aarch64::{
+                        vaddq_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+                    };
+                    let (p0, p2, p4, p6, p8) =
+                        (r0.as_ptr(), r2.as_ptr(), r4.as_ptr(), r6.as_ptr(), r8.as_ptr());
+                    let (p1, p3, p5, p7, p9) =
+                        (r1.as_ptr(), r3.as_ptr(), r5.as_ptr(), r7.as_ptr(), r9.as_ptr());
+                    let (c0, c2, c4, c6, c8) = (
+                        self.coeff[0].as_ptr(),
+                        self.coeff[2].as_ptr(),
+                        self.coeff[4].as_ptr(),
+                        self.coeff[6].as_ptr(),
+                        self.coeff[8].as_ptr(),
+                    );
+                    let (c1, c3, c5, c7, c9) = (
+                        self.coeff[1].as_ptr(),
+                        self.coeff[3].as_ptr(),
+                        self.coeff[5].as_ptr(),
+                        self.coeff[7].as_ptr(),
+                        self.coeff[9].as_ptr(),
+                    );
+                    let pcp = self.pre_cos.as_ptr();
+                    let psp = self.pre_sin.as_ptr();
+                    let irp = in_re.as_mut_ptr();
+                    let iip = in_im.as_mut_ptr();
+                    let mut p = 0usize;
+                    while p < QMF {
+                        let mut e0 = vmulq_f32(vld1q_f32(p0.add(p)), vld1q_f32(c0.add(p)));
+                        let mut e1 = vmulq_f32(vld1q_f32(p2.add(p)), vld1q_f32(c2.add(p)));
+                        e0 = vfmaq_f32(e0, vld1q_f32(p4.add(p)), vld1q_f32(c4.add(p)));
+                        e1 = vfmaq_f32(e1, vld1q_f32(p6.add(p)), vld1q_f32(c6.add(p)));
+                        e0 = vfmaq_f32(e0, vld1q_f32(p8.add(p)), vld1q_f32(c8.add(p)));
+                        let ev = vaddq_f32(e0, e1);
+
+                        let mut o0 = vmulq_f32(vld1q_f32(p1.add(p)), vld1q_f32(c1.add(p)));
+                        let mut o1 = vmulq_f32(vld1q_f32(p3.add(p)), vld1q_f32(c3.add(p)));
+                        o0 = vfmaq_f32(o0, vld1q_f32(p5.add(p)), vld1q_f32(c5.add(p)));
+                        o1 = vfmaq_f32(o1, vld1q_f32(p7.add(p)), vld1q_f32(c7.add(p)));
+                        o0 = vfmaq_f32(o0, vld1q_f32(p9.add(p)), vld1q_f32(c9.add(p)));
+                        let od = vaddq_f32(o0, o1);
+
+                        let pc = vld1q_f32(pcp.add(p));
+                        let ps = vld1q_f32(psp.add(p));
+                        vst1q_f32(irp.add(p), vfmsq_f32(vmulq_f32(ev, pc), od, ps));
+                        vst1q_f32(iip.add(p), vfmaq_f32(vmulq_f32(ev, ps), od, pc));
+                        p += 4;
                     }
                 }
-                let base = (slot * CHANNELS + channel) * QMF;
-                if !non_zero {
-                    output[base..base + QMF].fill(Complex::default());
-                    continue;
+                #[cfg(not(target_arch = "aarch64"))]
+                for p in 0..QMF {
+                    let ev = r0[p] * self.coeff[0][p]
+                        + r2[p] * self.coeff[2][p]
+                        + r4[p] * self.coeff[4][p]
+                        + r6[p] * self.coeff[6][p]
+                        + r8[p] * self.coeff[8][p];
+                    let od = r1[p] * self.coeff[1][p]
+                        + r3[p] * self.coeff[3][p]
+                        + r5[p] * self.coeff[5][p]
+                        + r7[p] * self.coeff[7][p]
+                        + r9[p] * self.coeff[9][p];
+                    let pc = self.pre_cos[p];
+                    let ps = self.pre_sin[p];
+                    in_re[p] = ev * pc - od * ps;
+                    in_im[p] = ev * ps + od * pc;
                 }
-                self.fft.butterflies(&mut combined);
-                for b in 0..QMF {
-                    let sum = if b & 1 == 0 {
-                        let z1 = combined[63 - (b >> 1)];
-                        Complex { re: z1.im, im: z1.re }
-                    } else {
-                        let z0 = combined[b >> 1];
-                        Complex { re: z0.im, im: -z0.re }
+
+                let mut c_re = [0.0f32; QMF];
+                let mut c_im = [0.0f32; QMF];
+                fft64_fwd_radix4(&in_re, &in_im, &mut c_re, &mut c_im, &self.fft);
+
+                let dst_re = &mut out_re[slot][channel];
+                let dst_im = &mut out_im[slot][channel];
+                #[cfg(target_arch = "aarch64")]
+                #[allow(unsafe_code)]
+                unsafe {
+                    use std::arch::aarch64::{
+                        float32x4x2_t, vextq_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32,
+                        vrev64q_f32, vst2q_f32,
                     };
-                    let post = Complex { re: self.post_cos[b], im: self.post_sin[b] };
-                    output[base + b] = mul(post, sum);
+                    let rp = c_re.as_ptr();
+                    let ip = c_im.as_ptr();
+                    let orp = dst_re.as_mut_ptr();
+                    let oip = dst_im.as_mut_ptr();
+                    let pec = self.post_even_cos.as_ptr();
+                    let pes = self.post_even_sin.as_ptr();
+                    let poc = self.post_odd_cos.as_ptr();
+                    let pos = self.post_odd_sin.as_ptr();
+                    let mut k = 0usize;
+                    while k < 32 {
+                        let z1r_sw = vrev64q_f32(vld1q_f32(rp.add(60 - k)));
+                        let z1r = vextq_f32::<2>(z1r_sw, z1r_sw);
+                        let z1i_sw = vrev64q_f32(vld1q_f32(ip.add(60 - k)));
+                        let z1i = vextq_f32::<2>(z1i_sw, z1i_sw);
+                        let pc0 = vld1q_f32(pec.add(k));
+                        let ps0 = vld1q_f32(pes.add(k));
+                        let ev_re = vfmsq_f32(vmulq_f32(pc0, z1i), ps0, z1r);
+                        let ev_im = vfmaq_f32(vmulq_f32(ps0, z1i), pc0, z1r);
+
+                        let z0r = vld1q_f32(rp.add(k));
+                        let z0i = vld1q_f32(ip.add(k));
+                        let pc1 = vld1q_f32(poc.add(k));
+                        let ps1 = vld1q_f32(pos.add(k));
+                        let od_re = vfmaq_f32(vmulq_f32(pc1, z0i), ps1, z0r);
+                        let od_im = vfmsq_f32(vmulq_f32(ps1, z0i), pc1, z0r);
+
+                        vst2q_f32(orp.add(2 * k), float32x4x2_t(ev_re, od_re));
+                        vst2q_f32(oip.add(2 * k), float32x4x2_t(ev_im, od_im));
+                        k += 4;
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for k in 0..32 {
+                    let z1r = c_re[63 - k];
+                    let z1i = c_im[63 - k];
+                    let pc0 = self.post_even_cos[k];
+                    let ps0 = self.post_even_sin[k];
+                    dst_re[2 * k] = pc0 * z1i - ps0 * z1r;
+                    dst_im[2 * k] = ps0 * z1i + pc0 * z1r;
+
+                    let z0r = c_re[k];
+                    let z0i = c_im[k];
+                    let pc1 = self.post_odd_cos[k];
+                    let ps1 = self.post_odd_sin[k];
+                    dst_re[2 * k + 1] = pc1 * z0i + ps1 * z0r;
+                    dst_im[2 * k + 1] = ps1 * z0i - pc1 * z0r;
                 }
             }
             self.head = (head + 1) & 15;
@@ -269,41 +679,50 @@ struct HybridTerm {
     parent: u8,
     comp: u8,
     lag: u8,
-    start_pair: u8,
-    end_pair: u8,
+    start_vec: u8,
+    end_vec: u8,
     row: u8,
 }
 
 struct HybridAnalysis {
-    low_by_term: [f64; 78 * 32],
+    low_re: [[f32; 16]; 78],
+    low_im: [[f32; 16]; 78],
     active_terms: Vec<HybridTerm>,
-    low_ring: [[[[f64; 2]; 3]; CHANNELS]; 16],
+    low_ring: [[[[f32; 2]; 3]; CHANNELS]; 16],
     low_head: usize,
-    high_ring: [[[Complex; 61]; CHANNELS]; 8],
+    high_ring_re: [[[f32; 61]; CHANNELS]; 8],
+    high_ring_im: [[[f32; 61]; CHANNELS]; 8],
     high_head: usize,
+    nonzero_countdown: [u8; CHANNELS],
 }
 
 impl HybridAnalysis {
     fn new() -> Self {
         Self {
-            low_by_term: [0.0; 78 * 32],
+            low_re: [[0.0; 16]; 78],
+            low_im: [[0.0; 16]; 78],
             active_terms: Vec::new(),
             low_ring: [[[[0.0; 2]; 3]; CHANNELS]; 16],
             low_head: 0,
-            high_ring: [[[Complex::default(); 61]; CHANNELS]; 8],
+            high_ring_re: [[[0.0; 61]; CHANNELS]; 8],
+            high_ring_im: [[[0.0; 61]; CHANNELS]; 8],
             high_head: 0,
+            nonzero_countdown: [0; CHANNELS],
         }
     }
 
     fn configure(&mut self, low_kernel: &[f64; 2496]) {
-        self.low_by_term.copy_from_slice(low_kernel);
         self.active_terms.clear();
         for term in 0..78usize {
-            let w = &self.low_by_term[term * 32..term * 32 + 32];
+            let w = &low_kernel[term * 32..term * 32 + 32];
             let mut start_pair = 16usize;
             let mut end_pair = 0usize;
             for hb in 0..16 {
-                if w[hb * 2] != 0.0 || w[hb * 2 + 1] != 0.0 {
+                let re = w[hb * 2] as f32;
+                let im = w[hb * 2 + 1] as f32;
+                self.low_re[term][hb] = re;
+                self.low_im[term][hb] = im;
+                if re != 0.0 || im != 0.0 {
                     if start_pair == 16 {
                         start_pair = hb;
                     }
@@ -319,8 +738,8 @@ impl HybridAnalysis {
                     parent: parent as u8,
                     comp: comp as u8,
                     lag: lag as u8,
-                    start_pair: start_pair as u8,
-                    end_pair: end_pair as u8,
+                    start_vec: (start_pair / 4) as u8,
+                    end_vec: end_pair.div_ceil(4) as u8,
                     row: term as u8,
                 });
             }
@@ -330,23 +749,51 @@ impl HybridAnalysis {
     fn reset(&mut self) {
         self.low_ring = [[[[0.0; 2]; 3]; CHANNELS]; 16];
         self.low_head = 0;
-        self.high_ring = [[[Complex::default(); 61]; CHANNELS]; 8];
+        self.high_ring_re = [[[0.0; 61]; CHANNELS]; 8];
+        self.high_ring_im = [[[0.0; 61]; CHANNELS]; 8];
         self.high_head = 0;
+        self.nonzero_countdown = [0; CHANNELS];
     }
 
-    fn process(&mut self, qmf: &[Complex], slots: usize, output: &mut [Complex]) {
+    fn process(
+        &mut self,
+        qmf_re: &[[[f32; QMF]; CHANNELS]; MAX_SLOTS],
+        qmf_im: &[[[f32; QMF]; CHANNELS]; MAX_SLOTS],
+        qmf_nonzero: &[[bool; CHANNELS]; MAX_SLOTS],
+        slots: usize,
+        out_re: &mut [[[f32; HYBRID_PAD]; CHANNELS]; MAX_SLOTS],
+        out_im: &mut [[[f32; HYBRID_PAD]; CHANNELS]; MAX_SLOTS],
+        out_nonzero: &mut [[bool; CHANNELS]; MAX_SLOTS],
+    ) {
         for slot in 0..slots {
             let low_head = self.low_head;
             let high_head = self.high_head;
             let high_out = (high_head + 2) & 7;
             for channel in 0..CHANNELS {
-                let band = &qmf[(slot * CHANNELS + channel) * QMF..];
-                for parent in 0..3 {
-                    self.low_ring[low_head][channel][parent][0] = band[parent].re;
-                    self.low_ring[low_head][channel][parent][1] = band[parent].im;
+                let in_nz = qmf_nonzero[slot][channel];
+                if in_nz {
+                    self.nonzero_countdown[channel] = 16;
+                    let br = &qmf_re[slot][channel];
+                    let bi = &qmf_im[slot][channel];
+                    for parent in 0..3 {
+                        self.low_ring[low_head][channel][parent][0] = br[parent];
+                        self.low_ring[low_head][channel][parent][1] = bi[parent];
+                    }
+                    self.high_ring_re[high_head][channel].copy_from_slice(&br[3..64]);
+                    self.high_ring_im[high_head][channel].copy_from_slice(&bi[3..64]);
+                } else if self.nonzero_countdown[channel] == 0 {
+                    out_nonzero[slot][channel] = false;
+                    continue;
+                } else {
+                    self.nonzero_countdown[channel] -= 1;
+                    self.low_ring[low_head][channel] = [[0.0; 2]; 3];
+                    self.high_ring_re[high_head][channel].fill(0.0);
+                    self.high_ring_im[high_head][channel].fill(0.0);
                 }
-                self.high_ring[high_head][channel].copy_from_slice(&band[3..64]);
-                let mut joined = [0.0f64; 32];
+                out_nonzero[slot][channel] = true;
+
+                let mut joined_re = [0.0f32; 16];
+                let mut joined_im = [0.0f32; 16];
                 for term in &self.active_terms {
                     let ring_idx = (low_head + 16 - term.lag as usize) & 15;
                     let value =
@@ -354,21 +801,25 @@ impl HybridAnalysis {
                     if value == 0.0 {
                         continue;
                     }
-                    let w = &self.low_by_term[term.row as usize * 32..term.row as usize * 32 + 32];
-                    hybrid_term_axpy(
+                    let row = term.row as usize;
+                    hybrid_term_axpy_soa(
                         value,
-                        w,
-                        term.start_pair as usize,
-                        term.end_pair as usize,
-                        &mut joined,
+                        &self.low_re[row],
+                        &self.low_im[row],
+                        term.start_vec as usize,
+                        term.end_vec as usize,
+                        &mut joined_re,
+                        &mut joined_im,
                     );
                 }
-                let base = (slot * CHANNELS + channel) * HYBRID;
-                for hb in 0..16 {
-                    output[base + hb] = Complex { re: joined[hb * 2], im: joined[hb * 2 + 1] };
-                }
-                output[base + 16..base + HYBRID]
-                    .copy_from_slice(&self.high_ring[high_out][channel]);
+                let dst_re = &mut out_re[slot][channel];
+                let dst_im = &mut out_im[slot][channel];
+                dst_re[..16].copy_from_slice(&joined_re);
+                dst_im[..16].copy_from_slice(&joined_im);
+                dst_re[16..HYBRID].copy_from_slice(&self.high_ring_re[high_out][channel]);
+                dst_im[16..HYBRID].copy_from_slice(&self.high_ring_im[high_out][channel]);
+                dst_re[HYBRID..HYBRID_PAD].fill(0.0);
+                dst_im[HYBRID..HYBRID_PAD].fill(0.0);
             }
             self.low_head = (low_head + 1) & 15;
             self.high_head = (high_head + 1) & 7;
@@ -378,10 +829,9 @@ impl HybridAnalysis {
 
 struct SynthesisEntry {
     in_band: usize,
-    in_comp: usize,
-    out_band: usize,
-    out_comp: usize,
-    gain: f64,
+    in_comp: u8,
+    out_idx: usize,
+    gain: f32,
 }
 
 struct HybridSynthesis {
@@ -396,30 +846,39 @@ impl HybridSynthesis {
     fn configure(&mut self, indices: &[i16; 616], values: &[f64; 154], count: u32) {
         self.entries.clear();
         for index in 0..count as usize {
+            let in_band = usize::try_from(indices[index * 4]).unwrap_or(0);
+            let in_comp = u8::try_from(indices[index * 4 + 1]).unwrap_or(0);
+            let out_band = usize::try_from(indices[index * 4 + 2]).unwrap_or(0);
+            let out_comp = usize::try_from(indices[index * 4 + 3]).unwrap_or(0);
             self.entries.push(SynthesisEntry {
-                in_band: usize::try_from(indices[index * 4]).unwrap_or(0),
-                in_comp: usize::try_from(indices[index * 4 + 1]).unwrap_or(0),
-                out_band: usize::try_from(indices[index * 4 + 2]).unwrap_or(0),
-                out_comp: usize::try_from(indices[index * 4 + 3]).unwrap_or(0),
-                gain: values[index],
+                in_band,
+                in_comp,
+                out_idx: out_band * 2 + out_comp,
+                gain: values[index] as f32,
             });
         }
     }
 
-    fn process(&self, hybrid: &[Complex], slots: usize, output: &mut [Complex]) {
+    fn process_into_flat(
+        &self,
+        hybrid_re: &[[[f32; HYBRID_PAD]; 2]; MAX_SLOTS],
+        hybrid_im: &[[[f32; HYBRID_PAD]; 2]; MAX_SLOTS],
+        slots: usize,
+        flat: &mut [[[f32; FFT_SIZE]; 2]; MAX_SLOTS],
+    ) {
         for slot in 0..slots {
             for channel in 0..2 {
-                let source = &hybrid[(slot * 2 + channel) * HYBRID..];
-                let target = &mut output[(slot * 2 + channel) * QMF..];
-                target[..QMF].fill(Complex::default());
+                let src_re = &hybrid_re[slot][channel];
+                let src_im = &hybrid_im[slot][channel];
+                let target = &mut flat[slot][channel];
+                target.fill(0.0);
                 for entry in &self.entries {
-                    let value = source[entry.in_band];
-                    let component = if entry.in_comp == 0 { value.re } else { value.im };
-                    if entry.out_comp == 0 {
-                        target[entry.out_band].re += component * entry.gain;
+                    let component = if entry.in_comp == 0 {
+                        src_re[entry.in_band]
                     } else {
-                        target[entry.out_band].im += component * entry.gain;
-                    }
+                        src_im[entry.in_band]
+                    };
+                    target[entry.out_idx] += component * entry.gain;
                 }
             }
         }
@@ -427,10 +886,10 @@ impl HybridSynthesis {
 }
 
 struct QmfSynthesis {
-    basis_by_tap: Vec<f64>,
-    taps: [[[f64; RANK]; 10]; QMF],
-    flat: [[[f64; FFT_SIZE]; 2]; MAX_SLOTS],
-    ring: [[[[f64; RANK]; QMF]; 2]; 32],
+    basis_by_tap: Vec<f32>,
+    taps: [[[f32; RANK]; 10]; QMF],
+    flat: [[[f32; FFT_SIZE]; 2]; MAX_SLOTS],
+    ring: [[[[f32; RANK]; QMF]; 2]; 32],
     head: usize,
 }
 
@@ -449,7 +908,7 @@ impl QmfSynthesis {
         for b in 0..QMF {
             for lag in 0..10 {
                 for r in 0..RANK {
-                    self.taps[b][lag][r] = taps[(b * 10 + lag) * RANK + r];
+                    self.taps[b][lag][r] = taps[(b * 10 + lag) * RANK + r] as f32;
                 }
             }
         }
@@ -457,7 +916,7 @@ impl QmfSynthesis {
         for b in 0..QMF {
             for j in 0..FFT_SIZE {
                 for r in 0..RANK {
-                    self.basis_by_tap[cursor] = basis[(b * RANK + r) * FFT_SIZE + j];
+                    self.basis_by_tap[cursor] = basis[(b * RANK + r) * FFT_SIZE + j] as f32;
                     cursor += 1;
                 }
             }
@@ -469,23 +928,44 @@ impl QmfSynthesis {
         self.head = 0;
     }
 
-    fn process(&mut self, qmf: &[Complex], slots: usize, output: &mut [f64]) {
-        for slot in 0..slots {
-            for channel in 0..2 {
-                let values = &qmf[(slot * 2 + channel) * QMF..];
-                for b in 0..QMF {
-                    self.flat[slot][channel][2 * b] = values[b].re;
-                    self.flat[slot][channel][2 * b + 1] = values[b].im;
-                }
-            }
-        }
+    fn process_from_flat(&mut self, slots: usize, output: &mut [f32]) {
         let head = self.head;
         for b in 0..QMF {
             let table = &self.basis_by_tap[b * FFT_SIZE * RANK..(b + 1) * FFT_SIZE * RANK];
-            for slot in 0..slots {
-                let ring_slot = (head + slot) & 31;
-                qmf_synth_dot_128x4(&self.flat[slot][0], table, &mut self.ring[ring_slot][0][b]);
-                qmf_synth_dot_128x4(&self.flat[slot][1], table, &mut self.ring[ring_slot][1][b]);
+            let mut slot = 0usize;
+            while slot + 2 <= slots {
+                let rs0 = (head + slot) & 31;
+                let rs1 = (head + slot + 1) & 31;
+                let (mut o0l, mut o0r, mut o1l, mut o1r) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+                qmf_synth_dot_128x4_x4(
+                    &self.flat[slot][0],
+                    &self.flat[slot][1],
+                    &self.flat[slot + 1][0],
+                    &self.flat[slot + 1][1],
+                    table,
+                    &mut o0l,
+                    &mut o0r,
+                    &mut o1l,
+                    &mut o1r,
+                );
+                self.ring[rs0][0][b] = o0l;
+                self.ring[rs0][1][b] = o0r;
+                self.ring[rs1][0][b] = o1l;
+                self.ring[rs1][1][b] = o1r;
+                slot += 2;
+            }
+            if slot < slots {
+                let rs0 = (head + slot) & 31;
+                let (mut o0l, mut o0r) = ([0.0f32; 4], [0.0f32; 4]);
+                qmf_synth_dot_128x4_x2(
+                    &self.flat[slot][0],
+                    &self.flat[slot][1],
+                    table,
+                    &mut o0l,
+                    &mut o0r,
+                );
+                self.ring[rs0][0][b] = o0l;
+                self.ring[rs0][1][b] = o0r;
             }
         }
         for slot in 0..slots {
@@ -584,7 +1064,25 @@ impl RealSh {
 #[derive(Clone)]
 struct Path {
     delay_slots: [i32; 2],
-    transfer: [[Complex; HYBRID]; 2],
+    transfer_re: [[f32; HYBRID_PAD]; 2],
+    transfer_im: [[f32; HYBRID_PAD]; 2],
+}
+
+#[derive(Clone)]
+struct HistoryRow {
+    re: Vec<[f32; HYBRID_PAD]>,
+    im: Vec<[f32; HYBRID_PAD]>,
+    nonzero_countdown: u32,
+}
+
+impl HistoryRow {
+    fn new(slots: usize) -> Self {
+        Self {
+            re: vec![[0.0; HYBRID_PAD]; slots],
+            im: vec![[0.0; HYBRID_PAD]; slots],
+            nonzero_countdown: 0,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -618,8 +1116,8 @@ impl Default for SourceState {
             gain: 1.0,
             enabled: true,
             special_lfe: false,
-            current: Vec::new(),
-            target: Vec::new(),
+            current: Vec::with_capacity(7),
+            target: Vec::with_capacity(7),
             fade_position: 0,
             fade_total: 0,
             late_current: 0.0,
@@ -636,7 +1134,6 @@ impl Default for SourceState {
     }
 }
 
-/// Room constants the reference's native bridge passes for its default shoebox.
 #[derive(Clone, Copy)]
 pub struct RoomConstants {
     pub dims: [f64; 3],
@@ -685,10 +1182,11 @@ pub struct BinauralRenderer {
     kernels_ready: bool,
     field_ready: bool,
     room_ready: bool,
-    field_coeff: [[[Complex; HYBRID]; 2]; TERMS],
+    field_coeff_t: Vec<f32>,
     delay_coeff: [[f64; 2]; TERMS],
     delay_bounds: [[f64; 2]; 2],
     centers: [f64; HYBRID],
+    centers_f32: [f32; HYBRID_PAD],
     uniform_tail_step: Option<f64>,
     measurement_radius: f64,
     hrtf_slots: u32,
@@ -704,9 +1202,6 @@ pub struct BinauralRenderer {
     allpass_gains: [f64; 2],
     enable_early_reflections: bool,
     enable_late_room: bool,
-    /// Listener pose (an am-hook extension, not in the reference): the world -> head rotation and
-    /// the head's offset from the room's listening position in metres.  While the head is not
-    /// turned and has not moved, every path is computed exactly as the reference does.
     head: [[f64; 3]; 3],
     head_turned: bool,
     walk: [f64; 3],
@@ -717,8 +1212,9 @@ pub struct BinauralRenderer {
     history_slots: u32,
     position: u32,
     maximum_early_delay: f64,
-    history: Vec<Vec<Complex>>,
+    history: Vec<HistoryRow>,
     sources: Vec<SourceState>,
+    path_scratch: Vec<Path>,
     fdn_buffers: [Vec<f64>; 4],
     fdn_positions: [u32; 4],
     damping_state: [f64; 4],
@@ -726,16 +1222,20 @@ pub struct BinauralRenderer {
     allpass_positions: [u32; 2],
     late_ring: [f64; 2 * LATENCY],
     late_pos: u32,
-    qmf_work: Vec<Complex>,
-    hybrid_work: Vec<Complex>,
-    qmf_synth_work: Vec<Complex>,
-    pcm_work: Vec<f64>,
+    qmf_re_work: Box<[[[f32; QMF]; CHANNELS]; MAX_SLOTS]>,
+    qmf_im_work: Box<[[[f32; QMF]; CHANNELS]; MAX_SLOTS]>,
+    qmf_nz_work: [[bool; CHANNELS]; MAX_SLOTS],
+    hybrid_re_work: Box<[[[f32; HYBRID_PAD]; CHANNELS]; MAX_SLOTS]>,
+    hybrid_im_work: Box<[[[f32; HYBRID_PAD]; CHANNELS]; MAX_SLOTS]>,
+    hybrid_nz_work: [[bool; CHANNELS]; MAX_SLOTS],
+    direct_re: Box<[[[f32; HYBRID_PAD]; 2]; MAX_SLOTS]>,
+    direct_im: Box<[[[f32; HYBRID_PAD]; 2]; MAX_SLOTS]>,
+    pcm_work: Vec<f32>,
     output: Vec<f64>,
     mono: Vec<f64>,
     late_pcm: Vec<f64>,
     diffused: Vec<f64>,
     allpass_work: Vec<f64>,
-    direct_early: Vec<Complex>,
 }
 
 impl Default for BinauralRenderer {
@@ -754,10 +1254,11 @@ impl BinauralRenderer {
             kernels_ready: false,
             field_ready: false,
             room_ready: false,
-            field_coeff: [[[Complex::default(); HYBRID]; 2]; TERMS],
+            field_coeff_t: vec![0.0; 20 * TERMS * 16],
             delay_coeff: [[0.0; 2]; TERMS],
             delay_bounds: [[0.0; 2]; 2],
             centers: [0.0; HYBRID],
+            centers_f32: [0.0; HYBRID_PAD],
             uniform_tail_step: None,
             measurement_radius: 1.0,
             hrtf_slots: 0,
@@ -785,6 +1286,7 @@ impl BinauralRenderer {
             maximum_early_delay: 0.0,
             history: Vec::new(),
             sources: Vec::new(),
+            path_scratch: Vec::with_capacity(7),
             fdn_buffers: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             fdn_positions: [0; 4],
             damping_state: [0.0; 4],
@@ -792,16 +1294,20 @@ impl BinauralRenderer {
             allpass_positions: [0; 2],
             late_ring: [0.0; 2 * LATENCY],
             late_pos: 0,
-            qmf_work: vec![Complex::default(); MAX_SLOTS * CHANNELS * QMF],
-            hybrid_work: vec![Complex::default(); MAX_SLOTS * CHANNELS * HYBRID],
-            qmf_synth_work: vec![Complex::default(); MAX_SLOTS * 2 * QMF],
+            qmf_re_work: Box::new([[[0.0; QMF]; CHANNELS]; MAX_SLOTS]),
+            qmf_im_work: Box::new([[[0.0; QMF]; CHANNELS]; MAX_SLOTS]),
+            qmf_nz_work: [[false; CHANNELS]; MAX_SLOTS],
+            hybrid_re_work: Box::new([[[0.0; HYBRID_PAD]; CHANNELS]; MAX_SLOTS]),
+            hybrid_im_work: Box::new([[[0.0; HYBRID_PAD]; CHANNELS]; MAX_SLOTS]),
+            hybrid_nz_work: [[false; CHANNELS]; MAX_SLOTS],
+            direct_re: Box::new([[[0.0; HYBRID_PAD]; 2]; MAX_SLOTS]),
+            direct_im: Box::new([[[0.0; HYBRID_PAD]; 2]; MAX_SLOTS]),
             pcm_work: vec![0.0; MAX_SLOTS * 2 * 64],
             output: vec![0.0; MAX_BLOCK_SAMPLES * 2],
             mono: Vec::new(),
             late_pcm: Vec::new(),
             diffused: Vec::new(),
             allpass_work: Vec::new(),
-            direct_early: Vec::new(),
         }
     }
 
@@ -828,14 +1334,21 @@ impl BinauralRenderer {
                 "compiled HRTF field has unexpected array sizes",
             ));
         }
+        self.field_coeff_t.fill(0.0);
         for term in 0..TERMS {
             for ear in 0..2 {
                 for band in 0..HYBRID {
                     let source = ((term * 2 + ear) * HYBRID + band) * 2;
-                    self.field_coeff[term][ear][band] = Complex {
-                        re: field.coefficients[source],
-                        im: field.coefficients[source + 1],
-                    };
+                    let re_idx = ear * 2 * HYBRID_PAD + band;
+                    let im_idx = ear * 2 * HYBRID_PAD + HYBRID_PAD + band;
+                    let rc = re_idx / 16;
+                    let rl = re_idx % 16;
+                    let ic = im_idx / 16;
+                    let il = im_idx % 16;
+                    self.field_coeff_t[(rc * TERMS + term) * 16 + rl] =
+                        field.coefficients[source] as f32;
+                    self.field_coeff_t[(ic * TERMS + term) * 16 + il] =
+                        field.coefficients[source + 1] as f32;
                 }
                 self.delay_coeff[term][ear] = field.delay_coefficients[term * 2 + ear];
             }
@@ -844,8 +1357,10 @@ impl BinauralRenderer {
         self.delay_bounds[0][1] = field.delay_bounds[1];
         self.delay_bounds[1][0] = field.delay_bounds[2];
         self.delay_bounds[1][1] = field.delay_bounds[3];
+        self.centers_f32.fill(0.0);
         for (index, value) in field.band_centers_hz.iter().enumerate() {
             self.centers[index] = *value;
+            self.centers_f32[index] = *value as f32;
         }
         let tail_step = self.centers[17] - self.centers[16];
         let uniform = (18..HYBRID)
@@ -860,9 +1375,7 @@ impl BinauralRenderer {
     }
 
     pub fn configure_room(&mut self, room: &RoomConstants) -> Result<()> {
-        if room.fdn_delays.contains(&0)
-            || room.allpass_delays.contains(&0)
-        {
+        if room.fdn_delays.contains(&0) || room.allpass_delays.contains(&0) {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "render",
@@ -899,18 +1412,17 @@ impl BinauralRenderer {
         self.reset_state();
     }
 
-    /// Turns and moves the listener: `rotation` maps world (ADM) directions into the head's frame
-    /// (see [`head_rotation`]) and `walk` is the head's offset from the listening position in
-    /// metres, kept inside the room.  The room stays where it is, so the early reflections change
-    /// with the pose too.  Sources pick the new pose up on their next `set_source`, through the
-    /// usual crossfade.
     pub fn set_listener_pose(&mut self, rotation: &[[f64; 3]; 3], walk: &[f64; 3]) {
         let mut clamped = [0.0f64; 3];
         for axis in 0..3 {
             let margin = 0.5f64.min(self.dims[axis] / 2.0);
             let low = margin - self.listener[axis];
             let high = self.dims[axis] - margin - self.listener[axis];
-            clamped[axis] = if walk[axis].is_finite() { walk[axis].clamp(low.min(0.0), high.max(0.0)) } else { 0.0 };
+            clamped[axis] = if walk[axis].is_finite() {
+                walk[axis].clamp(low.min(0.0), high.max(0.0))
+            } else {
+                0.0
+            };
         }
         if self.head == *rotation && self.walk == clamped {
             return;
@@ -924,7 +1436,6 @@ impl BinauralRenderer {
         }
     }
 
-    /// The listener's offset after clamping to the room.
     pub fn walk(&self) -> [f64; 3] {
         self.walk
     }
@@ -936,7 +1447,9 @@ impl BinauralRenderer {
         self.position = 0;
         self.maximum_early_delay = 0.0;
         self.history_slots = EARLY_HISTORY as u32 + self.hrtf_slots;
-        self.history = vec![vec![Complex::default(); self.history_slots as usize * HYBRID]; CHANNELS];
+        self.history = (0..CHANNELS)
+            .map(|_| HistoryRow::new(self.history_slots as usize))
+            .collect();
         self.sources = vec![SourceState::default(); CHANNELS];
         for line in 0..4 {
             self.fdn_positions[line] = 0;
@@ -986,27 +1499,64 @@ impl BinauralRenderer {
 
         let effective = if enabled { gain } else { 0.0 };
         let memo_special_lfe = i32::from(special_lfe);
-        let memo_hit = {
+        let (memo_hit, gain_only_ratio) = {
             let state = &self.sources[source];
-            state.memo_valid
+            let geom_same = state.memo_valid
                 && state.memo_profile == profile as i32
                 && state.memo_special_lfe == memo_special_lfe
-                && state.memo_position == *position
-                && state.memo_effective == effective
+                && state.memo_position == *position;
+            if geom_same && state.memo_effective == effective {
+                (true, None)
+            } else if geom_same && state.memo_effective > 0.0 && effective > 0.0 {
+                let src_paths = if state.fade_total > 0 {
+                    &state.target
+                } else {
+                    &state.current
+                };
+                if !src_paths.is_empty() {
+                    (false, Some((effective / state.memo_effective) as f32))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            }
         };
         if memo_hit {
             return Ok(());
         }
+
         let mut late_send = 0.0;
         let (direction, radius) = normalize_adm(position);
         let distance = MINIMUM_DISTANCE.max(radius * DISTANCE_M[profile as usize]);
-        let paths = if effective == 0.0 {
-            Vec::new()
-        } else if special_lfe {
-            vec![self.lfe_path(effective)]
-        } else {
-            self.ordinary_paths(&direction, distance, profile as i32, effective)
-        };
+
+        let mut paths = core::mem::take(&mut self.path_scratch);
+        paths.clear();
+        if effective != 0.0 {
+            if special_lfe {
+                paths.push(self.lfe_path(effective));
+            } else if let Some(ratio) = gain_only_ratio {
+                let state = &self.sources[source];
+                let src_paths = if state.fade_total > 0 {
+                    &state.target
+                } else {
+                    &state.current
+                };
+                for p in src_paths {
+                    let mut scaled = p.clone();
+                    scale_path_f32(&mut scaled, ratio);
+                    paths.push(scaled);
+                }
+            } else {
+                self.ordinary_paths_into(
+                    &direction,
+                    distance,
+                    profile as i32,
+                    effective,
+                    &mut paths,
+                );
+            }
+        }
         {
             let state = &mut self.sources[source];
             state.memo_position = *position;
@@ -1022,25 +1572,27 @@ impl BinauralRenderer {
         }
         self.set_late_target(source, late_send, fade);
 
-        let state = &mut self.sources[source];
         let fade_slots = if fade && self.processed_slots > 0 {
             TRANSITION_SLOTS
         } else {
             0
         };
+        let state = &mut self.sources[source];
         if state.fade_total > 0 {
-            state.current = core::mem::take(&mut state.target);
+            core::mem::swap(&mut state.current, &mut state.target);
         }
         if self.processed_slots == 0 || fade_slots == 0 {
-            state.current = paths;
+            core::mem::swap(&mut state.current, &mut paths);
             state.target.clear();
             state.fade_position = 0;
             state.fade_total = 0;
         } else {
-            state.target = paths;
+            core::mem::swap(&mut state.target, &mut paths);
             state.fade_position = 0;
             state.fade_total = fade_slots as i32;
         }
+        paths.clear();
+        self.path_scratch = paths;
         Ok(())
     }
 
@@ -1078,67 +1630,70 @@ impl BinauralRenderer {
 
     fn make_path(&self, direction: &[f64; 3], extra_delay: f64, amplitude: f64) -> Path {
         let mut basis = [0.0f64; TERMS];
-        let direction = if self.head_turned { rotate(&self.head, direction) } else { *direction };
+        let direction = if self.head_turned {
+            rotate(&self.head, direction)
+        } else {
+            *direction
+        };
         let listener_direction = [direction[1], -direction[0], direction[2]];
         RealSh::evaluate(&listener_direction, &mut basis);
-        let mut aligned = [[Complex::default(); HYBRID]; 2];
         let mut delay_value = [0.0f64; 2];
+        let mut basis_f32 = [0.0f32; TERMS];
         for term in 0..TERMS {
             let scale = basis[term];
+            basis_f32[term] = scale as f32;
             delay_value[0] += scale * self.delay_coeff[term][0];
             delay_value[1] += scale * self.delay_coeff[term][1];
         }
-        accumulate_sh_field(&mut aligned, &self.field_coeff, &basis);
+        let mut aligned_flat = [0.0f32; 4 * HYBRID_PAD];
+        accumulate_sh_field_f32(&mut aligned_flat, &self.field_coeff_t, &basis_f32);
         let mut delay = [0.0f64; 2];
         for ear in 0..2 {
-            delay[ear] = delay_value[ear].clamp(self.delay_bounds[ear][0], self.delay_bounds[ear][1]);
+            delay[ear] =
+                delay_value[ear].clamp(self.delay_bounds[ear][0], self.delay_bounds[ear][1]);
         }
-        let mut path = Path { delay_slots: [0; 2], transfer: [[Complex::default(); HYBRID]; 2] };
+        let mut path = Path {
+            delay_slots: [0; 2],
+            transfer_re: [[0.0; HYBRID_PAD]; 2],
+            transfer_im: [[0.0; HYBRID_PAD]; 2],
+        };
         let k_phase = -2.0 * PI / SAMPLE_RATE;
+        let amp_f32 = amplitude as f32;
         for ear in 0..2 {
             let total = delay[ear] + extra_delay;
             let slots = (total / HOP as f64).floor();
             path.delay_slots[ear] = slots as i32;
             let residual = total - slots * HOP as f64;
             let factor = k_phase * residual;
-            if let Some(step) = self.uniform_tail_step {
-                for band in 0..16 {
-                    let (sin_p, cos_p) = (self.centers[band] * factor).sin_cos();
-                    let a = aligned[ear][band];
-                    path.transfer[ear][band] = Complex {
-                        re: (a.re * cos_p - a.im * sin_p) * amplitude,
-                        im: (a.re * sin_p + a.im * cos_p) * amplitude,
-                    };
-                }
-                let (mut sin_p, mut cos_p) = (self.centers[16] * factor).sin_cos();
-                let (ds, dc) = (step * factor).sin_cos();
-                for band in 16..HYBRID {
-                    let a = aligned[ear][band];
-                    path.transfer[ear][band] = Complex {
-                        re: (a.re * cos_p - a.im * sin_p) * amplitude,
-                        im: (a.re * sin_p + a.im * cos_p) * amplitude,
-                    };
-                    let next_cos = cos_p * dc - sin_p * ds;
-                    let next_sin = sin_p * dc + cos_p * ds;
-                    cos_p = next_cos;
-                    sin_p = next_sin;
-                }
-            } else {
-                for band in 0..HYBRID {
-                    let (sin_p, cos_p) = (self.centers[band] * factor).sin_cos();
-                    let a = aligned[ear][band];
-                    path.transfer[ear][band] = Complex {
-                        re: (a.re * cos_p - a.im * sin_p) * amplitude,
-                        im: (a.re * sin_p + a.im * cos_p) * amplitude,
-                    };
-                }
-            }
+            let a_re = &aligned_flat[ear * 2 * HYBRID_PAD..ear * 2 * HYBRID_PAD + HYBRID_PAD];
+            let a_im = &aligned_flat
+                [ear * 2 * HYBRID_PAD + HYBRID_PAD..ear * 2 * HYBRID_PAD + 2 * HYBRID_PAD];
+            let d_re = &mut path.transfer_re[ear];
+            let d_im = &mut path.transfer_im[ear];
+            rotate_path_transfer(
+                a_re,
+                a_im,
+                &self.centers,
+                &self.centers_f32,
+                self.uniform_tail_step,
+                factor,
+                amp_f32,
+                d_re,
+                d_im,
+            );
+            d_re[HYBRID..HYBRID_PAD].fill(0.0);
+            d_im[HYBRID..HYBRID_PAD].fill(0.0);
         }
         path
     }
 
     fn lfe_path(&self, gain: f64) -> Path {
-        let mut path = Path { delay_slots: [0; 2], transfer: [[Complex::default(); HYBRID]; 2] };
+        let mut path = Path {
+            delay_slots: [0; 2],
+            transfer_re: [[0.0; HYBRID_PAD]; 2],
+            transfer_im: [[0.0; HYBRID_PAD]; 2],
+        };
+        let inv_sq2 = 1.0 / 2.0f64.sqrt();
         for band in 0..HYBRID {
             let frequency = self.centers[band];
             let mut lowpass = 1.0;
@@ -1149,28 +1704,26 @@ impl BinauralRenderer {
                 let value = (0.5 * PI * amount).cos();
                 lowpass = value * value;
             }
-            let value = gain * lowpass / 2.0f64.sqrt();
-            path.transfer[0][band] = Complex { re: value, im: 0.0 };
-            path.transfer[1][band] = Complex { re: value, im: 0.0 };
+            let value = (gain * lowpass * inv_sq2) as f32;
+            path.transfer_re[0][band] = value;
+            path.transfer_re[1][band] = value;
         }
         path
     }
 
-    fn ordinary_paths(
+    fn ordinary_paths_into(
         &mut self,
         direction: &[f64; 3],
         distance: f64,
         profile: i32,
         gain: f64,
-    ) -> Vec<Path> {
-        let mut paths = Vec::new();
+        paths: &mut Vec<Path>,
+    ) {
         let source = [
             self.listener[0] + direction[0] * distance,
             self.listener[1] + direction[1] * distance,
             self.listener[2] + direction[2] * distance,
         ];
-        // The ears: the listening position, or where the listener has walked to (`walk` is zero
-        // otherwise, and adding zero keeps the reference's values)
         let ear = [
             self.listener[0] + self.walk[0],
             self.listener[1] + self.walk[1],
@@ -1180,10 +1733,9 @@ impl BinauralRenderer {
         let mut distance = distance;
         let mut direct_gain = gain * Self::direct_level_gain(profile, distance);
         if self.walking {
-            // The object stays where the mix put it: aim at it from the new position, and let its
-            // level follow the change of distance (+6 dB at half the distance, within +-12 dB)
             let vector = [source[0] - ear[0], source[1] - ear[1], source[2] - ear[2]];
-            let length = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
+            let length =
+                (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
             if length > 1.0e-9 {
                 direction = [vector[0] / length, vector[1] / length, vector[2] / length];
             }
@@ -1202,17 +1754,16 @@ impl BinauralRenderer {
                     } else {
                         2.0 * self.dims[axis] - image[axis]
                     };
-                    let vector = [
-                        image[0] - ear[0],
-                        image[1] - ear[1],
-                        image[2] - ear[2],
-                    ];
-                    let path_distance =
-                        (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
+                    let vector = [image[0] - ear[0], image[1] - ear[1], image[2] - ear[2]];
+                    let path_distance = (vector[0] * vector[0]
+                        + vector[1] * vector[1]
+                        + vector[2] * vector[2])
+                        .sqrt();
+                    let inv_dist = 1.0 / path_distance;
                     let path_direction = [
-                        vector[0] / path_distance,
-                        vector[1] / path_distance,
-                        vector[2] / path_distance,
+                        vector[0] * inv_dist,
+                        vector[1] * inv_dist,
+                        vector[2] * inv_dist,
                     ];
                     let extra =
                         (0.0f64).max((path_distance - distance) * SAMPLE_RATE / self.speed);
@@ -1228,7 +1779,6 @@ impl BinauralRenderer {
                 }
             }
         }
-        paths
     }
 
     pub fn process(
@@ -1238,7 +1788,10 @@ impl BinauralRenderer {
         output_gain: f64,
         output: &mut [f64],
     ) -> Result<usize> {
-        if sample_count == 0 || sample_count > MAX_BLOCK_SAMPLES || !sample_count.is_multiple_of(HOP) {
+        if sample_count == 0
+            || sample_count > MAX_BLOCK_SAMPLES
+            || !sample_count.is_multiple_of(HOP)
+        {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "render",
@@ -1256,7 +1809,10 @@ impl BinauralRenderer {
     }
 
     pub fn finish(&mut self, flush_samples: usize, output: &mut [f64]) -> Result<usize> {
-        if flush_samples == 0 || flush_samples > MAX_BLOCK_SAMPLES || !flush_samples.is_multiple_of(HOP) {
+        if flush_samples == 0
+            || flush_samples > MAX_BLOCK_SAMPLES
+            || !flush_samples.is_multiple_of(HOP)
+        {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "render",
@@ -1275,44 +1831,82 @@ impl BinauralRenderer {
 
     fn process_internal(&mut self, input: Option<&[f64]>, slots: usize, output_gain: f64) {
         let sample_count = slots * HOP;
-        // 1) late send envelopes -> mono
         self.mono.clear();
         self.mono.resize(sample_count, 0.0);
-        for source in 0..CHANNELS {
-            let state = &mut self.sources[source];
-            let total = state.late_fade_total;
-            if total == 0 {
-                if let Some(input) = input {
+        if let Some(input) = input {
+            let mut static_gains = [0.0f64; CHANNELS];
+            let mut has_static = false;
+            let mut fading_mask = 0u32;
+            for source in 0..CHANNELS {
+                let state = &self.sources[source];
+                if state.late_fade_total == 0 {
                     if state.late_current != 0.0 {
-                        for s in 0..sample_count {
-                            self.mono[s] += input[s * CHANNELS + source] * state.late_current;
-                        }
+                        static_gains[source] = state.late_current;
+                        has_static = true;
+                    }
+                } else {
+                    fading_mask |= 1u32 << source;
+                }
+            }
+            if has_static {
+                for s in 0..sample_count {
+                    let row = &input[s * CHANNELS..(s + 1) * CHANNELS];
+                    let mut sum = 0.0;
+                    for ch in 0..CHANNELS {
+                        sum += row[ch] * static_gains[ch];
+                    }
+                    self.mono[s] = sum;
+                }
+            }
+            if fading_mask != 0 {
+                for source in 0..CHANNELS {
+                    if (fading_mask & (1u32 << source)) == 0 {
+                        continue;
+                    }
+                    let state = &mut self.sources[source];
+                    let total = state.late_fade_total;
+                    let inv_total = 1.0 / total as f64;
+                    let mut position = state.late_fade_position;
+                    for s in 0..sample_count {
+                        position += 1;
+                        let amount = (position as f64 * inv_total).clamp(0.0, 1.0);
+                        let value = state.late_start * (1.0 - amount) + state.late_target * amount;
+                        self.mono[s] += input[s * CHANNELS + source] * value;
+                    }
+                    if position >= total {
+                        state.late_current = state.late_target;
+                        state.late_start = state.late_target;
+                        state.late_fade_position = 0;
+                        state.late_fade_total = 0;
+                    } else {
+                        let amount = (position as f64 * inv_total).clamp(0.0, 1.0);
+                        state.late_current =
+                            state.late_start * (1.0 - amount) + state.late_target * amount;
+                        state.late_fade_position = position;
                     }
                 }
-                continue;
             }
-            let mut position = state.late_fade_position;
-            for s in 0..sample_count {
-                position += 1;
-                let amount = (position as f64 / total as f64).clamp(0.0, 1.0);
-                let value = state.late_start * (1.0 - amount) + state.late_target * amount;
-                if let Some(input) = input {
-                    self.mono[s] += input[s * CHANNELS + source] * value;
+        } else {
+            for source in 0..CHANNELS {
+                let state = &mut self.sources[source];
+                let total = state.late_fade_total;
+                if total > 0 {
+                    let position = state.late_fade_position + sample_count as i64;
+                    if position >= total {
+                        state.late_current = state.late_target;
+                        state.late_start = state.late_target;
+                        state.late_fade_position = 0;
+                        state.late_fade_total = 0;
+                    } else {
+                        let amount = (position as f64 / total as f64).clamp(0.0, 1.0);
+                        state.late_current =
+                            state.late_start * (1.0 - amount) + state.late_target * amount;
+                        state.late_fade_position = position;
+                    }
                 }
-            }
-            if position >= total {
-                state.late_current = state.late_target;
-                state.late_start = state.late_target;
-                state.late_fade_position = 0;
-                state.late_fade_total = 0;
-            } else {
-                let amount = (position as f64 / total as f64).clamp(0.0, 1.0);
-                state.late_current = state.late_start * (1.0 - amount) + state.late_target * amount;
-                state.late_fade_position = position;
             }
         }
 
-        // 2) FDN + 961-sample stereo delay
         self.late_pcm.clear();
         self.late_pcm.resize(sample_count * 2, 0.0);
         if self.enable_late_room {
@@ -1324,149 +1918,199 @@ impl BinauralRenderer {
             }
             for s in 0..sample_count {
                 let value = self.diffused[s];
-                let mut delayed = [0.0f64; 4];
+                let d0 = self.fdn_buffers[0][self.fdn_positions[0] as usize];
+                let d1 = self.fdn_buffers[1][self.fdn_positions[1] as usize];
+                let d2 = self.fdn_buffers[2][self.fdn_positions[2] as usize];
+                let d3 = self.fdn_buffers[3][self.fdn_positions[3] as usize];
+                let om = 1.0 - self.damping;
+                let s0 = self.damping * self.damping_state[0] + om * d0;
+                let s1 = self.damping * self.damping_state[1] + om * d1;
+                let s2 = self.damping * self.damping_state[2] + om * d2;
+                let s3 = self.damping * self.damping_state[3] + om * d3;
+                self.damping_state = [s0, s1, s2, s3];
+                let fdn_left = s0 + s1 - s2 - s3;
+                let fdn_right = s0 - s1 + s2 - s3;
+                let lp = self.late_pos as usize * 2;
+                self.late_pcm[s * 2] = self.late_ring[lp];
+                self.late_pcm[s * 2 + 1] = self.late_ring[lp + 1];
+                self.late_ring[lp] = self.fdn_gain * 0.5 * fdn_left;
+                self.late_ring[lp + 1] = self.fdn_gain * 0.5 * fdn_right;
+                self.late_pos = if self.late_pos + 1 == LATENCY as u32 {
+                    0
+                } else {
+                    self.late_pos + 1
+                };
+                let f0 = s0 * self.fdn_feedback[0];
+                let f1 = s1 * self.fdn_feedback[1];
+                let f2 = s2 * self.fdn_feedback[2];
+                let f3 = s3 * self.fdn_feedback[3];
+                let fb0 = 0.5 * (f0 + f1 + f2 + f3);
+                let fb1 = 0.5 * (f0 - f1 + f2 - f3);
+                let fb2 = 0.5 * (f0 + f1 - f2 - f3);
+                let fb3 = 0.5 * (f0 - f1 - f2 + f3);
+                let writes = [
+                    0.5 * value + fb0,
+                    -0.5 * value + fb1,
+                    0.5 * value + fb2,
+                    0.5 * value + fb3,
+                ];
                 for line in 0..4 {
-                    delayed[line] =
-                        self.fdn_buffers[line][self.fdn_positions[line] as usize];
-                }
-                let mut damping_state = [0.0f64; 4];
-                for line in 0..4 {
-                    damping_state[line] =
-                        self.damping * self.damping_state[line] + (1.0 - self.damping) * delayed[line];
-                    self.damping_state[line] = damping_state[line];
-                }
-                let fdn_left = damping_state[0] + damping_state[1]
-                    - damping_state[2]
-                    - damping_state[3];
-                let fdn_right = damping_state[0] - damping_state[1] + damping_state[2]
-                    - damping_state[3];
-                let out_left = self.late_ring[self.late_pos as usize * 2];
-                let out_right = self.late_ring[self.late_pos as usize * 2 + 1];
-                self.late_pcm[s * 2] = out_left;
-                self.late_pcm[s * 2 + 1] = out_right;
-                self.late_ring[self.late_pos as usize * 2] = self.fdn_gain * 0.5 * fdn_left;
-                self.late_ring[self.late_pos as usize * 2 + 1] = self.fdn_gain * 0.5 * fdn_right;
-                self.late_pos = (self.late_pos + 1) % LATENCY as u32;
-                let mut feedback = [0.0f64; 4];
-                for target in 0..4u32 {
-                    let mut acc = 0.0;
-                    for source_line in 0..4u32 {
-                        let odd = (target & source_line).count_ones() & 1 != 0;
-                        let sign = if odd { -1.0 } else { 1.0 };
-                        acc += sign * damping_state[source_line as usize] * self.fdn_feedback[source_line as usize];
-                    }
-                    feedback[target as usize] = 0.5 * acc;
-                }
-                let input_vector = [0.5, -0.5, 0.5, 0.5];
-                for line in 0..4 {
-                    let write = input_vector[line] * value + feedback[line];
-                    self.fdn_buffers[line][self.fdn_positions[line] as usize] = write;
-                    self.fdn_positions[line] =
-                        (self.fdn_positions[line] + 1) % self.fdn_delays[line];
+                    let pos = self.fdn_positions[line];
+                    self.fdn_buffers[line][pos as usize] = writes[line];
+                    self.fdn_positions[line] = if pos + 1 == self.fdn_delays[line] {
+                        0
+                    } else {
+                        pos + 1
+                    };
                 }
             }
         }
 
-        // 3) analysis chain
-        let silence;
-        let analysis_input: &[f64] = match input {
-            Some(input) => input,
-            None => {
-                silence = vec![0.0; sample_count * CHANNELS];
-                &silence
-            }
-        };
-        self.analysis.process(analysis_input, slots, &mut self.qmf_work);
-        self.hybrid_analysis
-            .process(&self.qmf_work, slots, &mut self.hybrid_work);
+        self.analysis.process(
+            input,
+            slots,
+            &mut self.qmf_re_work,
+            &mut self.qmf_im_work,
+            &mut self.qmf_nz_work,
+        );
+        self.hybrid_analysis.process(
+            &self.qmf_re_work,
+            &self.qmf_im_work,
+            &self.qmf_nz_work,
+            slots,
+            &mut self.hybrid_re_work,
+            &mut self.hybrid_im_work,
+            &mut self.hybrid_nz_work,
+        );
 
-        self.direct_early.clear();
-        self.direct_early.resize(slots * 2 * HYBRID, Complex::default());
+        for slot in 0..slots {
+            self.direct_re[slot][0].fill(0.0);
+            self.direct_re[slot][1].fill(0.0);
+            self.direct_im[slot][0].fill(0.0);
+            self.direct_im[slot][1].fill(0.0);
+        }
+
         let base_position = self.position;
         let history_slots = self.history_slots;
-        let max_safe_delay = history_slots as i32 - slots as i32;
-        let hybrid_work = &self.hybrid_work;
+        let hs = history_slots as i32;
+        let max_safe_delay = hs - slots as i32;
+        let hybrid_re = &*self.hybrid_re_work;
+        let hybrid_im = &*self.hybrid_im_work;
+        let hybrid_nz = &self.hybrid_nz_work;
         let history = &mut self.history;
         let sources = &mut self.sources;
-        let direct = &mut self.direct_early;
+        let direct_re = &mut *self.direct_re;
+        let direct_im = &mut *self.direct_im;
+
         for source in (0..CHANNELS).rev() {
             let state = &mut sources[source];
             let row = &mut history[source];
-            let safe_batch = state
-                .current
-                .iter()
-                .chain(state.target.iter())
-                .all(|p| {
-                    p.delay_slots[0] >= 0
-                        && p.delay_slots[0] <= max_safe_delay
-                        && p.delay_slots[1] >= 0
-                        && p.delay_slots[1] <= max_safe_delay
-                });
+            let mut any_slot_nz = false;
+            for slot in 0..slots {
+                if hybrid_nz[slot][source] {
+                    any_slot_nz = true;
+                    break;
+                }
+            }
+            if !any_slot_nz && row.nonzero_countdown == 0 {
+                if state.fade_total > 0 {
+                    state.fade_position += slots as i32;
+                    if state.fade_position >= state.fade_total {
+                        core::mem::swap(&mut state.current, &mut state.target);
+                        state.target.clear();
+                        state.fade_position = 0;
+                        state.fade_total = 0;
+                    }
+                }
+                continue;
+            }
+            let safe_batch = state.current.iter().chain(state.target.iter()).all(|p| {
+                p.delay_slots[0] >= 0
+                    && p.delay_slots[0] <= max_safe_delay
+                    && p.delay_slots[1] >= 0
+                    && p.delay_slots[1] <= max_safe_delay
+            });
             if safe_batch {
                 for slot in 0..slots {
-                    let pos = (base_position + slot as u32) % history_slots;
-                    let start = pos as usize * HYBRID;
-                    let src_off = (slot * CHANNELS + source) * HYBRID;
-                    row[start..start + HYBRID]
-                        .copy_from_slice(&hybrid_work[src_off..src_off + HYBRID]);
+                    let pos = if base_position + slot as u32 >= history_slots {
+                        base_position + slot as u32 - history_slots
+                    } else {
+                        base_position + slot as u32
+                    } as usize;
+                    if hybrid_nz[slot][source] {
+                        row.re[pos] = hybrid_re[slot][source];
+                        row.im[pos] = hybrid_im[slot][source];
+                        row.nonzero_countdown = history_slots;
+                    } else if row.nonzero_countdown > 0 {
+                        row.re[pos].fill(0.0);
+                        row.im[pos].fill(0.0);
+                        row.nonzero_countdown -= 1;
+                    }
+                }
+                if state.current.is_empty() && state.target.is_empty() {
+                    if state.fade_total > 0 {
+                        state.fade_position += slots as i32;
+                        if state.fade_position >= state.fade_total {
+                            state.fade_position = 0;
+                            state.fade_total = 0;
+                        }
+                    }
+                    continue;
                 }
                 if state.fade_total == 0 {
-                    let hs = history_slots as i32;
-                    for path in &state.current {
-                        let d0 = path.delay_slots[0];
-                        let d1 = path.delay_slots[1];
-                        for slot in 0..slots {
-                            let pos = (base_position + slot as u32) % history_slots;
-                            let pos_slots = pos as i32 + hs;
-                            let r0 = pos_slots - d0;
-                            let r1 = pos_slots - d1;
-                            let i0 = if r0 >= hs { r0 - hs } else { r0 } as usize;
-                            let i1 = if r1 >= hs { r1 - hs } else { r1 } as usize;
-                            let h0 = &row[i0 * HYBRID..(i0 + 1) * HYBRID];
-                            let h1 = &row[i1 * HYBRID..(i1 + 1) * HYBRID];
-                            let out_start = slot * 2 * HYBRID;
-                            let (out_l, out_r) =
-                                direct[out_start..out_start + 2 * HYBRID].split_at_mut(HYBRID);
-                            accumulate_path_ear(out_l, h0, &path.transfer[0], 1.0);
-                            accumulate_path_ear(out_r, h1, &path.transfer[1], 1.0);
-                        }
+                    for slot in 0..slots {
+                        let pos = if base_position + slot as u32 >= history_slots {
+                            base_position + slot as u32 - history_slots
+                        } else {
+                            base_position + slot as u32
+                        };
+                        render_paths_steady_soa(
+                            &mut direct_re[slot],
+                            &mut direct_im[slot],
+                            &state.current,
+                            &row.re,
+                            &row.im,
+                            pos,
+                            hs,
+                        );
                     }
                 } else {
                     for slot in 0..slots {
-                        let pos = (base_position + slot as u32) % history_slots;
-                        let out_start = slot * 2 * HYBRID;
+                        let pos = if base_position + slot as u32 >= history_slots {
+                            base_position + slot as u32 - history_slots
+                        } else {
+                            base_position + slot as u32
+                        };
                         if state.fade_total == 0 {
-                            Self::render_paths(
-                                &mut direct[out_start..out_start + 2 * HYBRID],
+                            render_paths_steady_soa(
+                                &mut direct_re[slot],
+                                &mut direct_im[slot],
                                 &state.current,
-                                row,
+                                &row.re,
+                                &row.im,
                                 pos,
-                                history_slots,
-                                1.0,
+                                hs,
                             );
                             continue;
                         }
                         state.fade_position += 1;
                         let amount =
                             (state.fade_position as f64 / state.fade_total as f64).clamp(0.0, 1.0);
-                        Self::render_paths(
-                            &mut direct[out_start..out_start + 2 * HYBRID],
+                        render_paths_crossfade_soa(
+                            &mut direct_re[slot],
+                            &mut direct_im[slot],
                             &state.current,
-                            row,
-                            pos,
-                            history_slots,
-                            1.0 - amount,
-                        );
-                        Self::render_paths(
-                            &mut direct[out_start..out_start + 2 * HYBRID],
                             &state.target,
-                            row,
+                            &row.re,
+                            &row.im,
                             pos,
-                            history_slots,
-                            amount,
+                            hs,
+                            (1.0 - amount) as f32,
+                            amount as f32,
                         );
                         if state.fade_position >= state.fade_total {
-                            state.current = core::mem::take(&mut state.target);
+                            core::mem::swap(&mut state.current, &mut state.target);
+                            state.target.clear();
                             state.fade_position = 0;
                             state.fade_total = 0;
                         }
@@ -1474,44 +2118,50 @@ impl BinauralRenderer {
                 }
             } else {
                 for slot in 0..slots {
-                    let pos = (base_position + slot as u32) % history_slots;
-                    let start = pos as usize * HYBRID;
-                    let src_off = (slot * CHANNELS + source) * HYBRID;
-                    row[start..start + HYBRID]
-                        .copy_from_slice(&hybrid_work[src_off..src_off + HYBRID]);
-                    let out_start = slot * 2 * HYBRID;
+                    let pos = if base_position + slot as u32 >= history_slots {
+                        base_position + slot as u32 - history_slots
+                    } else {
+                        base_position + slot as u32
+                    };
+                    if hybrid_nz[slot][source] {
+                        row.re[pos as usize] = hybrid_re[slot][source];
+                        row.im[pos as usize] = hybrid_im[slot][source];
+                        row.nonzero_countdown = history_slots;
+                    } else if row.nonzero_countdown > 0 {
+                        row.re[pos as usize].fill(0.0);
+                        row.im[pos as usize].fill(0.0);
+                        row.nonzero_countdown -= 1;
+                    }
                     if state.fade_total == 0 {
-                        Self::render_paths(
-                            &mut direct[out_start..out_start + 2 * HYBRID],
+                        render_paths_steady_soa(
+                            &mut direct_re[slot],
+                            &mut direct_im[slot],
                             &state.current,
-                            row,
+                            &row.re,
+                            &row.im,
                             pos,
-                            history_slots,
-                            1.0,
+                            hs,
                         );
                         continue;
                     }
                     state.fade_position += 1;
                     let amount =
                         (state.fade_position as f64 / state.fade_total as f64).clamp(0.0, 1.0);
-                    Self::render_paths(
-                        &mut direct[out_start..out_start + 2 * HYBRID],
+                    render_paths_crossfade_soa(
+                        &mut direct_re[slot],
+                        &mut direct_im[slot],
                         &state.current,
-                        row,
-                        pos,
-                        history_slots,
-                        1.0 - amount,
-                    );
-                    Self::render_paths(
-                        &mut direct[out_start..out_start + 2 * HYBRID],
                         &state.target,
-                        row,
+                        &row.re,
+                        &row.im,
                         pos,
-                        history_slots,
-                        amount,
+                        hs,
+                        (1.0 - amount) as f32,
+                        amount as f32,
                     );
                     if state.fade_position >= state.fade_total {
-                        state.current = core::mem::take(&mut state.target);
+                        core::mem::swap(&mut state.current, &mut state.target);
+                        state.target.clear();
                         state.fade_position = 0;
                         state.fade_total = 0;
                     }
@@ -1521,57 +2171,25 @@ impl BinauralRenderer {
         self.position = (base_position + slots as u32) % history_slots;
         self.processed_slots += slots as i64;
 
-        // 5) synthesis chain
-        self.hybrid_synthesis
-            .process(&self.direct_early, slots, &mut self.qmf_synth_work);
-        self.synthesis.process(&self.qmf_synth_work, slots, &mut self.pcm_work);
+        self.hybrid_synthesis.process_into_flat(
+            &self.direct_re,
+            &self.direct_im,
+            slots,
+            &mut self.synthesis.flat,
+        );
+        self.synthesis.process_from_flat(slots, &mut self.pcm_work);
 
-        // 6) mix, gain, interleave [samples][2]
-        for s in 0..sample_count {
-            let slot = s / HOP;
-            let b = s % HOP;
-            let direct_left = self.pcm_work[slot * 2 * QMF + b];
-            let direct_right = self.pcm_work[(slot * 2 + 1) * QMF + b];
-            self.output[s * 2] = (direct_left + self.late_pcm[s * 2]) * output_gain;
-            self.output[s * 2 + 1] = (direct_right + self.late_pcm[s * 2 + 1]) * output_gain;
-        }
-    }
-
-    fn render_paths(
-        out: &mut [Complex],
-        paths: &[Path],
-        history: &[Complex],
-        position: u32,
-        history_slots: u32,
-        scale: f64,
-    ) {
-        if paths.is_empty() || scale == 0.0 {
-            return;
-        }
-        let (out_l, out_r) = out.split_at_mut(HYBRID);
-        let slots = history_slots as i32;
-        let pos_slots = position as i32 + slots;
-        for path in paths {
-            let raw0 = pos_slots - path.delay_slots[0];
-            let raw1 = pos_slots - path.delay_slots[1];
-            let index0 = if raw0 >= slots {
-                raw0 - slots
-            } else if raw0 < 0 {
-                raw0 + slots
-            } else {
-                raw0
-            };
-            let index1 = if raw1 >= slots {
-                raw1 - slots
-            } else if raw1 < 0 {
-                raw1 + slots
-            } else {
-                raw1
-            };
-            let h0 = &history[index0 as usize * HYBRID..(index0 as usize + 1) * HYBRID];
-            let h1 = &history[index1 as usize * HYBRID..(index1 as usize + 1) * HYBRID];
-            accumulate_path_ear(out_l, h0, &path.transfer[0], scale);
-            accumulate_path_ear(out_r, h1, &path.transfer[1], scale);
+        for slot in 0..slots {
+            let l_base = slot * 2 * QMF;
+            let r_base = (slot * 2 + 1) * QMF;
+            let s_base = slot * HOP;
+            for b in 0..HOP {
+                let s = s_base + b;
+                let direct_left = self.pcm_work[l_base + b] as f64;
+                let direct_right = self.pcm_work[r_base + b] as f64;
+                self.output[s * 2] = (direct_left + self.late_pcm[s * 2]) * output_gain;
+                self.output[s * 2 + 1] = (direct_right + self.late_pcm[s * 2 + 1]) * output_gain;
+            }
         }
     }
 
@@ -1587,368 +2205,618 @@ impl BinauralRenderer {
             let delayed = buffer[position as usize];
             let result = delayed - gain * source[i];
             buffer[position as usize] = source[i] + gain * result;
-            position = (position + 1) % delay;
+            position = if position + 1 == delay {
+                0
+            } else {
+                position + 1
+            };
             self.allpass_work[i] = result;
         }
         self.allpass_positions[line] = position;
     }
-
 }
 
 #[inline]
-fn hybrid_term_axpy(
-    value: f64,
-    weights: &[f64],
-    start_pair: usize,
-    end_pair: usize,
-    joined: &mut [f64; 32],
-) {
+fn scale_path_f32(path: &mut Path, ratio: f32) {
     #[cfg(target_arch = "aarch64")]
-    {
-        #[allow(unsafe_code)]
-        unsafe {
-            use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
-            let v = vdupq_n_f64(value);
-            let wp = weights.as_ptr();
-            let op = joined.as_mut_ptr();
-            for pair in start_pair..end_pair {
-                let off = pair * 2;
-                let cur = vld1q_f64(op.add(off));
-                let w = vld1q_f64(wp.add(off));
-                vst1q_f64(op.add(off), vfmaq_f64(cur, w, v));
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+        let vr = vdupq_n_f32(ratio);
+        for ear in 0..2 {
+            let rp = path.transfer_re[ear].as_mut_ptr();
+            let ip = path.transfer_im[ear].as_mut_ptr();
+            let mut b = 0usize;
+            while b < HYBRID_PAD {
+                vst1q_f32(rp.add(b), vmulq_f32(vld1q_f32(rp.add(b)), vr));
+                vst1q_f32(ip.add(b), vmulq_f32(vld1q_f32(ip.add(b)), vr));
+                b += 4;
             }
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    {
-        for out in start_pair * 2..end_pair * 2 {
-            joined[out] += value * weights[out];
+    for ear in 0..2 {
+        for b in 0..HYBRID {
+            path.transfer_re[ear][b] *= ratio;
+            path.transfer_im[ear][b] *= ratio;
         }
-    }
-}
-
-fn accumulate_sh_field(
-    aligned: &mut [[Complex; HYBRID]; 2],
-    field_coeff: &[[[Complex; HYBRID]; 2]; TERMS],
-    basis: &[f64; TERMS],
-) {
-    const FLOATS: usize = 2 * HYBRID * 2;
-    #[cfg(target_arch = "aarch64")]
-    {
-        #[allow(unsafe_code)]
-        unsafe {
-            use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
-            let dst = aligned.as_mut_ptr() as *mut f64;
-            for term in 0..TERMS {
-                let scale = basis[term];
-                if scale == 0.0 {
-                    continue;
-                }
-                let sv = vdupq_n_f64(scale);
-                let src = field_coeff[term].as_ptr() as *const f64;
-                let mut i = 0usize;
-                while i + 8 <= FLOATS {
-                    let d0 = vld1q_f64(dst.add(i));
-                    let d1 = vld1q_f64(dst.add(i + 2));
-                    let d2 = vld1q_f64(dst.add(i + 4));
-                    let d3 = vld1q_f64(dst.add(i + 6));
-                    vst1q_f64(dst.add(i), vfmaq_f64(d0, vld1q_f64(src.add(i)), sv));
-                    vst1q_f64(dst.add(i + 2), vfmaq_f64(d1, vld1q_f64(src.add(i + 2)), sv));
-                    vst1q_f64(dst.add(i + 4), vfmaq_f64(d2, vld1q_f64(src.add(i + 4)), sv));
-                    vst1q_f64(dst.add(i + 6), vfmaq_f64(d3, vld1q_f64(src.add(i + 6)), sv));
-                    i += 8;
-                }
-                while i < FLOATS {
-                    let d0 = vld1q_f64(dst.add(i));
-                    vst1q_f64(dst.add(i), vfmaq_f64(d0, vld1q_f64(src.add(i)), sv));
-                    i += 2;
-                }
-            }
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            #[allow(unsafe_code)]
-            unsafe {
-                accumulate_sh_field_avx2(aligned, field_coeff, basis);
-            }
-            return;
-        }
-        let _ = FLOATS;
-        for term in 0..TERMS {
-            let scale = basis[term];
-            if scale == 0.0 {
-                continue;
-            }
-            for ear in 0..2 {
-                for band in 0..HYBRID {
-                    let field = field_coeff[term][ear][band];
-                    aligned[ear][band].re += field.re * scale;
-                    aligned[ear][band].im += field.im * scale;
-                }
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn accumulate_sh_field_avx2(
-    aligned: &mut [[Complex; HYBRID]; 2],
-    field_coeff: &[[[Complex; HYBRID]; 2]; TERMS],
-    basis: &[f64; TERMS],
-) {
-    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
-    const FLOATS: usize = 2 * HYBRID * 2;
-    let dst = aligned.as_mut_ptr() as *mut f64;
-    for term in 0..TERMS {
-        let scale = basis[term];
-        if scale == 0.0 {
-            continue;
-        }
-        let sv = _mm256_set1_pd(scale);
-        let src = field_coeff[term].as_ptr() as *const f64;
-        let mut i = 0usize;
-        while i < FLOATS {
-            let d = _mm256_loadu_pd(dst.add(i));
-            let s = _mm256_loadu_pd(src.add(i));
-            _mm256_storeu_pd(dst.add(i), _mm256_fmadd_pd(s, sv, d));
-            i += 4;
-        }
-    }
-}
-
-fn qmf_synth_dot_128x4(source: &[f64; FFT_SIZE], table: &[f64], out: &mut [f64; RANK]) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        #[allow(unsafe_code)]
-        unsafe {
-            qmf_synth_dot_128x4_neon(source, table, out);
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            #[allow(unsafe_code)]
-            unsafe {
-                qmf_synth_dot_128x4_avx2(source, table, out);
-            }
-            return;
-        }
-        let mut acc = [0.0f64; RANK];
-        for tap in 0..FFT_SIZE {
-            let s = source[tap];
-            let w = &table[tap * RANK..tap * RANK + RANK];
-            acc[0] += s * w[0];
-            acc[1] += s * w[1];
-            acc[2] += s * w[2];
-            acc[3] += s * w[3];
-        }
-        *out = acc;
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
-unsafe fn qmf_synth_dot_128x4_neon(
-    source: &[f64; FFT_SIZE],
-    table: &[f64],
-    out: &mut [f64; RANK],
+#[inline]
+unsafe fn fast_sincos_f32_neon(
+    x: std::arch::aarch64::float32x4_t,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
 ) {
-    use std::arch::aarch64::{vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
-    let mut a0 = vdupq_n_f64(0.0);
-    let mut a1 = vdupq_n_f64(0.0);
-    let mut b0 = vdupq_n_f64(0.0);
-    let mut b1 = vdupq_n_f64(0.0);
-    let sp = source.as_ptr();
-    let tp = table.as_ptr();
-    let mut tap = 0usize;
-    while tap < FFT_SIZE {
-        let s0 = vdupq_n_f64(*sp.add(tap));
-        let s1 = vdupq_n_f64(*sp.add(tap + 1));
-        let wp = tp.add(tap * 4);
-        a0 = vfmaq_f64(a0, s0, vld1q_f64(wp));
-        a1 = vfmaq_f64(a1, s0, vld1q_f64(wp.add(2)));
-        b0 = vfmaq_f64(b0, s1, vld1q_f64(wp.add(4)));
-        b1 = vfmaq_f64(b1, s1, vld1q_f64(wp.add(6)));
-        tap += 2;
-    }
-    let op = out.as_mut_ptr();
-    vst1q_f64(op, vaddq_f64(a0, b0));
-    vst1q_f64(op.add(2), vaddq_f64(a1, b1));
+    use std::arch::aarch64::{
+        vaddq_u32, vandq_u32, vbslq_f32, vcvtq_s32_f32, vdupq_n_f32, vdupq_n_u32, veorq_u32,
+        vfmaq_f32, vfmsq_f32, vmulq_f32, vreinterpretq_f32_u32, vreinterpretq_u32_f32,
+        vreinterpretq_u32_s32, vrndnq_f32, vshlq_n_u32, vtstq_u32,
+    };
+    let qf = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(2.0 / core::f32::consts::PI)));
+    let q = vreinterpretq_u32_s32(vcvtq_s32_f32(qf));
+    let r = vfmsq_f32(
+        vfmsq_f32(x, qf, vdupq_n_f32(1.570_796_25)),
+        qf,
+        vdupq_n_f32(7.549_789_4e-8),
+    );
+    let r2 = vmulq_f32(r, r);
+    let sp = vfmaq_f32(
+        vdupq_n_f32(-1.666_665_5e-1),
+        r2,
+        vfmaq_f32(vdupq_n_f32(8.332_161e-3), r2, vdupq_n_f32(-1.951_529_6e-4)),
+    );
+    let sr = vfmaq_f32(r, vmulq_f32(r, r2), sp);
+    let cp = vfmaq_f32(
+        vdupq_n_f32(4.166_664_6e-2),
+        r2,
+        vfmaq_f32(vdupq_n_f32(-1.388_731_6e-3), r2, vdupq_n_f32(2.443_315_7e-5)),
+    );
+    let cr = vfmaq_f32(
+        vfmsq_f32(vdupq_n_f32(1.0), vdupq_n_f32(0.5), r2),
+        vmulq_f32(r2, r2),
+        cp,
+    );
+    let swap = vtstq_u32(q, vdupq_n_u32(1));
+    let s0 = vbslq_f32(swap, cr, sr);
+    let c0 = vbslq_f32(swap, sr, cr);
+    let two = vdupq_n_u32(2);
+    let s_sign = vshlq_n_u32::<30>(vandq_u32(q, two));
+    let c_sign = vshlq_n_u32::<30>(vandq_u32(vaddq_u32(q, vdupq_n_u32(1)), two));
+    let s_out = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(s0), s_sign));
+    let c_out = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(c0), c_sign));
+    (s_out, c_out)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn qmf_synth_dot_128x4_avx2(
-    source: &[f64; FFT_SIZE],
-    table: &[f64],
-    out: &mut [f64; RANK],
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn rotate_path_transfer(
+    a_re: &[f32],
+    a_im: &[f32],
+    centers: &[f64; HYBRID],
+    centers_f32: &[f32; HYBRID_PAD],
+    uniform_tail_step: Option<f64>,
+    factor: f64,
+    amp: f32,
+    d_re: &mut [f32; HYBRID_PAD],
+    d_im: &mut [f32; HYBRID_PAD],
 ) {
-    use std::arch::x86_64::{_mm256_add_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
-    let mut a0 = _mm256_setzero_pd();
-    let mut a1 = _mm256_setzero_pd();
-    let sp = source.as_ptr();
-    let tp = table.as_ptr();
-    let mut tap = 0usize;
-    while tap < FFT_SIZE {
-        let s0 = _mm256_set1_pd(*sp.add(tap));
-        let s1 = _mm256_set1_pd(*sp.add(tap + 1));
-        let wp = tp.add(tap * 4);
-        a0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(wp), a0);
-        a1 = _mm256_fmadd_pd(s1, _mm256_loadu_pd(wp.add(4)), a1);
-        tap += 2;
-    }
-    _mm256_storeu_pd(out.as_mut_ptr(), _mm256_add_pd(a0, a1));
-}
-
-fn accumulate_path_ear(out: &mut [Complex], hist: &[Complex], taps: &[Complex; HYBRID], scale: f64) {
     #[cfg(target_arch = "aarch64")]
-    {
-        #[allow(unsafe_code)]
-        unsafe {
-            accumulate_path_ear_neon(out, hist, taps, scale);
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+        let arp = a_re.as_ptr();
+        let aip = a_im.as_ptr();
+        let drp = d_re.as_mut_ptr();
+        let dip = d_im.as_mut_ptr();
+        let cp = centers_f32.as_ptr();
+        let vf = vdupq_n_f32(factor as f32);
+        let vamp = vdupq_n_f32(amp);
+
+        if let Some(step) = uniform_tail_step {
+            let mut b = 0usize;
+            while b < 16 {
+                let ang = vmulq_f32(vld1q_f32(cp.add(b)), vf);
+                let (sp, cpv) = fast_sincos_f32_neon(ang);
+                let cpa = vmulq_f32(cpv, vamp);
+                let spa = vmulq_f32(sp, vamp);
+                let ar = vld1q_f32(arp.add(b));
+                let ai = vld1q_f32(aip.add(b));
+                vst1q_f32(drp.add(b), vfmsq_f32(vmulq_f32(ar, cpa), ai, spa));
+                vst1q_f32(dip.add(b), vfmaq_f32(vmulq_f32(ar, spa), ai, cpa));
+                b += 4;
+            }
+            let init_ang = [
+                (centers[16] * factor) as f32,
+                ((centers[16] + step) * factor) as f32,
+                ((centers[16] + 2.0 * step) * factor) as f32,
+                ((centers[16] + 3.0 * step) * factor) as f32,
+            ];
+            let (mut sp, mut cpv) = fast_sincos_f32_neon(vld1q_f32(init_ang.as_ptr()));
+            sp = vmulq_f32(sp, vamp);
+            cpv = vmulq_f32(cpv, vamp);
+            let (d4s_s, d4c_s) = (4.0 * step * factor).sin_cos();
+            let d4c = vdupq_n_f32(d4c_s as f32);
+            let d4s = vdupq_n_f32(d4s_s as f32);
+            while b < HYBRID_PAD {
+                let ar = vld1q_f32(arp.add(b));
+                let ai = vld1q_f32(aip.add(b));
+                vst1q_f32(drp.add(b), vfmsq_f32(vmulq_f32(ar, cpv), ai, sp));
+                vst1q_f32(dip.add(b), vfmaq_f32(vmulq_f32(ar, sp), ai, cpv));
+                let next_c = vfmsq_f32(vmulq_f32(cpv, d4c), sp, d4s);
+                let next_s = vfmaq_f32(vmulq_f32(sp, d4c), cpv, d4s);
+                cpv = next_c;
+                sp = next_s;
+                b += 4;
+            }
+        } else {
+            let mut b = 0usize;
+            while b < HYBRID_PAD {
+                let ang = vmulq_f32(vld1q_f32(cp.add(b)), vf);
+                let (sp, cpv) = fast_sincos_f32_neon(ang);
+                let cpa = vmulq_f32(cpv, vamp);
+                let spa = vmulq_f32(sp, vamp);
+                let ar = vld1q_f32(arp.add(b));
+                let ai = vld1q_f32(aip.add(b));
+                vst1q_f32(drp.add(b), vfmsq_f32(vmulq_f32(ar, cpa), ai, spa));
+                vst1q_f32(dip.add(b), vfmaq_f32(vmulq_f32(ar, spa), ai, cpa));
+                b += 4;
+            }
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            #[allow(unsafe_code)]
-            unsafe {
-                accumulate_path_ear_avx2(out, hist, taps, scale);
+        let _ = centers_f32;
+        if let Some(step) = uniform_tail_step {
+            for band in 0..16 {
+                let (sin_p, cos_p) = (centers[band] * factor).sin_cos();
+                let cpa = cos_p as f32 * amp;
+                let spa = sin_p as f32 * amp;
+                d_re[band] = a_re[band] * cpa - a_im[band] * spa;
+                d_im[band] = a_re[band] * spa + a_im[band] * cpa;
             }
-            return;
-        }
-        if scale == 1.0 {
-            for band in 0..HYBRID {
-                let h = hist[band];
-                let t = taps[band];
-                out[band].re += h.re * t.re - h.im * t.im;
-                out[band].im += h.re * t.im + h.im * t.re;
+            let (mut sin_p, mut cos_p) = (centers[16] * factor).sin_cos();
+            let (ds, dc) = (step * factor).sin_cos();
+            for band in 16..HYBRID {
+                let cpa = cos_p as f32 * amp;
+                let spa = sin_p as f32 * amp;
+                d_re[band] = a_re[band] * cpa - a_im[band] * spa;
+                d_im[band] = a_re[band] * spa + a_im[band] * cpa;
+                let next_cos = cos_p * dc - sin_p * ds;
+                let next_sin = sin_p * dc + cos_p * ds;
+                cos_p = next_cos;
+                sin_p = next_sin;
             }
         } else {
             for band in 0..HYBRID {
-                let hr = hist[band].re * scale;
-                let hi = hist[band].im * scale;
-                let t = taps[band];
-                out[band].re += hr * t.re - hi * t.im;
-                out[band].im += hr * t.im + hi * t.re;
+                let (sin_p, cos_p) = (centers[band] * factor).sin_cos();
+                let cpa = cos_p as f32 * amp;
+                let spa = sin_p as f32 * amp;
+                d_re[band] = a_re[band] * cpa - a_im[band] * spa;
+                d_im[band] = a_re[band] * spa + a_im[band] * cpa;
             }
         }
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-unsafe fn accumulate_path_ear_neon(
-    out: &mut [Complex],
-    hist: &[Complex],
-    taps: &[Complex; HYBRID],
-    scale: f64,
+#[inline]
+fn hybrid_term_axpy_soa(
+    value: f32,
+    w_re: &[f32; 16],
+    w_im: &[f32; 16],
+    start_vec: usize,
+    end_vec: usize,
+    joined_re: &mut [f32; 16],
+    joined_im: &mut [f32; 16],
 ) {
-    use std::arch::aarch64::{
-        float64x2x2_t, vdupq_n_f64, vfmaq_f64, vld2q_f64, vmulq_f64, vnegq_f64, vst2q_f64,
-    };
-    let op = out.as_mut_ptr() as *mut f64;
-    let hp = hist.as_ptr() as *const f64;
-    let tp = taps.as_ptr() as *const f64;
-    let mut b = 0usize;
-    if scale == 1.0 {
-        while b + 2 <= HYBRID {
-            let off = b * 2;
-            let o = vld2q_f64(op.add(off));
-            let h = vld2q_f64(hp.add(off));
-            let t = vld2q_f64(tp.add(off));
-            let re = vfmaq_f64(vfmaq_f64(o.0, h.0, t.0), vnegq_f64(h.1), t.1);
-            let im = vfmaq_f64(vfmaq_f64(o.1, h.0, t.1), h.1, t.0);
-            vst2q_f64(op.add(off), float64x2x2_t(re, im));
-            b += 2;
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+        let v = vdupq_n_f32(value);
+        let wrp = w_re.as_ptr();
+        let wip = w_im.as_ptr();
+        let orp = joined_re.as_mut_ptr();
+        let oip = joined_im.as_mut_ptr();
+        for vec_idx in start_vec..end_vec {
+            let off = vec_idx * 4;
+            vst1q_f32(orp.add(off), vfmaq_f32(vld1q_f32(orp.add(off)), vld1q_f32(wrp.add(off)), v));
+            vst1q_f32(oip.add(off), vfmaq_f32(vld1q_f32(oip.add(off)), vld1q_f32(wip.add(off)), v));
         }
-        let h = hist[HYBRID - 1];
-        let t = taps[HYBRID - 1];
-        out[HYBRID - 1].re += h.re * t.re - h.im * t.im;
-        out[HYBRID - 1].im += h.re * t.im + h.im * t.re;
-    } else {
-        let sv = vdupq_n_f64(scale);
-        while b + 2 <= HYBRID {
-            let off = b * 2;
-            let o = vld2q_f64(op.add(off));
-            let h = vld2q_f64(hp.add(off));
-            let t = vld2q_f64(tp.add(off));
-            let hr = vmulq_f64(h.0, sv);
-            let hi = vmulq_f64(h.1, sv);
-            let re = vfmaq_f64(vfmaq_f64(o.0, hr, t.0), vnegq_f64(hi), t.1);
-            let im = vfmaq_f64(vfmaq_f64(o.1, hr, t.1), hi, t.0);
-            vst2q_f64(op.add(off), float64x2x2_t(re, im));
-            b += 2;
-        }
-        let hr = hist[HYBRID - 1].re * scale;
-        let hi = hist[HYBRID - 1].im * scale;
-        let t = taps[HYBRID - 1];
-        out[HYBRID - 1].re += hr * t.re - hi * t.im;
-        out[HYBRID - 1].im += hr * t.im + hi * t.re;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for i in start_vec * 4..end_vec * 4 {
+        joined_re[i] += value * w_re[i];
+        joined_im[i] += value * w_im[i];
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn accumulate_path_ear_avx2(
-    out: &mut [Complex],
-    hist: &[Complex],
-    taps: &[Complex; HYBRID],
-    scale: f64,
+fn accumulate_sh_field_f32(
+    aligned_flat: &mut [f32; 4 * HYBRID_PAD],
+    field_coeff_t: &[f32],
+    basis: &[f32; TERMS],
 ) {
-    use std::arch::x86_64::{
-        _mm256_add_pd, _mm256_fmaddsub_pd, _mm256_loadu_pd, _mm256_movedup_pd, _mm256_mul_pd,
-        _mm256_permute_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_unpackhi_pd,
-    };
-    let op = out.as_mut_ptr() as *mut f64;
-    let hp = hist.as_ptr() as *const f64;
-    let tp = taps.as_ptr() as *const f64;
-    let mut b = 0usize;
-    if scale == 1.0 {
-        while b + 2 <= HYBRID {
-            let off = b * 2;
-            let o = _mm256_loadu_pd(op.add(off));
-            let h = _mm256_loadu_pd(hp.add(off));
-            let t = _mm256_loadu_pd(tp.add(off));
-            let h_re = _mm256_movedup_pd(h);
-            let h_im = _mm256_unpackhi_pd(h, h);
-            let t_swap = _mm256_permute_pd(t, 0x5);
-            let prod = _mm256_fmaddsub_pd(h_re, t, _mm256_mul_pd(h_im, t_swap));
-            _mm256_storeu_pd(op.add(off), _mm256_add_pd(o, prod));
-            b += 2;
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+        let dst = aligned_flat.as_mut_ptr();
+        let base_src = field_coeff_t.as_ptr();
+        for chunk in 0..20usize {
+            let mut a0 = vdupq_n_f32(0.0);
+            let mut a1 = vdupq_n_f32(0.0);
+            let mut a2 = vdupq_n_f32(0.0);
+            let mut a3 = vdupq_n_f32(0.0);
+            let mut p = base_src.add(chunk * TERMS * 16);
+            for term in 0..TERMS {
+                let sv = vdupq_n_f32(*basis.get_unchecked(term));
+                a0 = vfmaq_f32(a0, vld1q_f32(p), sv);
+                a1 = vfmaq_f32(a1, vld1q_f32(p.add(4)), sv);
+                a2 = vfmaq_f32(a2, vld1q_f32(p.add(8)), sv);
+                a3 = vfmaq_f32(a3, vld1q_f32(p.add(12)), sv);
+                p = p.add(16);
+            }
+            let d = dst.add(chunk * 16);
+            vst1q_f32(d, a0);
+            vst1q_f32(d.add(4), a1);
+            vst1q_f32(d.add(8), a2);
+            vst1q_f32(d.add(12), a3);
         }
-        let h = hist[HYBRID - 1];
-        let t = taps[HYBRID - 1];
-        out[HYBRID - 1].re += h.re * t.re - h.im * t.im;
-        out[HYBRID - 1].im += h.re * t.im + h.im * t.re;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for chunk in 0..20usize {
+        let mut acc = [0.0f32; 16];
+        for term in 0..TERMS {
+            let s = basis[term];
+            if s == 0.0 {
+                continue;
+            }
+            let row = &field_coeff_t[(chunk * TERMS + term) * 16..(chunk * TERMS + term + 1) * 16];
+            for i in 0..16 {
+                acc[i] += row[i] * s;
+            }
+        }
+        aligned_flat[chunk * 16..chunk * 16 + 16].copy_from_slice(&acc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn qmf_synth_dot_128x4_x4(
+    s0l: &[f32; FFT_SIZE],
+    s0r: &[f32; FFT_SIZE],
+    s1l: &[f32; FFT_SIZE],
+    s1r: &[f32; FFT_SIZE],
+    table: &[f32],
+    o0l: &mut [f32; RANK],
+    o0r: &mut [f32; RANK],
+    o1l: &mut [f32; RANK],
+    o1r: &mut [f32; RANK],
+) {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vfmaq_n_f32, vld1q_f32, vst1q_f32};
+        let mut a0l = vdupq_n_f32(0.0);
+        let mut a0r = vdupq_n_f32(0.0);
+        let mut a1l = vdupq_n_f32(0.0);
+        let mut a1r = vdupq_n_f32(0.0);
+        let mut b0l = vdupq_n_f32(0.0);
+        let mut b0r = vdupq_n_f32(0.0);
+        let mut b1l = vdupq_n_f32(0.0);
+        let mut b1r = vdupq_n_f32(0.0);
+        let tp = table.as_ptr();
+        let mut tap = 0usize;
+        while tap < FFT_SIZE {
+            let w0 = vld1q_f32(tp.add(tap * 4));
+            let w1 = vld1q_f32(tp.add(tap * 4 + 4));
+            a0l = vfmaq_n_f32(a0l, w0, *s0l.get_unchecked(tap));
+            a0r = vfmaq_n_f32(a0r, w0, *s0r.get_unchecked(tap));
+            a1l = vfmaq_n_f32(a1l, w0, *s1l.get_unchecked(tap));
+            a1r = vfmaq_n_f32(a1r, w0, *s1r.get_unchecked(tap));
+            b0l = vfmaq_n_f32(b0l, w1, *s0l.get_unchecked(tap + 1));
+            b0r = vfmaq_n_f32(b0r, w1, *s0r.get_unchecked(tap + 1));
+            b1l = vfmaq_n_f32(b1l, w1, *s1l.get_unchecked(tap + 1));
+            b1r = vfmaq_n_f32(b1r, w1, *s1r.get_unchecked(tap + 1));
+            tap += 2;
+        }
+        vst1q_f32(o0l.as_mut_ptr(), vaddq_f32(a0l, b0l));
+        vst1q_f32(o0r.as_mut_ptr(), vaddq_f32(a0r, b0r));
+        vst1q_f32(o1l.as_mut_ptr(), vaddq_f32(a1l, b1l));
+        vst1q_f32(o1r.as_mut_ptr(), vaddq_f32(a1r, b1r));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for tap in 0..FFT_SIZE {
+            let w = &table[tap * 4..tap * 4 + 4];
+            let (v0l, v0r, v1l, v1r) = (s0l[tap], s0r[tap], s1l[tap], s1r[tap]);
+            for r in 0..4 {
+                o0l[r] += v0l * w[r];
+                o0r[r] += v0r * w[r];
+                o1l[r] += v1l * w[r];
+                o1r[r] += v1r * w[r];
+            }
+        }
+    }
+}
+
+#[inline]
+fn qmf_synth_dot_128x4_x2(
+    s0l: &[f32; FFT_SIZE],
+    s0r: &[f32; FFT_SIZE],
+    table: &[f32],
+    o0l: &mut [f32; RANK],
+    o0r: &mut [f32; RANK],
+) {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vfmaq_n_f32, vld1q_f32, vst1q_f32};
+        let mut a0l = vdupq_n_f32(0.0);
+        let mut a0r = vdupq_n_f32(0.0);
+        let mut b0l = vdupq_n_f32(0.0);
+        let mut b0r = vdupq_n_f32(0.0);
+        let tp = table.as_ptr();
+        let mut tap = 0usize;
+        while tap < FFT_SIZE {
+            let w0 = vld1q_f32(tp.add(tap * 4));
+            let w1 = vld1q_f32(tp.add(tap * 4 + 4));
+            a0l = vfmaq_n_f32(a0l, w0, *s0l.get_unchecked(tap));
+            a0r = vfmaq_n_f32(a0r, w0, *s0r.get_unchecked(tap));
+            b0l = vfmaq_n_f32(b0l, w1, *s0l.get_unchecked(tap + 1));
+            b0r = vfmaq_n_f32(b0r, w1, *s0r.get_unchecked(tap + 1));
+            tap += 2;
+        }
+        vst1q_f32(o0l.as_mut_ptr(), vaddq_f32(a0l, b0l));
+        vst1q_f32(o0r.as_mut_ptr(), vaddq_f32(a0r, b0r));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for tap in 0..FFT_SIZE {
+            let w = &table[tap * 4..tap * 4 + 4];
+            let (v0l, v0r) = (s0l[tap], s0r[tap]);
+            for r in 0..4 {
+                o0l[r] += v0l * w[r];
+                o0r[r] += v0r * w[r];
+            }
+        }
+    }
+}
+
+#[inline]
+fn wrap_delay_idx(pos_slots: i32, delay: i32, hs: i32) -> usize {
+    let raw = pos_slots - delay;
+    let idx = if raw >= hs {
+        raw - hs
+    } else if raw < 0 {
+        raw + hs
     } else {
-        let sv = _mm256_set1_pd(scale);
-        while b + 2 <= HYBRID {
-            let off = b * 2;
-            let o = _mm256_loadu_pd(op.add(off));
-            let h = _mm256_mul_pd(_mm256_loadu_pd(hp.add(off)), sv);
-            let t = _mm256_loadu_pd(tp.add(off));
-            let h_re = _mm256_movedup_pd(h);
-            let h_im = _mm256_unpackhi_pd(h, h);
-            let t_swap = _mm256_permute_pd(t, 0x5);
-            let prod = _mm256_fmaddsub_pd(h_re, t, _mm256_mul_pd(h_im, t_swap));
-            _mm256_storeu_pd(op.add(off), _mm256_add_pd(o, prod));
-            b += 2;
+        raw
+    };
+    idx as usize
+}
+
+fn render_paths_steady_soa(
+    out_re: &mut [[f32; HYBRID_PAD]; 2],
+    out_im: &mut [[f32; HYBRID_PAD]; 2],
+    paths: &[Path],
+    hist_re: &[[f32; HYBRID_PAD]],
+    hist_im: &[[f32; HYBRID_PAD]],
+    position: u32,
+    hs: i32,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let pos_slots = position as i32 + hs;
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vfmaq_f32, vfmsq_f32, vld1q_f32, vst1q_f32};
+        let n = paths.len();
+        if n <= 8 {
+            for ear in 0..2 {
+                let mut idx = [0usize; 8];
+                for i in 0..n {
+                    idx[i] = wrap_delay_idx(pos_slots, paths[i].delay_slots[ear], hs);
+                }
+                let orp = out_re[ear].as_mut_ptr();
+                let oip = out_im[ear].as_mut_ptr();
+                let mut b = 0usize;
+                while b < HYBRID_PAD {
+                    let mut r0 = vld1q_f32(orp.add(b));
+                    let mut r1 = vld1q_f32(orp.add(b + 4));
+                    let mut i0 = vld1q_f32(oip.add(b));
+                    let mut i1 = vld1q_f32(oip.add(b + 4));
+                    for p_i in 0..n {
+                        let hi = idx[p_i];
+                        let hrp = hist_re.get_unchecked(hi).as_ptr().add(b);
+                        let hip = hist_im.get_unchecked(hi).as_ptr().add(b);
+                        let trp = paths.get_unchecked(p_i).transfer_re[ear].as_ptr().add(b);
+                        let tip = paths.get_unchecked(p_i).transfer_im[ear].as_ptr().add(b);
+
+                        let hr0 = vld1q_f32(hrp);
+                        let hi0 = vld1q_f32(hip);
+                        let tr0 = vld1q_f32(trp);
+                        let ti0 = vld1q_f32(tip);
+                        r0 = vfmsq_f32(vfmaq_f32(r0, hr0, tr0), hi0, ti0);
+                        i0 = vfmaq_f32(vfmaq_f32(i0, hr0, ti0), hi0, tr0);
+
+                        let hr1 = vld1q_f32(hrp.add(4));
+                        let hi1 = vld1q_f32(hip.add(4));
+                        let tr1 = vld1q_f32(trp.add(4));
+                        let ti1 = vld1q_f32(tip.add(4));
+                        r1 = vfmsq_f32(vfmaq_f32(r1, hr1, tr1), hi1, ti1);
+                        i1 = vfmaq_f32(vfmaq_f32(i1, hr1, ti1), hi1, tr1);
+                    }
+                    vst1q_f32(orp.add(b), r0);
+                    vst1q_f32(orp.add(b + 4), r1);
+                    vst1q_f32(oip.add(b), i0);
+                    vst1q_f32(oip.add(b + 4), i1);
+                    b += 8;
+                }
+            }
+            return;
         }
-        let hr = hist[HYBRID - 1].re * scale;
-        let hi = hist[HYBRID - 1].im * scale;
-        let t = taps[HYBRID - 1];
-        out[HYBRID - 1].re += hr * t.re - hi * t.im;
-        out[HYBRID - 1].im += hr * t.im + hi * t.re;
+    }
+    for ear in 0..2 {
+        let dst_r = &mut out_re[ear];
+        let dst_i = &mut out_im[ear];
+        for path in paths {
+            let hi = wrap_delay_idx(pos_slots, path.delay_slots[ear], hs);
+            let hr = &hist_re[hi];
+            let hi_s = &hist_im[hi];
+            let tr = &path.transfer_re[ear];
+            let ti = &path.transfer_im[ear];
+            for b in 0..HYBRID {
+                dst_r[b] += hr[b] * tr[b] - hi_s[b] * ti[b];
+                dst_i[b] += hr[b] * ti[b] + hi_s[b] * tr[b];
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_paths_crossfade_soa(
+    out_re: &mut [[f32; HYBRID_PAD]; 2],
+    out_im: &mut [[f32; HYBRID_PAD]; 2],
+    cur_paths: &[Path],
+    tgt_paths: &[Path],
+    hist_re: &[[f32; HYBRID_PAD]],
+    hist_im: &[[f32; HYBRID_PAD]],
+    position: u32,
+    hs: i32,
+    scale_cur: f32,
+    scale_tgt: f32,
+) {
+    let pos_slots = position as i32 + hs;
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vst1q_f32};
+        let nc = if scale_cur != 0.0 { cur_paths.len() } else { 0 };
+        let nt = if scale_tgt != 0.0 { tgt_paths.len() } else { 0 };
+        if nc <= 8 && nt <= 8 {
+            let vsc = vdupq_n_f32(scale_cur);
+            let vst = vdupq_n_f32(scale_tgt);
+            for ear in 0..2 {
+                let mut idx_c = [0usize; 8];
+                for i in 0..nc {
+                    idx_c[i] = wrap_delay_idx(pos_slots, cur_paths[i].delay_slots[ear], hs);
+                }
+                let mut idx_t = [0usize; 8];
+                for i in 0..nt {
+                    idx_t[i] = wrap_delay_idx(pos_slots, tgt_paths[i].delay_slots[ear], hs);
+                }
+                let orp = out_re[ear].as_mut_ptr();
+                let oip = out_im[ear].as_mut_ptr();
+                let mut b = 0usize;
+                while b < HYBRID_PAD {
+                    let mut or0 = vld1q_f32(orp.add(b));
+                    let mut or1 = vld1q_f32(orp.add(b + 4));
+                    let mut oi0 = vld1q_f32(oip.add(b));
+                    let mut oi1 = vld1q_f32(oip.add(b + 4));
+                    if nc > 0 {
+                        let mut cr0 = vdupq_n_f32(0.0);
+                        let mut cr1 = vdupq_n_f32(0.0);
+                        let mut ci0 = vdupq_n_f32(0.0);
+                        let mut ci1 = vdupq_n_f32(0.0);
+                        for p_i in 0..nc {
+                            let hi = idx_c[p_i];
+                            let hrp = hist_re.get_unchecked(hi).as_ptr().add(b);
+                            let hip = hist_im.get_unchecked(hi).as_ptr().add(b);
+                            let trp =
+                                cur_paths.get_unchecked(p_i).transfer_re[ear].as_ptr().add(b);
+                            let tip =
+                                cur_paths.get_unchecked(p_i).transfer_im[ear].as_ptr().add(b);
+
+                            let hr0 = vld1q_f32(hrp);
+                            let hi0 = vld1q_f32(hip);
+                            let tr0 = vld1q_f32(trp);
+                            let ti0 = vld1q_f32(tip);
+                            cr0 = vfmsq_f32(vfmaq_f32(cr0, hr0, tr0), hi0, ti0);
+                            ci0 = vfmaq_f32(vfmaq_f32(ci0, hr0, ti0), hi0, tr0);
+
+                            let hr1 = vld1q_f32(hrp.add(4));
+                            let hi1 = vld1q_f32(hip.add(4));
+                            let tr1 = vld1q_f32(trp.add(4));
+                            let ti1 = vld1q_f32(tip.add(4));
+                            cr1 = vfmsq_f32(vfmaq_f32(cr1, hr1, tr1), hi1, ti1);
+                            ci1 = vfmaq_f32(vfmaq_f32(ci1, hr1, ti1), hi1, tr1);
+                        }
+                        or0 = vfmaq_f32(or0, cr0, vsc);
+                        or1 = vfmaq_f32(or1, cr1, vsc);
+                        oi0 = vfmaq_f32(oi0, ci0, vsc);
+                        oi1 = vfmaq_f32(oi1, ci1, vsc);
+                    }
+                    if nt > 0 {
+                        let mut tr_0 = vdupq_n_f32(0.0);
+                        let mut tr_1 = vdupq_n_f32(0.0);
+                        let mut ti_0 = vdupq_n_f32(0.0);
+                        let mut ti_1 = vdupq_n_f32(0.0);
+                        for p_i in 0..nt {
+                            let hi = idx_t[p_i];
+                            let hrp = hist_re.get_unchecked(hi).as_ptr().add(b);
+                            let hip = hist_im.get_unchecked(hi).as_ptr().add(b);
+                            let trp =
+                                tgt_paths.get_unchecked(p_i).transfer_re[ear].as_ptr().add(b);
+                            let tip =
+                                tgt_paths.get_unchecked(p_i).transfer_im[ear].as_ptr().add(b);
+
+                            let hr0 = vld1q_f32(hrp);
+                            let hi0 = vld1q_f32(hip);
+                            let tr0 = vld1q_f32(trp);
+                            let ti0 = vld1q_f32(tip);
+                            tr_0 = vfmsq_f32(vfmaq_f32(tr_0, hr0, tr0), hi0, ti0);
+                            ti_0 = vfmaq_f32(vfmaq_f32(ti_0, hr0, ti0), hi0, tr0);
+
+                            let hr1 = vld1q_f32(hrp.add(4));
+                            let hi1 = vld1q_f32(hip.add(4));
+                            let tr1 = vld1q_f32(trp.add(4));
+                            let ti1 = vld1q_f32(tip.add(4));
+                            tr_1 = vfmsq_f32(vfmaq_f32(tr_1, hr1, tr1), hi1, ti1);
+                            ti_1 = vfmaq_f32(vfmaq_f32(ti_1, hr1, ti1), hi1, tr1);
+                        }
+                        or0 = vfmaq_f32(or0, tr_0, vst);
+                        or1 = vfmaq_f32(or1, tr_1, vst);
+                        oi0 = vfmaq_f32(oi0, ti_0, vst);
+                        oi1 = vfmaq_f32(oi1, ti_1, vst);
+                    }
+                    vst1q_f32(orp.add(b), or0);
+                    vst1q_f32(orp.add(b + 4), or1);
+                    vst1q_f32(oip.add(b), oi0);
+                    vst1q_f32(oip.add(b + 4), oi1);
+                    b += 8;
+                }
+            }
+            return;
+        }
+    }
+    for &(paths, scale) in &[(cur_paths, scale_cur), (tgt_paths, scale_tgt)] {
+        if paths.is_empty() || scale == 0.0 {
+            continue;
+        }
+        for ear in 0..2 {
+            let dst_r = &mut out_re[ear];
+            let dst_i = &mut out_im[ear];
+            for path in paths {
+                let hi = wrap_delay_idx(pos_slots, path.delay_slots[ear], hs);
+                let hr = &hist_re[hi];
+                let hi_s = &hist_im[hi];
+                let tr = &path.transfer_re[ear];
+                let ti = &path.transfer_im[ear];
+                for b in 0..HYBRID {
+                    let xr = hr[b] * scale;
+                    let xi = hi_s[b] * scale;
+                    dst_r[b] += xr * tr[b] - xi * ti[b];
+                    dst_i[b] += xr * ti[b] + xi * tr[b];
+                }
+            }
+        }
     }
 }
 

@@ -161,6 +161,223 @@ fn gain_db_to_linear(gain_db: f64) -> f32 {
 }
 
 #[inline]
+fn sum_sq_max_f32(src: &[f32]) -> (f32, f32) {
+    let n = src.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    let (mut sum_sq, mut max_abs) = unsafe {
+        use std::arch::aarch64::{
+            vabsq_f32, vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vmaxq_f32,
+            vmaxvq_f32,
+        };
+        let p = src.as_ptr();
+        let mut s0 = vdupq_n_f32(0.0);
+        let mut s1 = vdupq_n_f32(0.0);
+        let mut s2 = vdupq_n_f32(0.0);
+        let mut s3 = vdupq_n_f32(0.0);
+        let mut m0 = vdupq_n_f32(0.0);
+        let mut m1 = vdupq_n_f32(0.0);
+        while i + 16 <= n {
+            let v0 = vld1q_f32(p.add(i));
+            let v1 = vld1q_f32(p.add(i + 4));
+            let v2 = vld1q_f32(p.add(i + 8));
+            let v3 = vld1q_f32(p.add(i + 12));
+            s0 = vfmaq_f32(s0, v0, v0);
+            s1 = vfmaq_f32(s1, v1, v1);
+            s2 = vfmaq_f32(s2, v2, v2);
+            s3 = vfmaq_f32(s3, v3, v3);
+            m0 = vmaxq_f32(m0, vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)));
+            m1 = vmaxq_f32(m1, vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3)));
+            i += 16;
+        }
+        while i + 4 <= n {
+            let v0 = vld1q_f32(p.add(i));
+            s0 = vfmaq_f32(s0, v0, v0);
+            m0 = vmaxq_f32(m0, vabsq_f32(v0));
+            i += 4;
+        }
+        (
+            vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3))),
+            vmaxvq_f32(vmaxq_f32(m0, m1)),
+        )
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let (mut sum_sq, mut max_abs) = (0.0f32, 0.0f32);
+    while i < n {
+        let v = src[i];
+        sum_sq += v * v;
+        let a = v.abs();
+        if !(a <= max_abs) {
+            max_abs = a;
+        }
+        i += 1;
+    }
+    (sum_sq, max_abs)
+}
+
+#[inline]
+fn scale_slice_f32(dst: &mut [f32], scale: f32) {
+    let n = dst.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+        let p = dst.as_mut_ptr();
+        let vs = vdupq_n_f32(scale);
+        while i + 16 <= n {
+            vst1q_f32(p.add(i), vmulq_f32(vld1q_f32(p.add(i)), vs));
+            vst1q_f32(p.add(i + 4), vmulq_f32(vld1q_f32(p.add(i + 4)), vs));
+            vst1q_f32(p.add(i + 8), vmulq_f32(vld1q_f32(p.add(i + 8)), vs));
+            vst1q_f32(p.add(i + 12), vmulq_f32(vld1q_f32(p.add(i + 12)), vs));
+            i += 16;
+        }
+        while i + 4 <= n {
+            vst1q_f32(p.add(i), vmulq_f32(vld1q_f32(p.add(i)), vs));
+            i += 4;
+        }
+    }
+    while i < n {
+        dst[i] *= scale;
+        i += 1;
+    }
+}
+
+#[inline]
+fn mix_add_scaled_f32(dst: &mut [f32], src: &[f32], g: f32) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let vg = vdupq_n_f32(g);
+        while i + 16 <= n {
+            vst1q_f32(dp.add(i), vfmaq_f32(vld1q_f32(dp.add(i)), vld1q_f32(sp.add(i)), vg));
+            vst1q_f32(
+                dp.add(i + 4),
+                vfmaq_f32(vld1q_f32(dp.add(i + 4)), vld1q_f32(sp.add(i + 4)), vg),
+            );
+            vst1q_f32(
+                dp.add(i + 8),
+                vfmaq_f32(vld1q_f32(dp.add(i + 8)), vld1q_f32(sp.add(i + 8)), vg),
+            );
+            vst1q_f32(
+                dp.add(i + 12),
+                vfmaq_f32(vld1q_f32(dp.add(i + 12)), vld1q_f32(sp.add(i + 12)), vg),
+            );
+            i += 16;
+        }
+        while i + 4 <= n {
+            vst1q_f32(dp.add(i), vfmaq_f32(vld1q_f32(dp.add(i)), vld1q_f32(sp.add(i)), vg));
+            i += 4;
+        }
+    }
+    while i < n {
+        dst[i] += src[i] * g;
+        i += 1;
+    }
+}
+
+#[inline]
+fn mix_add_ramp_f32(dst: &mut [f32], src: &[f32], g0: f32, dg: f32) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    let mut g = g0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+        if n >= 4 {
+            let dp = dst.as_mut_ptr();
+            let sp = src.as_ptr();
+            let init = [g0 + dg, g0 + 2.0 * dg, g0 + 3.0 * dg, g0 + 4.0 * dg];
+            let mut vg = vld1q_f32(init.as_ptr());
+            let vstep = vdupq_n_f32(4.0 * dg);
+            while i + 4 <= n {
+                vst1q_f32(dp.add(i), vfmaq_f32(vld1q_f32(dp.add(i)), vld1q_f32(sp.add(i)), vg));
+                vg = vaddq_f32(vg, vstep);
+                i += 4;
+            }
+            g = g0 + (i as f32) * dg;
+        }
+    }
+    while i < n {
+        g += dg;
+        dst[i] += src[i] * g;
+        i += 1;
+    }
+}
+
+#[inline]
+fn interleave_planar_scaled_into(
+    mix: &[f32],
+    ch_count: usize,
+    samples: usize,
+    scale: f32,
+    out_pcm: &mut Vec<f32>,
+) {
+    let needed = samples * ch_count;
+    if needed == 0 {
+        return;
+    }
+    debug_assert!(mix.len() >= needed);
+    let old_len = out_pcm.len();
+    out_pcm.reserve(needed);
+    let unity = (scale - 1.0).abs() < 1.0e-6;
+    unsafe {
+        let dst = out_pcm.as_mut_ptr().add(old_len);
+        let src = mix.as_ptr();
+        let mut i = 0usize;
+        if unity {
+            while i + 4 <= samples {
+                let d0 = dst.add(i * ch_count);
+                let d1 = d0.add(ch_count);
+                let d2 = d1.add(ch_count);
+                let d3 = d2.add(ch_count);
+                for c in 0..ch_count {
+                    let s = src.add(c * samples + i);
+                    *d0.add(c) = *s;
+                    *d1.add(c) = *s.add(1);
+                    *d2.add(c) = *s.add(2);
+                    *d3.add(c) = *s.add(3);
+                }
+                i += 4;
+            }
+            while i < samples {
+                let d0 = dst.add(i * ch_count);
+                for c in 0..ch_count {
+                    *d0.add(c) = *src.add(c * samples + i);
+                }
+                i += 1;
+            }
+        } else {
+            while i + 4 <= samples {
+                let d0 = dst.add(i * ch_count);
+                let d1 = d0.add(ch_count);
+                let d2 = d1.add(ch_count);
+                let d3 = d2.add(ch_count);
+                for c in 0..ch_count {
+                    let s = src.add(c * samples + i);
+                    *d0.add(c) = *s * scale;
+                    *d1.add(c) = *s.add(1) * scale;
+                    *d2.add(c) = *s.add(2) * scale;
+                    *d3.add(c) = *s.add(3) * scale;
+                }
+                i += 4;
+            }
+            while i < samples {
+                let d0 = dst.add(i * ch_count);
+                for c in 0..ch_count {
+                    *d0.add(c) = *src.add(c * samples + i) * scale;
+                }
+                i += 1;
+            }
+        }
+        out_pcm.set_len(old_len + needed);
+    }
+}
+
+#[inline]
 fn equal_power_pair(position: f64) -> (f64, f64) {
     let angle = (PI * 0.5) * position.clamp(0.0, 1.0);
     (angle.cos(), angle.sin())
@@ -1328,6 +1545,12 @@ struct Ac4SpatialRenderer {
     master_gain_init: bool,
     non_finite_samples: u64,
     lim_gain: f64,
+    seek_fade_active: bool,
+    seek_fade_wait_signal: bool,
+    seek_fade_wait_elapsed: usize,
+    seek_fade_pos: usize,
+    seek_fade_mute_head: usize,
+    seek_fade_len: usize,
 }
 
 impl Ac4SpatialRenderer {
@@ -1350,6 +1573,12 @@ impl Ac4SpatialRenderer {
             master_gain_init: false,
             non_finite_samples: 0,
             lim_gain: 1.0,
+            seek_fade_active: false,
+            seek_fade_wait_signal: false,
+            seek_fade_wait_elapsed: 0,
+            seek_fade_pos: 0,
+            seek_fade_mute_head: 0,
+            seek_fade_len: 0,
         }
     }
 
@@ -1477,6 +1706,12 @@ impl Ac4SpatialRenderer {
         self.master_gain_init = false;
         self.non_finite_samples = 0;
         self.lim_gain = 1.0;
+        self.seek_fade_active = true;
+        self.seek_fade_wait_signal = true;
+        self.seek_fade_wait_elapsed = 0;
+        self.seek_fade_pos = 0;
+        self.seek_fade_mute_head = 256;
+        self.seek_fade_len = 1200;
         if let Some(bin) = self.binaural.as_mut() {
             bin.reset(&mut self.controls);
         }
@@ -1591,18 +1826,16 @@ impl Ac4SpatialRenderer {
         const ATTACK: f64 = 0.15;
         const RELEASE: f64 = 0.0004;
 
-        if !do_gain_ramp && self.lim_gain >= 0.999999 && target_gain.is_finite() {
+        if !self.seek_fade_active
+            && !do_gain_ramp
+            && self.lim_gain >= 0.999999
+            && target_gain.is_finite()
+        {
             let thresh = (KNEE / target_gain.abs().max(1.0e-12)) as f32;
-            let mut needs_slow = false;
-            for &s in &out_pcm[out_start..] {
-                needs_slow |= !(s.abs() <= thresh);
-            }
-            if !needs_slow {
+            let (sq, max_abs) = sum_sq_max_f32(&out_pcm[out_start..]);
+            if sq.is_finite() && max_abs <= thresh {
                 if (target_gain - 1.0).abs() >= 1.0e-6 {
-                    let mg = target_gain as f32;
-                    for s in &mut out_pcm[out_start..] {
-                        *s *= mg;
-                    }
+                    scale_slice_f32(&mut out_pcm[out_start..], target_gain as f32);
                 }
                 self.cur_master_gain = target_gain;
                 return;
@@ -1623,6 +1856,44 @@ impl Ac4SpatialRenderer {
                 let a = fv.abs();
                 if a > peak {
                     peak = a;
+                }
+            }
+            if self.seek_fade_active {
+                if self.seek_fade_wait_signal {
+                    if peak > 3.0e-5 {
+                        self.seek_fade_wait_signal = false;
+                    } else {
+                        self.seek_fade_wait_elapsed += 1;
+                        if self.seek_fade_wait_elapsed >= 4096 {
+                            self.seek_fade_active = false;
+                        } else {
+                            for s in frame.iter_mut() {
+                                *s = 0.0;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if self.seek_fade_active {
+                    let pos = self.seek_fade_pos;
+                    let mute_head = self.seek_fade_mute_head;
+                    let len = self.seek_fade_len;
+                    self.seek_fade_pos = pos + 1;
+                    let fade = if pos < mute_head {
+                        0.0
+                    } else if pos < mute_head + len {
+                        let t = (pos - mute_head) as f64 / (len as f64);
+                        0.5 * (1.0 - (PI * t).cos())
+                    } else {
+                        self.seek_fade_active = false;
+                        1.0
+                    };
+                    if fade < 1.0 {
+                        for s in frame.iter_mut() {
+                            *s = (f64::from(*s) * fade) as f32;
+                        }
+                        peak *= fade;
+                    }
                 }
             }
             let target_lim = if peak > KNEE {
@@ -1694,10 +1965,7 @@ impl Ac4SpatialRenderer {
             };
             let src = &scene.objects[o];
             let n = samples.min(src.len());
-            let mut sum_sq_f32 = 0.0f32;
-            for &raw in &src[..n] {
-                sum_sq_f32 += raw * raw;
-            }
+            let (sum_sq_f32, _) = sum_sq_max_f32(&src[..n]);
             let sum_sq = if sum_sq_f32.is_finite() {
                 f64::from(sum_sq_f32)
             } else {
@@ -1829,13 +2097,10 @@ impl Ac4SpatialRenderer {
                                 let g1 = g_next[k];
                                 let dg = (g1 - g0) * inv_seg;
                                 let dst = &mut mix[c * samples + i0..c * samples + i1];
-                                let mut g = g0;
                                 if !any_non_finite {
-                                    for (d, &s) in dst.iter_mut().zip(src_seg.iter()) {
-                                        g += dg;
-                                        *d += s * g;
-                                    }
+                                    mix_add_ramp_f32(dst, src_seg, g0, dg);
                                 } else {
+                                    let mut g = g0;
                                     for (d, &s) in dst.iter_mut().zip(src_seg.iter()) {
                                         g += dg;
                                         if s.is_finite() {
@@ -1854,9 +2119,7 @@ impl Ac4SpatialRenderer {
                             if g != 0.0 {
                                 let dst = &mut mix[c * samples + s_start..c * samples + n_end];
                                 if !any_non_finite {
-                                    for (d, &s) in dst.iter_mut().zip(src_slice.iter()) {
-                                        *d += s * g;
-                                    }
+                                    mix_add_scaled_f32(dst, src_slice, g);
                                 } else {
                                     for (d, &s) in dst.iter_mut().zip(src_slice.iter()) {
                                         if s.is_finite() {
@@ -1876,25 +2139,17 @@ impl Ac4SpatialRenderer {
         let mut lfe_rms = 0.0f64;
         if let Some(lfe_pcm) = scene.lfe.as_ref() {
             let n = samples.min(lfe_pcm.len());
-            let mut lfe_sq_f32 = 0.0f32;
-            for &raw in &lfe_pcm[..n] {
-                lfe_sq_f32 += raw * raw;
-            }
+            let (lfe_sq_f32, _) = sum_sq_max_f32(&lfe_pcm[..n]);
             let lfe_ok = lfe_sq_f32.is_finite();
             let lfe_sq = if lfe_ok {
                 if let Some(lfe_ch) = self.layout.lfe_channel {
                     let dst = &mut mix[lfe_ch * samples..lfe_ch * samples + n];
-                    for (d, &s) in dst.iter_mut().zip(lfe_pcm[..n].iter()) {
-                        *d += s;
-                    }
+                    mix_add_scaled_f32(dst, &lfe_pcm[..n], 1.0);
                 } else if ch_count >= 2 {
                     let (ch0, rest) = mix.split_at_mut(samples);
                     let ch1 = &mut rest[..samples];
-                    for i in 0..n {
-                        let v = lfe_pcm[i] * 0.25;
-                        ch0[i] += v;
-                        ch1[i] += v;
-                    }
+                    mix_add_scaled_f32(&mut ch0[..n], &lfe_pcm[..n], 0.25);
+                    mix_add_scaled_f32(&mut ch1[..n], &lfe_pcm[..n], 0.25);
                 }
                 f64::from(lfe_sq_f32)
             } else {
@@ -1942,6 +2197,7 @@ impl Ac4SpatialRenderer {
         let mut speaker_rms = [0.0f32; 16];
         let is_binaural = self.binaural.is_some();
 
+        let is_concealed_frame = n_obj == 0 && scene.lfe.is_none();
         if is_binaural {
             let mg = if gain_linear.is_finite() {
                 gain_linear.abs()
@@ -1951,10 +2207,7 @@ impl Ac4SpatialRenderer {
             let inv_s = 1.0f32 / (samples as f32);
             for c in 0..spk_n {
                 let plane = &mix[c * samples..(c + 1) * samples];
-                let mut sq = 0.0f32;
-                for &v in plane {
-                    sq += v * v;
-                }
+                let (sq, _) = sum_sq_max_f32(plane);
                 speaker_rms[c] = if sq.is_finite() {
                     (sq * inv_s).sqrt() * mg
                 } else {
@@ -1972,62 +2225,105 @@ impl Ac4SpatialRenderer {
                     out_pcm,
                 );
             }
+            if is_concealed_frame && self.seek_fade_wait_signal {
+                self.seek_fade_wait_elapsed = 0;
+            }
             self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
+            if is_concealed_frame && self.seek_fade_wait_signal {
+                self.seek_fade_wait_elapsed = 0;
+            }
         } else {
-            out_pcm.reserve(needed);
             let unity_spk = (0..ch_count.min(AC4_MAX_CHANNELS)).all(|c| {
                 (self.cur_spk_gains[c] - 1.0).abs() < 1.0e-7
                     && (self.controls.gains[c] - 1.0).abs() < 1.0e-7
             });
-            if unity_spk {
-                let old_len = out_pcm.len();
-                out_pcm.resize(old_len + needed, 0.0);
-                let dst_all = &mut out_pcm[old_len..];
-                for i in 0..samples {
-                    let row = i * ch_count;
-                    for c in 0..ch_count {
-                        dst_all[row + c] = mix[c * samples + i];
+            let target_gain = if gain_linear.is_finite() {
+                f64::from(gain_linear)
+            } else {
+                1.0
+            };
+            if !self.master_gain_init {
+                self.cur_master_gain = target_gain;
+                self.master_gain_init = true;
+            }
+            let can_fast = !self.seek_fade_active
+                && unity_spk
+                && (target_gain - self.cur_master_gain).abs() <= 1.0e-6
+                && self.lim_gain >= 0.999999;
+            let mut used_fast = false;
+            if can_fast {
+                let thresh = (0.88 / target_gain.abs().max(1.0e-12)) as f32;
+                let mut ch_sq = [0.0f32; 16];
+                let mut all_fast = true;
+                for c in 0..ch_count {
+                    let (sq, max_abs) = sum_sq_max_f32(&mix[c * samples..(c + 1) * samples]);
+                    all_fast &= sq.is_finite() && max_abs <= thresh;
+                    if c < 16 {
+                        ch_sq[c] = sq;
                     }
                 }
-            } else {
-                let spk_ramp = samples.min(256);
-                let inv_spk_ramp = 1.0 / (spk_ramp.max(1) as f64);
-                for i in 0..samples {
-                    let t = if i < spk_ramp {
-                        (i + 1) as f64 * inv_spk_ramp
-                    } else {
-                        1.0
-                    };
-                    for c in 0..ch_count {
-                        let ch_gain = if c < AC4_MAX_CHANNELS {
-                            self.cur_spk_gains[c]
-                                + (self.controls.gains[c] - self.cur_spk_gains[c]) * t
+                if all_fast {
+                    let mg = target_gain as f32;
+                    interleave_planar_scaled_into(mix, ch_count, samples, mg, out_pcm);
+                    self.cur_master_gain = target_gain;
+                    let inv_s = 1.0 / (samples as f64);
+                    let mg_abs = mg.abs();
+                    for c in 0..spk_n {
+                        speaker_rms[c] = (f64::from(ch_sq[c]) * inv_s).sqrt() as f32 * mg_abs;
+                    }
+                    used_fast = true;
+                }
+            }
+            if !used_fast {
+                if unity_spk {
+                    interleave_planar_scaled_into(mix, ch_count, samples, 1.0, out_pcm);
+                } else {
+                    out_pcm.reserve(needed);
+                    let spk_ramp = samples.min(256);
+                    let inv_spk_ramp = 1.0 / (spk_ramp.max(1) as f64);
+                    for i in 0..samples {
+                        let t = if i < spk_ramp {
+                            (i + 1) as f64 * inv_spk_ramp
                         } else {
                             1.0
                         };
-                        let sv = mix[c * samples + i] * (ch_gain as f32);
-                        out_pcm.push(if sv.is_finite() { sv } else { 0.0 });
-                    }
-                }
-                for c in 0..ch_count.min(AC4_MAX_CHANNELS) {
-                    self.cur_spk_gains[c] = self.controls.gains[c];
-                }
-            }
-            self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
-            let out_frames = (out_pcm.len() - out_start) / ch_count.max(1);
-            if out_frames > 0 {
-                let mut spk_sq = [0.0f64; 16];
-                for frame in out_pcm[out_start..].chunks_exact(ch_count) {
-                    for c in 0..spk_n {
-                        let v = f64::from(frame[c]);
-                        if v.is_finite() {
-                            spk_sq[c] += v * v;
+                        for c in 0..ch_count {
+                            let ch_gain = if c < AC4_MAX_CHANNELS {
+                                self.cur_spk_gains[c]
+                                    + (self.controls.gains[c] - self.cur_spk_gains[c]) * t
+                            } else {
+                                1.0
+                            };
+                            let sv = mix[c * samples + i] * (ch_gain as f32);
+                            out_pcm.push(if sv.is_finite() { sv } else { 0.0 });
                         }
                     }
+                    for c in 0..ch_count.min(AC4_MAX_CHANNELS) {
+                        self.cur_spk_gains[c] = self.controls.gains[c];
+                    }
                 }
-                let inv_f = 1.0 / (out_frames as f64);
-                for c in 0..spk_n {
-                    speaker_rms[c] = (spk_sq[c] * inv_f).sqrt() as f32;
+                if is_concealed_frame && self.seek_fade_wait_signal {
+                    self.seek_fade_wait_elapsed = 0;
+                }
+                self.apply_master_gain_and_limiter(out_pcm, out_start, gain_linear);
+                if is_concealed_frame && self.seek_fade_wait_signal {
+                    self.seek_fade_wait_elapsed = 0;
+                }
+                let out_frames = (out_pcm.len() - out_start) / ch_count.max(1);
+                if out_frames > 0 {
+                    let mut spk_sq = [0.0f64; 16];
+                    for frame in out_pcm[out_start..].chunks_exact(ch_count) {
+                        for c in 0..spk_n {
+                            let v = f64::from(frame[c]);
+                            if v.is_finite() {
+                                spk_sq[c] += v * v;
+                            }
+                        }
+                    }
+                    let inv_f = 1.0 / (out_frames as f64);
+                    for c in 0..spk_n {
+                        speaker_rms[c] = (spk_sq[c] * inv_f).sqrt() as f32;
+                    }
                 }
             }
         }
@@ -2096,7 +2392,10 @@ fn build_decoder(
 }
 
 enum Ac4Cmd {
-    Push(Vec<u8>),
+    Push {
+        data: Vec<u8>,
+        pcm_buf: Vec<f32>,
+    },
     Flush,
     Reset,
     SetGain(f64),
@@ -2320,12 +2619,16 @@ fn ingest_frame(
         return;
     }
     *spatial_mode = Some(false);
+    if renderer.initialized {
+        renderer.reset();
+    }
     if ch != *channels {
         pcm.clear();
         scenes.clear();
         *channels = ch;
         *chmap = chmap_for_channels(ch).to_string_lossy().into_owned();
     }
+    let out_start = pcm.len();
     let used_bytes = n_samples * ch * 2;
     let slice = &plane[..used_bytes.min(plane.len())];
     pcm.reserve(n_samples * ch);
@@ -2334,8 +2637,10 @@ fn ingest_frame(
         let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * SCALE;
         pcm.push(if s.is_finite() { s } else { 0.0 });
     }
+    renderer.apply_master_gain_and_limiter_ch(pcm, out_start, ch, gain_linear);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_worker(
     dec: &mut Ac4Decoder,
     renderer: &mut Ac4SpatialRenderer,
@@ -2345,8 +2650,9 @@ fn drain_worker(
     channels: &mut usize,
     chmap: &mut String,
     flush_tail: bool,
+    mut pcm: Vec<f32>,
 ) -> Result<Ac4Decoded, String> {
-    let mut pcm = Vec::new();
+    pcm.clear();
     let mut scenes = Vec::new();
     let mut spatial_mode = None;
     loop {
@@ -2396,6 +2702,7 @@ pub struct Ac4Stream {
     channels: usize,
     chmap_cstr: CString,
     pcm_buf: Vec<f32>,
+    pcm_recycle: Vec<f32>,
     pcm_offset: usize,
     produced_frames: u64,
     pulled_frames: u64,
@@ -2481,7 +2788,7 @@ impl Ac4Stream {
                 )));
                 while let Ok(cmd) = cmd_rx.recv() {
                     let res = match cmd {
-                        Ac4Cmd::Push(data) => {
+                        Ac4Cmd::Push { data, mut pcm_buf } => {
                             if !ims_checked {
                                 ims_checked = true;
                                 if probe_ims_packet(&data) {
@@ -2503,11 +2810,11 @@ impl Ac4Stream {
                                 }
                             }
                             if let Some(ims) = ims_dec.as_mut() {
-                                let mut pcm = Vec::new();
-                                match ims.decode_frame(&data, &mut pcm) {
+                                pcm_buf.clear();
+                                match ims.decode_frame(&data, &mut pcm_buf) {
                                     Ok(frames) => {
                                         renderer.apply_master_gain_and_limiter_ch(
-                                            &mut pcm,
+                                            &mut pcm_buf,
                                             0,
                                             2,
                                             gain_linear,
@@ -2517,14 +2824,14 @@ impl Ac4Stream {
                                             ims_seq = ims_seq.wrapping_add(1);
                                             let (sc, meta) = build_ims_scene(
                                                 ims,
-                                                &pcm,
+                                                &pcm_buf,
                                                 frames,
                                                 ims_seq,
                                                 cur_gain_db,
                                             );
                                             scenes.push((0, sc, meta));
                                         }
-                                        Ok(make_ims_decoded(ims, pcm, scenes, cur_gain_db))
+                                        Ok(make_ims_decoded(ims, pcm_buf, scenes, cur_gain_db))
                                     }
                                     Err(err) => Err(err),
                                 }
@@ -2544,6 +2851,7 @@ impl Ac4Stream {
                                         &mut channels,
                                         &mut chmap,
                                         false,
+                                        pcm_buf,
                                     ),
                                     Err(err) => Err(err.to_string()),
                                 }
@@ -2575,6 +2883,7 @@ impl Ac4Stream {
                                         &mut channels,
                                         &mut chmap,
                                         true,
+                                        Vec::new(),
                                     ),
                                     Err(err) => Err(err.to_string()),
                                 }
@@ -2596,6 +2905,7 @@ impl Ac4Stream {
                                     presentation_id,
                                     dialogue_enhancement_db,
                                 );
+                                dec.require_iframe();
                                 channels = renderer.output_channels();
                                 chmap = renderer.chmap().to_string();
                                 Ok(renderer.make_empty_decoded(
@@ -2778,6 +3088,7 @@ impl Ac4Stream {
                     channels: init.channels,
                     chmap_cstr,
                     pcm_buf: Vec::with_capacity(4096 * init.channels.max(2)),
+                    pcm_recycle: Vec::with_capacity(4096 * init.channels.max(2)),
                     pcm_offset: 0,
                     produced_frames: 0,
                     pulled_frames: 0,
@@ -2812,7 +3123,7 @@ impl Ac4Stream {
         }
     }
 
-    fn apply_decoded(&mut self, decoded: Ac4Decoded) {
+    fn apply_decoded(&mut self, mut decoded: Ac4Decoded) {
         if decoded.sample_rate > 0 {
             self.sample_rate = decoded.sample_rate;
         }
@@ -2847,11 +3158,12 @@ impl Ac4Stream {
         self.last_height = decoded.height;
         self.last_gain_db = decoded.gain_db;
         self.last_speaker_count = decoded.speaker_count;
-        let next_map = CString::new(decoded.chmap.as_str())
-            .unwrap_or_else(|_| chmap_for_channels(decoded.channels));
         if decoded.channels > 0
-            && (decoded.channels != self.channels || next_map != self.chmap_cstr)
+            && (decoded.channels != self.channels
+                || decoded.chmap.as_bytes() != self.chmap_cstr.as_bytes())
         {
+            let next_map = CString::new(decoded.chmap.as_str())
+                .unwrap_or_else(|_| chmap_for_channels(decoded.channels));
             self.pcm_buf.clear();
             self.pcm_offset = 0;
             self.scene_queue.clear();
@@ -2865,9 +3177,24 @@ impl Ac4Stream {
         }
         let base_frame = self.produced_frames;
         if !decoded.pcm.is_empty() {
-            self.pcm_buf.extend_from_slice(&decoded.pcm);
             let added_frames = decoded.pcm.len() / self.channels.max(1);
+            if self.pcm_buf.is_empty() {
+                self.pcm_offset = 0;
+                let mut old = std::mem::replace(&mut self.pcm_buf, decoded.pcm);
+                old.clear();
+                if old.capacity() >= self.pcm_recycle.capacity() {
+                    self.pcm_recycle = old;
+                }
+            } else {
+                self.pcm_buf.extend_from_slice(&decoded.pcm);
+                decoded.pcm.clear();
+                if decoded.pcm.capacity() >= self.pcm_recycle.capacity() {
+                    self.pcm_recycle = decoded.pcm;
+                }
+            }
             self.produced_frames = self.produced_frames.saturating_add(added_frames as u64);
+        } else if decoded.pcm.capacity() > self.pcm_recycle.capacity() {
+            self.pcm_recycle = decoded.pcm;
         }
         for (rel_frame, scene, meta) in decoded.scenes {
             self.next_frame_id = self.next_frame_id.saturating_add(1);
@@ -2897,7 +3224,21 @@ impl Ac4Stream {
         if data.is_empty() {
             return Ok(());
         }
-        let decoded = self.send_cmd(Ac4Cmd::Push(data.to_vec()))?;
+        if self.pcm_offset >= self.pcm_buf.len() {
+            self.pcm_buf.clear();
+            self.pcm_offset = 0;
+        }
+        let pcm_buf = if self.pcm_recycle.capacity() > 0 {
+            std::mem::take(&mut self.pcm_recycle)
+        } else if self.pcm_buf.is_empty() {
+            std::mem::take(&mut self.pcm_buf)
+        } else {
+            Vec::new()
+        };
+        let decoded = self.send_cmd(Ac4Cmd::Push {
+            data: data.to_vec(),
+            pcm_buf,
+        })?;
         self.apply_decoded(decoded);
         Ok(())
     }

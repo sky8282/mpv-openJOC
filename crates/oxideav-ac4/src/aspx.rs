@@ -821,49 +821,51 @@ pub fn apply_companding_on_qmf_with_mode(
     let g_const = companding_g(); // G = 2^alpha in §5.7.5.2.
     let exp_g = (1.0 - ALPHA) / ALPHA;
     // Per-slot absolute level L_ch(ts).
-    let mut levels = Vec::with_capacity(n_slots);
-    for ts in 0..n_slots {
-        let mut sum: f32 = 0.0;
-        for row in q.iter().take(sb1_u).skip(sb0_u) {
-            let (re, im) = row[ts];
-            let ar = re.abs();
-            let ai = im.abs();
-            // E_ch(sb,ts) = max(ar,ai) + 0.5 * min(ar,ai).
-            let e = ar.max(ai) + 0.5 * ar.min(ai);
-            sum += e;
-        }
-        levels.push(0.9105 * (sum / k));
-    }
+    let norm = 0.9105 / k;
     let pow_or_one = |l: f32| -> f32 {
-        // Avoid 0^negative_exp = inf when l == 0; identity-gain
-        // (g = 1) on a silent slot is well-defined and avoids
-        // surprising the downstream noise / tone injection.
         if l > 0.0 { l.powf(exp_g) } else { 1.0 }
     };
-    let scales: Vec<f32> = match mode {
+    let mut stack_levels = [0.0f32; 64];
+    let mut heap_levels = Vec::new();
+    let levels: &mut [f32] = if n_slots <= 64 {
+        &mut stack_levels[..n_slots]
+    } else {
+        heap_levels.resize(n_slots, 0.0f32);
+        &mut heap_levels[..n_slots]
+    };
+    for row in q.iter().take(sb1_u).skip(sb0_u) {
+        for (dst, &(re, im)) in levels.iter_mut().zip(row[..n_slots].iter()) {
+            let ar = re.abs();
+            let ai = im.abs();
+            *dst += ar.max(ai) + 0.5 * ar.min(ai);
+        }
+    }
+    for l in levels.iter_mut() {
+        *l *= norm;
+    }
+    match mode {
         CompandingMode::PerSlot | CompandingMode::SyncPerSlot => {
-            levels.iter().map(|&l| pow_or_one(l) * g_const).collect()
+            for l in levels.iter_mut() {
+                *l = pow_or_one(*l) * g_const;
+            }
+            for row in q.iter_mut().take(sb1_u).skip(sb0_u) {
+                for (cell, &scale) in row[..n_slots].iter_mut().zip(levels.iter()) {
+                    cell.0 *= scale;
+                    cell.1 *= scale;
+                }
+            }
         }
         CompandingMode::Averaged | CompandingMode::SyncAveraged => {
-            // L_avg,ch = (1/num_slots) * sum_{ts} L_ch(ts).
-            let l_avg = if levels.is_empty() {
-                0.0
-            } else {
-                levels.iter().sum::<f32>() / (levels.len() as f32)
-            };
-            // g_avg,ch = L_avg,ch ^ ((1-alpha)/alpha). Constant across
-            // the whole A-SPX interval — broadcast over n_slots.
+            let l_avg = levels.iter().sum::<f32>() / (n_slots as f32);
             let constant = pow_or_one(l_avg) * g_const;
-            vec![constant; n_slots]
+            for row in q.iter_mut().take(sb1_u).skip(sb0_u) {
+                for cell in &mut row[..n_slots] {
+                    cell.0 *= constant;
+                    cell.1 *= constant;
+                }
+            }
         }
         CompandingMode::Off => unreachable!("early-returned above"),
-    };
-    for ts in 0..n_slots {
-        let scale = scales[ts];
-        for row in q.iter_mut().take(sb1_u).skip(sb0_u) {
-            let (re, im) = row[ts];
-            row[ts] = (re * scale, im * scale);
-        }
     }
 }
 
@@ -958,7 +960,8 @@ const COMPANDING_ALPHA: f32 = 0.65;
 /// branch.
 #[inline]
 fn companding_g() -> f32 {
-    2.0_f32.powf(COMPANDING_ALPHA)
+    static G: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *G.get_or_init(|| 2.0_f32.powf(COMPANDING_ALPHA))
 }
 
 /// Type alias for one channel's QMF time-domain matrix
@@ -1008,40 +1011,29 @@ pub fn compute_companding_levels(q: &[Vec<(f32, f32)>], sb0: u32, sb1: u32) -> V
     if k <= 0.0 {
         return Vec::new();
     }
-    let mut levels = Vec::with_capacity(n_slots);
-    for ts in 0..n_slots {
-        let mut sum: f32 = 0.0;
-        for row in q.iter().take(sb1_u).skip(sb0_u) {
-            let (re, im) = row[ts];
+    let norm = 0.9105 / k;
+    let mut levels = vec![0.0f32; n_slots];
+    for row in q.iter().take(sb1_u).skip(sb0_u) {
+        for (dst, &(re, im)) in levels.iter_mut().zip(row[..n_slots].iter()) {
             let ar = re.abs();
             let ai = im.abs();
-            sum += ar.max(ai) + 0.5 * ar.min(ai);
+            *dst += ar.max(ai) + 0.5 * ar.min(ai);
         }
-        levels.push(0.9105 * (sum / k));
+    }
+    for l in levels.iter_mut() {
+        *l *= norm;
     }
     levels
 }
 
-/// Convert per-slot level array to per-slot scales `g(ts) * G` per
-/// Pseudocode 121's per-slot branches:
-///
-/// ```text
-/// g(ts) = (L(ts))^((1-alpha)/alpha)   if L(ts) > 0
-/// g(ts) = 1                            otherwise (silent slot)
-/// scale(ts) = g(ts) * G
-/// ```
-///
-/// Used by [`apply_companding_on_qmf_with_mode`] for the per-slot
-/// branches (`PerSlot` / `SyncPerSlot`) and by
-/// [`apply_synchronised_companding_across_channels`] for the slot-wise
-/// portion of `g_synch(ts)`.
 pub fn levels_to_scales_per_slot(levels: &[f32]) -> Vec<f32> {
     let exp_g = (1.0 - COMPANDING_ALPHA) / COMPANDING_ALPHA;
+    let g_const = companding_g();
     levels
         .iter()
         .map(|&l| {
             let g = if l > 0.0 { l.powf(exp_g) } else { 1.0 };
-            g * companding_g()
+            g * g_const
         })
         .collect()
 }
@@ -1146,10 +1138,119 @@ pub fn apply_synchronised_companding_across_channels(
     if channels.is_empty() {
         return;
     }
-    // Collect per-channel level vectors. Skip channels whose level
-    // computation came back empty (degenerate band / empty QMF).
-    let mut per_ch_levels: Vec<(usize, Vec<f32>)> = Vec::with_capacity(channels.len());
+    let exp_g = (1.0 - COMPANDING_ALPHA) / COMPANDING_ALPHA;
+    let g_const = companding_g();
+    const MIN_LN: f32 = -69.077_55;
+
+    let mut active_idx = [0usize; 16];
+    let mut active_slots = [0usize; 16];
+    let mut active_count = 0usize;
     let mut common_n_slots = usize::MAX;
+    let use_fast = channels.len() <= 16;
+    if use_fast {
+        for (idx, (q, sb0, sb1)) in channels.iter().enumerate() {
+            let sb0_u = *sb0 as usize;
+            let sb1_u = *sb1 as usize;
+            if sb1_u <= sb0_u || q.len() < sb1_u {
+                continue;
+            }
+            let mut n_slots = usize::MAX;
+            for row in q.iter().take(sb1_u).skip(sb0_u) {
+                if row.len() < n_slots {
+                    n_slots = row.len();
+                }
+            }
+            if n_slots == 0 || n_slots == usize::MAX {
+                continue;
+            }
+            active_idx[active_count] = idx;
+            active_slots[active_count] = n_slots;
+            active_count += 1;
+            if n_slots < common_n_slots {
+                common_n_slots = n_slots;
+            }
+        }
+    }
+    if use_fast && active_count > 0 && common_n_slots <= 64 {
+        let m = active_count as f32;
+        let inv_m = 1.0 / m;
+        match mode {
+            CompandingMode::SyncPerSlot => {
+                let mut log_sums = [0.0f32; 64];
+                let mut lv = [0.0f32; 64];
+                for &idx in &active_idx[..active_count] {
+                    let (q, sb0, sb1) = &channels[idx];
+                    let sb0_u = *sb0 as usize;
+                    let sb1_u = *sb1 as usize;
+                    let norm = 0.9105 / ((sb1_u - sb0_u) as f32);
+                    lv[..common_n_slots].fill(0.0);
+                    for row in q.iter().take(sb1_u).skip(sb0_u) {
+                        for (dst, &(re, im)) in
+                            lv[..common_n_slots].iter_mut().zip(row[..common_n_slots].iter())
+                        {
+                            let ar = re.abs();
+                            let ai = im.abs();
+                            *dst += ar.max(ai) + 0.5 * ar.min(ai);
+                        }
+                    }
+                    for ts in 0..common_n_slots {
+                        let l = lv[ts] * norm;
+                        if l > 0.0 {
+                            log_sums[ts] += (exp_g * l.ln()).max(MIN_LN);
+                        }
+                    }
+                }
+                let mut scales = [0.0f32; 64];
+                for ts in 0..common_n_slots {
+                    scales[ts] = (log_sums[ts] * inv_m).exp() * g_const;
+                }
+                for &idx in &active_idx[..active_count] {
+                    let (q, sb0, sb1) = &mut channels[idx];
+                    apply_companding_scales_on_qmf(q, *sb0, *sb1, &scales[..common_n_slots]);
+                }
+            }
+            CompandingMode::SyncAveraged => {
+                let mut log_sum = 0.0f32;
+                for k in 0..active_count {
+                    let idx = active_idx[k];
+                    let n_slots = active_slots[k];
+                    let (q, sb0, sb1) = &channels[idx];
+                    let sb0_u = *sb0 as usize;
+                    let sb1_u = *sb1 as usize;
+                    let mut total = 0.0f32;
+                    for row in q.iter().take(sb1_u).skip(sb0_u) {
+                        for &(re, im) in &row[..n_slots] {
+                            let ar = re.abs();
+                            let ai = im.abs();
+                            total += ar.max(ai) + 0.5 * ar.min(ai);
+                        }
+                    }
+                    let l_avg = 0.9105 * total / (((sb1_u - sb0_u) * n_slots) as f32);
+                    if l_avg > 0.0 {
+                        log_sum += (exp_g * l_avg.ln()).max(MIN_LN);
+                    }
+                }
+                let constant = (log_sum * inv_m).exp() * g_const;
+                for &idx in &active_idx[..active_count] {
+                    let (q, sb0, sb1) = &mut channels[idx];
+                    let sb0_u = *sb0 as usize;
+                    let sb1_u = *sb1 as usize;
+                    for row in q.iter_mut().take(sb1_u).skip(sb0_u) {
+                        let take = row.len().min(common_n_slots);
+                        for cell in &mut row[..take] {
+                            cell.0 *= constant;
+                            cell.1 *= constant;
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("guarded by the early-return above"),
+        }
+        return;
+    }
+
+    let mut per_ch_levels: Vec<(usize, Vec<f32>)> = Vec::with_capacity(channels.len());
+    common_n_slots = usize::MAX;
     for (idx, (q, sb0, sb1)) in channels.iter().enumerate() {
         let levels = compute_companding_levels(q, *sb0, *sb1);
         if levels.is_empty() {
@@ -1164,52 +1265,34 @@ pub fn apply_synchronised_companding_across_channels(
         return;
     }
     let m = per_ch_levels.len() as f32;
-    let exp_g = (1.0 - COMPANDING_ALPHA) / COMPANDING_ALPHA;
-    // Per-channel per-slot gain g_ch(ts) (pre-G), trimmed to the
-    // common slot count so all channels share one synchronised slot
-    // axis. Silent slots use g = 1 per the per-slot branch convention.
-    let per_ch_g: Vec<Vec<f32>> = per_ch_levels
-        .iter()
-        .map(|(_, lv)| {
-            lv.iter()
-                .take(common_n_slots)
-                .map(|&l| if l > 0.0 { l.powf(exp_g) } else { 1.0 })
-                .collect::<Vec<f32>>()
-        })
-        .collect();
     let synced_scales: Vec<f32> = match mode {
         CompandingMode::SyncPerSlot => {
-            // g_synch(ts) = (prod_ch g_ch(ts))^(1/M). Use sum of logs
-            // to keep the product stable across many channels.
             let mut scales = Vec::with_capacity(common_n_slots);
             for ts in 0..common_n_slots {
                 let mut log_sum = 0.0_f32;
-                for g_row in per_ch_g.iter() {
-                    let g = g_row[ts].max(1e-30); // guard log(0)
-                    log_sum += g.ln();
+                for (_, lv) in per_ch_levels.iter() {
+                    let l = lv[ts];
+                    if l > 0.0 {
+                        log_sum += (exp_g * l.ln()).max(MIN_LN);
+                    }
                 }
-                let g_sync = (log_sum / m).exp();
-                scales.push(g_sync * companding_g());
+                scales.push((log_sum / m).exp() * g_const);
             }
             scales
         }
         CompandingMode::SyncAveraged => {
-            // g_avg,synch = (prod_ch g_avg,ch)^(1/M).
-            // g_avg,ch derived from per-channel averaged L (Pseudocode
-            // 121's `L_avg,ch = mean_{ts} L_ch(ts)`).
             let mut log_sum = 0.0_f32;
             for (_, lv) in per_ch_levels.iter() {
                 let l_avg = lv.iter().sum::<f32>() / (lv.len() as f32);
-                let g_avg = if l_avg > 0.0 { l_avg.powf(exp_g) } else { 1.0 };
-                log_sum += g_avg.max(1e-30).ln();
+                if l_avg > 0.0 {
+                    log_sum += (exp_g * l_avg.ln()).max(MIN_LN);
+                }
             }
-            let g_sync = (log_sum / m).exp();
-            let constant = g_sync * companding_g();
+            let constant = (log_sum / m).exp() * g_const;
             vec![constant; common_n_slots]
         }
         _ => unreachable!("guarded by the early-return above"),
     };
-    // Apply the synchronised scales to every contributing channel.
     for &(idx, _) in per_ch_levels.iter() {
         let (q, sb0, sb1) = &mut channels[idx];
         apply_companding_scales_on_qmf(q, *sb0, *sb1, &synced_scales);
@@ -1963,6 +2046,39 @@ pub struct AspxHuffEnv {
 ///
 /// `data_type`, `quant_mode`, `stereo_mode` drive `get_aspx_hcb()`
 /// selection.
+fn lookup_aspx_huff_tree(id: HuffmanCodebookId) -> (&'static crate::huffman::HuffTree, i32) {
+    static TREES: std::sync::OnceLock<[(crate::huffman::HuffTree, i32); 18]> =
+        std::sync::OnceLock::new();
+    let arr = TREES.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let hcb = ASPX_HCB_ALL[i].1;
+            (crate::huffman::HuffTree::build(hcb.len, hcb.cw), hcb.cb_off)
+        })
+    });
+    let idx = match id {
+        HuffmanCodebookId::EnvLevel15F0 => 0,
+        HuffmanCodebookId::EnvLevel15Df => 1,
+        HuffmanCodebookId::EnvLevel15Dt => 2,
+        HuffmanCodebookId::EnvBalance15F0 => 3,
+        HuffmanCodebookId::EnvBalance15Df => 4,
+        HuffmanCodebookId::EnvBalance15Dt => 5,
+        HuffmanCodebookId::EnvLevel30F0 => 6,
+        HuffmanCodebookId::EnvLevel30Df => 7,
+        HuffmanCodebookId::EnvLevel30Dt => 8,
+        HuffmanCodebookId::EnvBalance30F0 => 9,
+        HuffmanCodebookId::EnvBalance30Df => 10,
+        HuffmanCodebookId::EnvBalance30Dt => 11,
+        HuffmanCodebookId::NoiseLevelF0 => 12,
+        HuffmanCodebookId::NoiseLevelDf => 13,
+        HuffmanCodebookId::NoiseLevelDt => 14,
+        HuffmanCodebookId::NoiseBalanceF0 => 15,
+        HuffmanCodebookId::NoiseBalanceDf => 16,
+        HuffmanCodebookId::NoiseBalanceDt => 17,
+    };
+    let (tree, off) = &arr[idx];
+    (tree, *off)
+}
+
 pub fn parse_aspx_huff_data(
     br: &mut BitReader<'_>,
     data_type: AspxDataType,
@@ -1971,39 +2087,78 @@ pub fn parse_aspx_huff_data(
     stereo_mode: AspxStereoMode,
     direction: bool,
 ) -> Result<AspxHuffEnv> {
+    if let Some(res) = crate::huffman::with_fast_reader(br, |fbr| {
+        let mut out = Vec::with_capacity(num_sbg as usize);
+        if !direction {
+            if num_sbg >= 1 {
+                let (tree_f0, off_f0) = lookup_aspx_huff_tree(get_aspx_hcb(
+                    data_type,
+                    quant_mode,
+                    stereo_mode,
+                    AspxHcbType::F0,
+                ));
+                out.push(tree_f0.decode_fast(fbr)? as i32 - off_f0);
+            }
+            if num_sbg >= 2 {
+                let (tree_df, off_df) = lookup_aspx_huff_tree(get_aspx_hcb(
+                    data_type,
+                    quant_mode,
+                    stereo_mode,
+                    AspxHcbType::Df,
+                ));
+                for _ in 1..num_sbg {
+                    out.push(tree_df.decode_fast(fbr)? as i32 - off_df);
+                }
+            }
+        } else {
+            let (tree_dt, off_dt) = lookup_aspx_huff_tree(get_aspx_hcb(
+                data_type,
+                quant_mode,
+                stereo_mode,
+                AspxHcbType::Dt,
+            ));
+            for _ in 0..num_sbg {
+                out.push(tree_dt.decode_fast(fbr)? as i32 - off_dt);
+            }
+        }
+        Ok(AspxHuffEnv {
+            values: out,
+            direction_time: direction,
+        })
+    }) {
+        return res;
+    }
     let mut out = Vec::with_capacity(num_sbg as usize);
     if !direction {
-        // FREQ — F0 for index 0, DF for the rest.
-        let hcb_f0 = lookup_aspx_hcb(get_aspx_hcb(
-            data_type,
-            quant_mode,
-            stereo_mode,
-            AspxHcbType::F0,
-        ));
         if num_sbg >= 1 {
-            out.push(hcb_f0.decode_delta(br)?);
+            let (tree_f0, off_f0) = lookup_aspx_huff_tree(get_aspx_hcb(
+                data_type,
+                quant_mode,
+                stereo_mode,
+                AspxHcbType::F0,
+            ));
+            out.push(tree_f0.decode(br)? as i32 - off_f0);
         }
         if num_sbg >= 2 {
-            let hcb_df = lookup_aspx_hcb(get_aspx_hcb(
+            let (tree_df, off_df) = lookup_aspx_huff_tree(get_aspx_hcb(
                 data_type,
                 quant_mode,
                 stereo_mode,
                 AspxHcbType::Df,
             ));
             for _ in 1..num_sbg {
-                out.push(hcb_df.decode_delta(br)?);
+                out.push(tree_df.decode(br)? as i32 - off_df);
             }
         }
     } else {
-        // TIME — all-DT.
-        let hcb_dt = lookup_aspx_hcb(get_aspx_hcb(
+        let (tree_dt, off_dt) = lookup_aspx_huff_tree(get_aspx_hcb(
             data_type,
             quant_mode,
             stereo_mode,
             AspxHcbType::Dt,
         ));
         for _ in 0..num_sbg {
-            out.push(hcb_dt.decode_delta(br)?);
+            out.push(tree_dt.decode(br)? as i32 - off_dt);
         }
     }
     Ok(AspxHuffEnv {
@@ -3025,16 +3180,36 @@ pub fn delta_decode_noise(
 /// Dequantize signal envelope scale factors per ETSI TS 103 190-1
 /// §5.7.6.3.5 Pseudocode 82 (non-balance path). `a = 2` for Fine /
 /// 1.5 dB, `a = 1` for Coarse / 3 dB. `num_qmf_subbands = 64`.
+#[inline]
+fn pow2_i32_f32(exp: i32) -> f32 {
+    if (-126..=127).contains(&exp) {
+        f32::from_bits(((127 + exp) as u32) << 23)
+    } else {
+        2_f32.powi(exp)
+    }
+}
+
+#[inline]
+fn sig_scf_from_q(q: i32, qmode_env: AspxQuantStep, n_subbands: f32) -> f32 {
+    match qmode_env {
+        AspxQuantStep::Fine => {
+            let base = pow2_i32_f32(q >> 1);
+            if (q & 1) != 0 {
+                n_subbands * base * core::f32::consts::SQRT_2
+            } else {
+                n_subbands * base
+            }
+        }
+        AspxQuantStep::Coarse => n_subbands * pow2_i32_f32(q),
+    }
+}
+
 pub fn dequantize_sig_scf(
     qscf: &[Vec<i32>],
     qmode_env: AspxQuantStep,
     delta_dir: &[bool],
     num_qmf_subbands: u32,
 ) -> Vec<Vec<f32>> {
-    let a: f32 = match qmode_env {
-        AspxQuantStep::Fine => 2.0,
-        AspxQuantStep::Coarse => 1.0,
-    };
     let n_subbands = num_qmf_subbands as f32;
     let num_sbg = qscf.len();
     if num_sbg == 0 {
@@ -3044,8 +3219,7 @@ pub fn dequantize_sig_scf(
     let mut scf: Vec<Vec<f32>> = vec![vec![0.0_f32; num_env]; num_sbg];
     for atsg in 0..num_env {
         for sbg in 0..num_sbg {
-            let q = qscf[sbg][atsg] as f32;
-            scf[sbg][atsg] = n_subbands * 2_f32.powf(q / a);
+            scf[sbg][atsg] = sig_scf_from_q(qscf[sbg][atsg], qmode_env, n_subbands);
         }
         if num_sbg >= 2
             && !delta_dir.get(atsg).copied().unwrap_or(false)
@@ -3058,8 +3232,6 @@ pub fn dequantize_sig_scf(
     scf
 }
 
-/// Dequantize noise envelope scale factors per ETSI TS 103 190-1
-/// §5.7.6.3.5 Pseudocode 83: `scf_noise_sbg = 2^(6 - qscf_noise_sbg)`.
 pub fn dequantize_noise_scf(qscf: &[Vec<i32>]) -> Vec<Vec<f32>> {
     const NOISE_FLOOR_OFFSET: i32 = 6;
     let num_sbg = qscf.len();
@@ -3070,8 +3242,7 @@ pub fn dequantize_noise_scf(qscf: &[Vec<i32>]) -> Vec<Vec<f32>> {
     let mut scf: Vec<Vec<f32>> = vec![vec![0.0_f32; num_env]; num_sbg];
     for atsg in 0..num_env {
         for sbg in 0..num_sbg {
-            let q = qscf[sbg][atsg];
-            scf[sbg][atsg] = 2_f32.powi(NOISE_FLOOR_OFFSET - q);
+            scf[sbg][atsg] = pow2_i32_f32(NOISE_FLOOR_OFFSET - qscf[sbg][atsg]);
         }
     }
     scf
@@ -3319,43 +3490,51 @@ pub fn estimate_envelope_energy(
         if ts_span <= 0.0 {
             continue;
         }
-        let mut sbg = 0_usize;
-        #[allow(clippy::needless_range_loop)] // ETSI TS 103 190-1 §5.7.6.4.2.1 est[sb][atsg]
-        for sb in 0..(num_sb_aspx as usize) {
-            while sbg + 1 < sbg_sig.len().saturating_sub(1) && (sb as u32 + sbx) >= sbg_sig[sbg + 1]
-            {
-                sbg += 1;
-            }
-            let mut est_sig: f64 = 0.0;
-            for ts in tsa..tsz {
-                let ts = ts as usize;
-                if aspx_interpolation {
-                    let sb_abs = sb + sbx as usize;
-                    if sb_abs < q_high.len() && ts < q_high[sb_abs].len() {
-                        let (re, im) = q_high[sb_abs][ts];
+        let tsa_u = tsa as usize;
+        let tsz_u = tsz as usize;
+        let inv_ts = 1.0 / (ts_span as f64);
+        if aspx_interpolation {
+            for sb in 0..(num_sb_aspx as usize) {
+                let sb_abs = sb + sbx as usize;
+                let mut est_sig = 0.0_f64;
+                if sb_abs < q_high.len() {
+                    let row = &q_high[sb_abs];
+                    let hi = tsz_u.min(row.len());
+                    for &(re, im) in &row[tsa_u.min(hi)..hi] {
                         est_sig += (re as f64) * (re as f64) + (im as f64) * (im as f64);
                     }
-                } else {
+                }
+                est[sb][atsg] = (est_sig * inv_ts) as f32;
+            }
+        } else {
+            let mut sbg = 0_usize;
+            let mut cached_sbg = usize::MAX;
+            let mut cached_val = 0.0_f32;
+            for sb in 0..(num_sb_aspx as usize) {
+                while sbg + 1 < sbg_sig.len().saturating_sub(1)
+                    && (sb as u32 + sbx) >= sbg_sig[sbg + 1]
+                {
+                    sbg += 1;
+                }
+                if sbg != cached_sbg {
                     let j_lo = sbg_sig[sbg] as usize;
-                    let j_hi = sbg_sig[sbg + 1] as usize;
-                    for j in j_lo..j_hi {
-                        if j < q_high.len() && ts < q_high[j].len() {
-                            let (re, im) = q_high[j][ts];
+                    let j_hi = (sbg_sig[sbg + 1] as usize).min(q_high.len());
+                    let mut est_sig = 0.0_f64;
+                    for row in q_high.iter().take(j_hi).skip(j_lo) {
+                        let hi = tsz_u.min(row.len());
+                        for &(re, im) in &row[tsa_u.min(hi)..hi] {
                             est_sig += (re as f64) * (re as f64) + (im as f64) * (im as f64);
                         }
                     }
+                    let band_span = (sbg_sig[sbg + 1] - sbg_sig[sbg]) as f64;
+                    if band_span > 0.0 {
+                        est_sig /= band_span;
+                    }
+                    cached_val = (est_sig * inv_ts) as f32;
+                    cached_sbg = sbg;
                 }
+                est[sb][atsg] = cached_val;
             }
-            if aspx_interpolation {
-                est_sig /= ts_span as f64;
-            } else {
-                let band_span = (sbg_sig[sbg + 1] - sbg_sig[sbg]) as f64;
-                if band_span > 0.0 {
-                    est_sig /= band_span;
-                }
-                est_sig /= ts_span as f64;
-            }
-            est[sb][atsg] = est_sig as f32;
         }
     }
     est
@@ -3679,22 +3858,23 @@ pub fn apply_envelope_gains(
     if num_atsg == 0 {
         return;
     }
-    for atsg in 0..num_atsg {
-        let tsa = (atsg_sig[atsg] * num_ts_in_ats) as usize;
-        let tsz = (atsg_sig[atsg + 1] * num_ts_in_ats) as usize;
-        for sb in 0..(num_sb_aspx as usize) {
-            let sb_abs = sb + sbx as usize;
-            if sb_abs >= q.len() {
-                break;
+    let sbx_u = sbx as usize;
+    let max_sb = (num_sb_aspx as usize).min(q.len().saturating_sub(sbx_u));
+    for sb in 0..max_sb {
+        let row = &mut q[sbx_u + sb];
+        let row_len = row.len();
+        let gain_row = sig_gain_sb.get(sb);
+        for atsg in 0..num_atsg {
+            let tsa = (atsg_sig[atsg] * num_ts_in_ats) as usize;
+            let ts_hi = ((atsg_sig[atsg + 1] * num_ts_in_ats) as usize).min(row_len);
+            if tsa >= ts_hi {
+                continue;
             }
-            let g = sig_gain_sb
-                .get(sb)
-                .and_then(|row| row.get(atsg))
+            let g = gain_row
+                .and_then(|r| r.get(atsg))
                 .copied()
                 .unwrap_or(0.0);
-            let row = &mut q[sb_abs];
-            let ts_hi = tsz.min(row.len());
-            for slot in row[tsa..ts_hi].iter_mut() {
+            for slot in &mut row[tsa..ts_hi] {
                 slot.0 *= g;
                 slot.1 *= g;
             }
@@ -4011,36 +4191,28 @@ pub fn inject_noise_and_tone(
     // Pseudocode 94 — sine_lev_sb / noise_lev_sb.
     let (sine_lev_sb, noise_lev_sb) =
         derive_sine_noise_levels(&adjuster.scf_sig_sb, &adjuster.scf_noise_sb, &sine_idx_sb);
-    // Pseudocode 102 — noise generator.
-    let qmf_noise = crate::aspx_noise::generate_qmf_noise(
+    crate::aspx_noise::inject_qmf_noise_inplace(
+        q,
         &noise_lev_sb,
         &adjuster.atsg_sig,
         atsg_noise,
         adjuster.num_ts_in_ats,
         NUM_QMF_SUBBANDS,
         tables.sbx,
+        tables.sbz,
         tables.num_sb_aspx,
         &mut state.noise,
     );
-    // Pseudocode 104 — tone generator.
-    let qmf_sine = crate::aspx_tone::generate_qmf_sine(
+    crate::aspx_tone::inject_qmf_sine_inplace(
+        q,
         &sine_lev_sb,
         &adjuster.atsg_sig,
         adjuster.num_ts_in_ats,
         NUM_QMF_SUBBANDS,
         tables.sbx,
+        tables.sbz,
         tables.num_sb_aspx,
         &mut state.tone,
-    );
-    // Pseudocodes 107 + 108 — add noise + tone into the HF matrix.
-    crate::aspx_tone::hf_assemble(
-        q,
-        &qmf_noise,
-        &qmf_sine,
-        &adjuster.atsg_sig,
-        adjuster.num_ts_in_ats,
-        tables.sbx,
-        tables.sbz,
     );
     // Advance persistent state for the next interval.
     state.sine_idx_sb_prev = Some(sine_idx_sb);
@@ -4134,41 +4306,545 @@ pub fn inject_noise_and_tone_with_limiter(
         tables.sbx,
         tables.num_sb_aspx,
     );
-    // Pseudocode 102 — noise generator using noise_lev_sb_adj.
-    let qmf_noise = crate::aspx_noise::generate_qmf_noise(
+    crate::aspx_noise::inject_qmf_noise_inplace(
+        q,
         &limited.noise_lev_sb_adj,
         &adjuster.atsg_sig,
         atsg_noise,
         adjuster.num_ts_in_ats,
         NUM_QMF_SUBBANDS,
         tables.sbx,
+        tables.sbz,
         tables.num_sb_aspx,
         &mut state.noise,
     );
-    // Pseudocode 104 — tone generator using sine_lev_sb_adj.
-    let qmf_sine = crate::aspx_tone::generate_qmf_sine(
+    crate::aspx_tone::inject_qmf_sine_inplace(
+        q,
         &limited.sine_lev_sb_adj,
         &adjuster.atsg_sig,
         adjuster.num_ts_in_ats,
         NUM_QMF_SUBBANDS,
         tables.sbx,
+        tables.sbz,
         tables.num_sb_aspx,
         &mut state.tone,
     );
-    // Pseudocodes 107 + 108 — add noise + tone into the HF matrix.
-    crate::aspx_tone::hf_assemble(
-        q,
-        &qmf_noise,
-        &qmf_sine,
-        &adjuster.atsg_sig,
-        adjuster.num_ts_in_ats,
-        tables.sbx,
-        tables.sbz,
-    );
-    // Advance persistent state for the next interval.
     state.sine_idx_sb_prev = Some(sine_idx_sb);
     state.tsg_ptr_prev = aspx_tsg_ptr;
     state.num_atsg_sig_prev = num_atsg_sig;
+}
+
+#[derive(Default)]
+struct AspxEnvScratch {
+    high2low: Vec<usize>,
+    low2high: Vec<usize>,
+    prev_expanded: Vec<i32>,
+    row_native: Vec<i32>,
+    qscf_sig: Vec<Vec<i32>>,
+    qscf_noise: Vec<Vec<i32>>,
+    scf_sig_sbg: Vec<Vec<f32>>,
+    scf_noise_sbg: Vec<Vec<f32>>,
+    est_sig_sb: Vec<Vec<f32>>,
+    scf_sig_sb: Vec<Vec<f32>>,
+    scf_noise_sb: Vec<Vec<f32>>,
+    sig_gain_sb: Vec<Vec<f32>>,
+    sine_idx_sb: Vec<Vec<u8>>,
+    sine_lev_sb: Vec<Vec<f32>>,
+    noise_lev_sb: Vec<Vec<f32>>,
+}
+
+thread_local! {
+    static ASPX_ENV_SCRATCH: std::cell::RefCell<AspxEnvScratch> =
+        std::cell::RefCell::new(AspxEnvScratch::default());
+}
+
+#[inline]
+fn prep_mat_zero<T: Copy>(mat: &mut Vec<Vec<T>>, rows: usize, cols: usize, zero: T) {
+    if mat.len() < rows {
+        mat.resize_with(rows, Vec::new);
+    }
+    for row in mat.iter_mut().take(rows) {
+        row.clear();
+        row.resize(cols, zero);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_envelope_and_inject_inplace(
+    q: &mut [Vec<(f32, f32)>],
+    tables: &AspxFrequencyTables,
+    patches: &AspxPatchTables,
+    cfg: &AspxConfig,
+    frm: &AspxFraming,
+    atsg_sig: &[u32],
+    atsg_noise: &[u32],
+    num_ts_in_ats: u32,
+    precomputed_scf: Option<&AspxDecodedScf>,
+    sig_deltas: Option<&[AspxHuffEnv]>,
+    noise_deltas: Option<&[AspxHuffEnv]>,
+    qmode_env: Option<AspxQuantStep>,
+    delta_dir: Option<&AspxDeltaDir>,
+    add_harmonic: Option<&[bool]>,
+    state: &mut AspxChannelExtState,
+) -> bool {
+    let use_pre = match precomputed_scf {
+        Some(pscf) => {
+            let n_env = pscf.scf_sig_sbg.first().map(|row| row.len()).unwrap_or(0);
+            if n_env as u32 == frm.num_env {
+                Some(pscf)
+            } else {
+                return false;
+            }
+        }
+        None => None,
+    };
+    let delta_inputs = if use_pre.is_none() {
+        match (sig_deltas, noise_deltas, qmode_env, delta_dir) {
+            (Some(sig), Some(noise), Some(qm), Some(dd)) if sig.len() as u32 == frm.num_env => {
+                Some((sig, noise, qm, dd))
+            }
+            _ => return false,
+        }
+    } else {
+        None
+    };
+
+    let num_atsg_sig = atsg_sig.len().saturating_sub(1);
+    let num_sb = tables.num_sb_aspx as usize;
+    let sbx = tables.sbx;
+    let sbx_u = sbx as usize;
+    let sbg_sig = &tables.sbg_sig_highres;
+    let sbg_noise = &tables.sbg_noise;
+    let num_sbg_sig = sbg_sig.len().saturating_sub(1);
+    let num_sbg_low = tables.sbg_sig_lowres.len().saturating_sub(1);
+    let num_sbg_noise = sbg_noise.len().saturating_sub(1);
+
+    ASPX_ENV_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let sc = &mut *guard;
+
+        if let Some((sig, noise, qm, dd)) = delta_inputs {
+            let num_env = sig.len();
+            prep_mat_zero(&mut sc.qscf_sig, num_sbg_sig, num_env, 0i32);
+            if num_sbg_sig > 0 {
+                sc.high2low.clear();
+                sc.high2low.resize(num_sbg_sig, 0);
+                sc.low2high.clear();
+                sc.low2high.resize(num_sbg_low, 0);
+                let mut sbg_low = 0usize;
+                for sbg in 0..num_sbg_sig {
+                    if sbg_low + 1 < tables.sbg_sig_lowres.len()
+                        && tables.sbg_sig_lowres[sbg_low + 1] == sbg_sig[sbg]
+                    {
+                        sbg_low += 1;
+                        if sbg_low < sc.low2high.len() {
+                            sc.low2high[sbg_low] = sbg;
+                        }
+                    }
+                    sc.high2low[sbg] = sbg_low.min(num_sbg_low.saturating_sub(1));
+                }
+
+                sc.prev_expanded.clear();
+                match (state.env_prev.qmode_prev, qm) {
+                    (Some(AspxQuantStep::Fine), AspxQuantStep::Coarse) => {
+                        sc.prev_expanded
+                            .extend(state.env_prev.qscf_sig_last.iter().map(|&v| v >> 1));
+                    }
+                    (Some(AspxQuantStep::Coarse), AspxQuantStep::Fine) => {
+                        sc.prev_expanded
+                            .extend(state.env_prev.qscf_sig_last.iter().map(|&v| v << 1));
+                    }
+                    _ => {
+                        sc.prev_expanded
+                            .extend_from_slice(&state.env_prev.qscf_sig_last);
+                    }
+                }
+
+                for (atsg, env) in sig.iter().enumerate() {
+                    let cur_high = frm.freq_res.get(atsg).copied().unwrap_or(true);
+                    let n_cur = if cur_high {
+                        num_sbg_sig
+                    } else {
+                        num_sbg_low.max(1)
+                    };
+                    sc.row_native.clear();
+                    sc.row_native.resize(n_cur, 0i32);
+                    if env.direction_time {
+                        for sbg in 0..n_cur {
+                            let ref_idx = if cur_high {
+                                sbg
+                            } else {
+                                sc.low2high.get(sbg).copied().unwrap_or(0)
+                            };
+                            let prev = sc.prev_expanded.get(ref_idx).copied().unwrap_or(0);
+                            let d = env.values.get(sbg).copied().unwrap_or(0);
+                            sc.row_native[sbg] = prev + d;
+                        }
+                    } else {
+                        let mut acc = 0i32;
+                        for sbg in 0..n_cur {
+                            acc += env.values.get(sbg).copied().unwrap_or(0);
+                            sc.row_native[sbg] = acc;
+                        }
+                    }
+                    sc.prev_expanded.clear();
+                    if cur_high {
+                        sc.prev_expanded.extend_from_slice(&sc.row_native);
+                    } else {
+                        for h in 0..num_sbg_sig {
+                            let v = sc.row_native.get(sc.high2low[h]).copied().unwrap_or(0);
+                            sc.prev_expanded.push(v);
+                        }
+                    }
+                    for h in 0..num_sbg_sig {
+                        sc.qscf_sig[h][atsg] = sc.prev_expanded[h];
+                    }
+                }
+            }
+
+            let num_noise_env = noise.len();
+            prep_mat_zero(&mut sc.qscf_noise, num_sbg_noise, num_noise_env, 0i32);
+            for (atsg, env) in noise.iter().enumerate() {
+                if env.direction_time {
+                    for sbg in 0..num_sbg_noise {
+                        let prev = if atsg == 0 {
+                            state.env_prev.qscf_noise_last.get(sbg).copied().unwrap_or(0)
+                        } else {
+                            sc.qscf_noise[sbg][atsg - 1]
+                        };
+                        let d = env.values.get(sbg).copied().unwrap_or(0);
+                        sc.qscf_noise[sbg][atsg] = prev + d;
+                    }
+                } else {
+                    let mut acc = 0i32;
+                    for sbg in 0..num_sbg_noise {
+                        acc += env.values.get(sbg).copied().unwrap_or(0);
+                        sc.qscf_noise[sbg][atsg] = acc;
+                    }
+                }
+            }
+
+            if !sig.is_empty() {
+                state.env_prev.qscf_sig_last.clear();
+                for sbg in 0..num_sbg_sig {
+                    state
+                        .env_prev
+                        .qscf_sig_last
+                        .push(sc.qscf_sig[sbg].last().copied().unwrap_or(0));
+                }
+                state.env_prev.qmode_prev = Some(qm);
+            }
+            if !noise.is_empty() {
+                state.env_prev.qscf_noise_last.clear();
+                for sbg in 0..num_sbg_noise {
+                    state
+                        .env_prev
+                        .qscf_noise_last
+                        .push(sc.qscf_noise[sbg].last().copied().unwrap_or(0));
+                }
+            }
+
+            prep_mat_zero(&mut sc.scf_sig_sbg, num_sbg_sig, num_env, 0.0f32);
+            for atsg in 0..num_env {
+                for sbg in 0..num_sbg_sig {
+                    sc.scf_sig_sbg[sbg][atsg] = sig_scf_from_q(sc.qscf_sig[sbg][atsg], qm, 64.0);
+                }
+                if num_sbg_sig >= 2
+                    && !dd.sig_delta_dir.get(atsg).copied().unwrap_or(false)
+                    && sc.qscf_sig[0][atsg] == 0
+                    && sc.scf_sig_sbg[1][atsg] < 0.0
+                {
+                    sc.scf_sig_sbg[0][atsg] = sc.scf_sig_sbg[1][atsg];
+                }
+            }
+
+            prep_mat_zero(&mut sc.scf_noise_sbg, num_sbg_noise, num_noise_env, 0.0f32);
+            for atsg in 0..num_noise_env {
+                for sbg in 0..num_sbg_noise {
+                    sc.scf_noise_sbg[sbg][atsg] = pow2_i32_f32(6 - sc.qscf_noise[sbg][atsg]);
+                }
+            }
+        }
+
+        let (scf_sig_sbg_slice, scf_noise_sbg_slice): (&[Vec<f32>], &[Vec<f32>]) =
+            if let Some(pscf) = use_pre {
+                (&pscf.scf_sig_sbg, &pscf.scf_noise_sbg)
+            } else {
+                (
+                    &sc.scf_sig_sbg[..num_sbg_sig],
+                    &sc.scf_noise_sbg[..num_sbg_noise],
+                )
+            };
+
+        prep_mat_zero(&mut sc.est_sig_sb, num_sb, num_atsg_sig, 0.0f32);
+        if num_atsg_sig > 0 && sbg_sig.len() >= 2 {
+            for atsg in 0..num_atsg_sig {
+                let tsa = atsg_sig[atsg] * num_ts_in_ats;
+                let tsz = atsg_sig[atsg + 1] * num_ts_in_ats;
+                let ts_span = tsz.saturating_sub(tsa) as f32;
+                if ts_span <= 0.0 {
+                    continue;
+                }
+                let tsa_u = tsa as usize;
+                let tsz_u = tsz as usize;
+                let inv_ts = 1.0 / (ts_span as f64);
+                if cfg.interpolation {
+                    for sb in 0..num_sb {
+                        let sb_abs = sb + sbx_u;
+                        let mut est_sig = 0.0_f64;
+                        if sb_abs < q.len() {
+                            let row = &q[sb_abs];
+                            let hi = tsz_u.min(row.len());
+                            for &(re, im) in &row[tsa_u.min(hi)..hi] {
+                                est_sig += (re as f64) * (re as f64) + (im as f64) * (im as f64);
+                            }
+                        }
+                        sc.est_sig_sb[sb][atsg] = (est_sig * inv_ts) as f32;
+                    }
+                } else {
+                    let mut sbg = 0usize;
+                    let mut cached_sbg = usize::MAX;
+                    let mut cached_val = 0.0_f32;
+                    for sb in 0..num_sb {
+                        while sbg + 1 < num_sbg_sig && (sb as u32 + sbx) >= sbg_sig[sbg + 1] {
+                            sbg += 1;
+                        }
+                        if sbg != cached_sbg {
+                            let j_lo = sbg_sig[sbg] as usize;
+                            let j_hi = (sbg_sig[sbg + 1] as usize).min(q.len());
+                            let mut est_sig = 0.0_f64;
+                            for row in q.iter().take(j_hi).skip(j_lo) {
+                                let hi = tsz_u.min(row.len());
+                                for &(re, im) in &row[tsa_u.min(hi)..hi] {
+                                    est_sig +=
+                                        (re as f64) * (re as f64) + (im as f64) * (im as f64);
+                                }
+                            }
+                            let band_span = (sbg_sig[sbg + 1] - sbg_sig[sbg]) as f64;
+                            if band_span > 0.0 {
+                                est_sig /= band_span;
+                            }
+                            cached_val = (est_sig * inv_ts) as f32;
+                            cached_sbg = sbg;
+                        }
+                        sc.est_sig_sb[sb][atsg] = cached_val;
+                    }
+                }
+            }
+        }
+
+        prep_mat_zero(&mut sc.scf_sig_sb, num_sb, num_atsg_sig, 0.0f32);
+        prep_mat_zero(&mut sc.scf_noise_sb, num_sb, num_atsg_sig, 0.0f32);
+        let mut atsg_noise_idx = 0usize;
+        for atsg in 0..num_atsg_sig {
+            for sbg in 0..num_sbg_sig {
+                let lo = sbg_sig[sbg].saturating_sub(sbx) as usize;
+                let hi = (sbg_sig[sbg + 1].saturating_sub(sbx) as usize).min(num_sb);
+                let val = scf_sig_sbg_slice
+                    .get(sbg)
+                    .and_then(|row| row.get(atsg))
+                    .copied()
+                    .unwrap_or(0.0);
+                for sb in lo..hi {
+                    sc.scf_sig_sb[sb][atsg] = val;
+                }
+            }
+            if atsg_noise_idx + 1 < atsg_noise.len().saturating_sub(1)
+                && atsg_sig.get(atsg).copied().unwrap_or(0)
+                    == atsg_noise
+                        .get(atsg_noise_idx + 1)
+                        .copied()
+                        .unwrap_or(u32::MAX)
+            {
+                atsg_noise_idx += 1;
+            }
+            for sbg in 0..num_sbg_noise {
+                let lo = sbg_noise[sbg].saturating_sub(sbx) as usize;
+                let hi = (sbg_noise[sbg + 1].saturating_sub(sbx) as usize).min(num_sb);
+                let val = scf_noise_sbg_slice
+                    .get(sbg)
+                    .and_then(|row| row.get(atsg_noise_idx))
+                    .copied()
+                    .unwrap_or(0.0);
+                for sb in lo..hi {
+                    sc.scf_noise_sb[sb][atsg] = val;
+                }
+            }
+        }
+
+        prep_mat_zero(&mut sc.sig_gain_sb, num_sb, num_atsg_sig, 0.0f32);
+        for sb in 0..num_sb {
+            for atsg in 0..num_atsg_sig {
+                let denom = (1.0 + sc.est_sig_sb[sb][atsg]) * (1.0 + sc.scf_noise_sb[sb][atsg]);
+                let ratio = if denom > 0.0 {
+                    sc.scf_sig_sb[sb][atsg] / denom
+                } else {
+                    0.0
+                };
+                sc.sig_gain_sb[sb][atsg] = ratio.max(0.0).sqrt();
+            }
+        }
+
+        if num_atsg_sig == 0 {
+            return;
+        }
+
+        let default_ah = [false; 32];
+        let ah: &[bool] = match add_harmonic {
+            Some(s) if s.len() == num_sbg_sig => s,
+            _ => &default_ah[..num_sbg_sig.min(default_ah.len())],
+        };
+        let aspx_tsg_ptr = frm.tsg_ptr.map(|p| p as u32).unwrap_or(0);
+
+        prep_mat_zero(&mut sc.sine_idx_sb, num_sb, num_atsg_sig, 0u8);
+        let p_sine_at_end_is_0 =
+            state.sine_idx_sb_prev.is_some() && state.tsg_ptr_prev == state.num_atsg_sig_prev;
+        let prev_mat = state.sine_idx_sb_prev.as_deref();
+        let prev_last_col = state.num_atsg_sig_prev.checked_sub(1).map(|v| v as usize);
+        if num_sbg_sig > 0 {
+            for atsg in 0..num_atsg_sig {
+                let past_ptr = (atsg as u32) >= aspx_tsg_ptr || p_sine_at_end_is_0;
+                for sbg in 0..num_sbg_sig {
+                    if !ah.get(sbg).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let sba = sbg_sig[sbg].saturating_sub(sbx) as usize;
+                    let sbz_local = sbg_sig[sbg + 1].saturating_sub(sbx) as usize;
+                    if sba >= num_sb {
+                        continue;
+                    }
+                    let sb_mid = (sba + sbz_local) / 2;
+                    if sb_mid >= sbz_local.min(num_sb) {
+                        continue;
+                    }
+                    let prev_was_set = match (prev_mat, prev_last_col) {
+                        (Some(m), Some(col)) => {
+                            m.get(sb_mid).and_then(|r| r.get(col)).copied().unwrap_or(0) != 0
+                        }
+                        _ => false,
+                    };
+                    if past_ptr || prev_was_set {
+                        sc.sine_idx_sb[sb_mid][atsg] = 1;
+                    }
+                }
+            }
+        }
+
+        prep_mat_zero(&mut sc.sine_lev_sb, num_sb, num_atsg_sig, 0.0f32);
+        prep_mat_zero(&mut sc.noise_lev_sb, num_sb, num_atsg_sig, 0.0f32);
+        for sb in 0..num_sb {
+            for atsg in 0..num_atsg_sig {
+                let sig = sc.scf_sig_sb[sb][atsg];
+                let noise = sc.scf_noise_sb[sb][atsg];
+                let sidx = sc.sine_idx_sb[sb][atsg] as f32;
+                let denom = 1.0 + noise;
+                let sig_noise_fact = if denom > 0.0 { sig / denom } else { 0.0 };
+                sc.sine_lev_sb[sb][atsg] = (sig_noise_fact * sidx).max(0.0).sqrt();
+                sc.noise_lev_sb[sb][atsg] = (sig_noise_fact * noise).max(0.0).sqrt();
+            }
+        }
+
+        const NUM_QMF_SUBBANDS: u32 = crate::qmf::NUM_QMF_SUBBANDS as u32;
+        if matches!(frm.int_class, AspxIntClass::FixFix) && cfg.limiter {
+            let sbg_lim =
+                crate::aspx_limiter::derive_sbg_lim(&tables.sbg_sig_lowres, &patches.sbg_patches);
+            let p_sine_at_end = if p_sine_at_end_is_0 {
+                Some(state.num_atsg_sig_prev)
+            } else {
+                None
+            };
+            let limited = crate::aspx_limiter::run(
+                &sc.est_sig_sb[..num_sb],
+                &sc.scf_sig_sb[..num_sb],
+                &sc.sig_gain_sb[..num_sb],
+                &sc.sine_lev_sb[..num_sb],
+                &sc.noise_lev_sb[..num_sb],
+                &sbg_lim,
+                sbx,
+                tables.num_sb_aspx,
+                aspx_tsg_ptr,
+                p_sine_at_end,
+            );
+            apply_envelope_gains(
+                q,
+                &limited.sig_gain_sb_adj,
+                atsg_sig,
+                num_ts_in_ats,
+                sbx,
+                tables.num_sb_aspx,
+            );
+            crate::aspx_noise::inject_qmf_noise_inplace(
+                q,
+                &limited.noise_lev_sb_adj,
+                atsg_sig,
+                atsg_noise,
+                num_ts_in_ats,
+                NUM_QMF_SUBBANDS,
+                sbx,
+                tables.sbz,
+                tables.num_sb_aspx,
+                &mut state.noise,
+            );
+            crate::aspx_tone::inject_qmf_sine_inplace(
+                q,
+                &limited.sine_lev_sb_adj,
+                atsg_sig,
+                num_ts_in_ats,
+                NUM_QMF_SUBBANDS,
+                sbx,
+                tables.sbz,
+                tables.num_sb_aspx,
+                &mut state.tone,
+            );
+        } else {
+            apply_envelope_gains(
+                q,
+                &sc.sig_gain_sb[..num_sb],
+                atsg_sig,
+                num_ts_in_ats,
+                sbx,
+                tables.num_sb_aspx,
+            );
+            crate::aspx_noise::inject_qmf_noise_inplace(
+                q,
+                &sc.noise_lev_sb[..num_sb],
+                atsg_sig,
+                atsg_noise,
+                num_ts_in_ats,
+                NUM_QMF_SUBBANDS,
+                sbx,
+                tables.sbz,
+                tables.num_sb_aspx,
+                &mut state.noise,
+            );
+            crate::aspx_tone::inject_qmf_sine_inplace(
+                q,
+                &sc.sine_lev_sb[..num_sb],
+                atsg_sig,
+                num_ts_in_ats,
+                NUM_QMF_SUBBANDS,
+                sbx,
+                tables.sbz,
+                tables.num_sb_aspx,
+                &mut state.tone,
+            );
+        }
+
+        let dst_prev = state.sine_idx_sb_prev.get_or_insert_with(Vec::new);
+        if dst_prev.len() < num_sb {
+            dst_prev.resize_with(num_sb, Vec::new);
+        } else {
+            dst_prev.truncate(num_sb);
+        }
+        for sb in 0..num_sb {
+            let row = &mut dst_prev[sb];
+            row.clear();
+            row.extend_from_slice(&sc.sine_idx_sb[sb]);
+        }
+        state.tsg_ptr_prev = aspx_tsg_ptr;
+        state.num_atsg_sig_prev = num_atsg_sig as u32;
+    });
+    true
 }
 
 #[cfg(test)]

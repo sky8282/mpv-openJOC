@@ -225,6 +225,7 @@ pub static QWIN: [f32; NUM_QMF_WIN_COEF] = [
 /// caller is responsible for maintaining `qmf_filt` across slots —
 /// this function is a pure single-slot transform.
 struct QmfFftTables {
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     inv_tw: [(f32, f32); 64],
     s2_w1_re: [f32; 4],
     s2_w1_im: [f32; 4],
@@ -238,9 +239,16 @@ struct QmfFftTables {
     s3_w2_im: [f32; 16],
     s3_w3_re: [f32; 16],
     s3_w3_im: [f32; 16],
-    half_step: [(f32, f32); 64],
-    ana_post: [(f32, f32); 64],
-    syn_demod: [(f32, f32); 64],
+    half_re: [f32; 64],
+    half_im: [f32; 64],
+    ana_even_re: [f32; 32],
+    ana_even_im: [f32; 32],
+    ana_odd_re: [f32; 32],
+    ana_odd_im: [f32; 32],
+    syn_even_re: [f32; 32],
+    syn_even_im: [f32; 32],
+    syn_odd_re: [f32; 32],
+    syn_odd_im: [f32; 32],
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -278,21 +286,39 @@ fn qmf_fft_tables() -> &'static QmfFftTables {
             (s3_w2_re[k], s3_w2_im[k]) = inv_tw[k * 2];
             (s3_w3_re[k], s3_w3_im[k]) = inv_tw[k * 3];
         }
-        let mut half_step = [(0.0f32, 0.0f32); 64];
-        for (n, slot) in half_step.iter_mut().enumerate() {
+        let mut half_re = [0.0f32; 64];
+        let mut half_im = [0.0f32; 64];
+        for n in 0..64 {
             let a = (PI / 128.0) * (n as f64);
             let (s, c) = a.sin_cos();
-            *slot = (c as f32, s as f32);
+            half_re[n] = c as f32;
+            half_im[n] = s as f32;
         }
-        let mut ana_post = [(0.0f32, 0.0f32); 64];
-        let mut syn_demod = [(0.0f32, 0.0f32); 64];
+        let mut ana_even_re = [0.0f32; 32];
+        let mut ana_even_im = [0.0f32; 32];
+        let mut ana_odd_re = [0.0f32; 32];
+        let mut ana_odd_im = [0.0f32; 32];
+        let mut syn_even_re = [0.0f32; 32];
+        let mut syn_even_im = [0.0f32; 32];
+        let mut syn_odd_re = [0.0f32; 32];
+        let mut syn_odd_im = [0.0f32; 32];
         let inv64 = 1.0 / 64.0;
-        for sb in 0..64 {
-            let s = sb as f64 + 0.5;
-            let (sa, ca) = (-(PI / 128.0) * s).sin_cos();
-            ana_post[sb] = (ca as f32, sa as f32);
-            let (ss, cs) = (-(255.0 * PI / 128.0) * s).sin_cos();
-            syn_demod[sb] = ((cs * inv64) as f32, (ss * inv64) as f32);
+        for k in 0..32 {
+            let s0 = (2 * k) as f64 + 0.5;
+            let (sa0, ca0) = (-(PI / 128.0) * s0).sin_cos();
+            ana_even_re[k] = ca0 as f32;
+            ana_even_im[k] = sa0 as f32;
+            let (ss0, cs0) = (-(255.0 * PI / 128.0) * s0).sin_cos();
+            syn_even_re[k] = (cs0 * inv64) as f32;
+            syn_even_im[k] = (ss0 * inv64) as f32;
+
+            let s1 = (2 * k + 1) as f64 + 0.5;
+            let (sa1, ca1) = (-(PI / 128.0) * s1).sin_cos();
+            ana_odd_re[k] = ca1 as f32;
+            ana_odd_im[k] = sa1 as f32;
+            let (ss1, cs1) = (-(255.0 * PI / 128.0) * s1).sin_cos();
+            syn_odd_re[k] = (cs1 * inv64) as f32;
+            syn_odd_im[k] = (ss1 * inv64) as f32;
         }
         QmfFftTables {
             inv_tw,
@@ -308,9 +334,16 @@ fn qmf_fft_tables() -> &'static QmfFftTables {
             s3_w2_im,
             s3_w3_re,
             s3_w3_im,
-            half_step,
-            ana_post,
-            syn_demod,
+            half_re,
+            half_im,
+            ana_even_re,
+            ana_even_im,
+            ana_odd_re,
+            ana_odd_im,
+            syn_even_re,
+            syn_even_im,
+            syn_odd_re,
+            syn_odd_im,
         }
     })
 }
@@ -655,6 +688,7 @@ fn fft64_inv_radix4(
     }
 }
 
+#[inline]
 fn qmf_analysis_from_u_soa(
     u_lo: &[f32; 64],
     u_hi: &[f32; 64],
@@ -664,8 +698,30 @@ fn qmf_analysis_from_u_soa(
     let tables = qmf_fft_tables();
     let mut in_re = [0.0f32; 64];
     let mut in_im = [0.0f32; 64];
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+        let lp = u_lo.as_ptr();
+        let hp = u_hi.as_ptr();
+        let cp = tables.half_re.as_ptr();
+        let sp = tables.half_im.as_ptr();
+        let irp = in_re.as_mut_ptr();
+        let iip = in_im.as_mut_ptr();
+        let mut n = 0usize;
+        while n < 64 {
+            let a = vld1q_f32(lp.add(n));
+            let b = vld1q_f32(hp.add(n));
+            let c = vld1q_f32(cp.add(n));
+            let s = vld1q_f32(sp.add(n));
+            vst1q_f32(irp.add(n), vfmsq_f32(vmulq_f32(a, c), b, s));
+            vst1q_f32(iip.add(n), vfmaq_f32(vmulq_f32(a, s), b, c));
+            n += 4;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for n in 0..64 {
-        let (c, s) = tables.half_step[n];
+        let (c, s) = (tables.half_re[n], tables.half_im[n]);
         let a = u_lo[n];
         let b = u_hi[n];
         in_re[n] = a * c - b * s;
@@ -674,20 +730,60 @@ fn qmf_analysis_from_u_soa(
     let mut re = [0.0f32; 64];
     let mut im = [0.0f32; 64];
     fft64_inv_radix4(&in_re, &in_im, &mut re, &mut im, tables);
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{
+            float32x4x2_t, vextq_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vrev64q_f32,
+            vst2q_f32,
+        };
+        let rp = re.as_ptr();
+        let ip = im.as_ptr();
+        let orp = out_re.as_mut_ptr();
+        let oip = out_im.as_mut_ptr();
+        let p_ec = tables.ana_even_re.as_ptr();
+        let p_es = tables.ana_even_im.as_ptr();
+        let p_oc = tables.ana_odd_re.as_ptr();
+        let p_os = tables.ana_odd_im.as_ptr();
+        let mut k = 0usize;
+        while k < 32 {
+            let r0 = vld1q_f32(rp.add(k));
+            let i0 = vld1q_f32(ip.add(k));
+            let pc0 = vld1q_f32(p_ec.add(k));
+            let ps0 = vld1q_f32(p_es.add(k));
+            let ev_re = vfmsq_f32(vmulq_f32(r0, pc0), i0, ps0);
+            let ev_im = vfmaq_f32(vmulq_f32(r0, ps0), i0, pc0);
+
+            let r1_sw = vrev64q_f32(vld1q_f32(rp.add(60 - k)));
+            let r1 = vextq_f32::<2>(r1_sw, r1_sw);
+            let i1_sw = vrev64q_f32(vld1q_f32(ip.add(60 - k)));
+            let rev_im = vextq_f32::<2>(i1_sw, i1_sw);
+            let pc1 = vld1q_f32(p_oc.add(k));
+            let ps1 = vld1q_f32(p_os.add(k));
+            let od_re = vfmaq_f32(vmulq_f32(r1, pc1), rev_im, ps1);
+            let od_im = vfmsq_f32(vmulq_f32(r1, ps1), rev_im, pc1);
+
+            vst2q_f32(orp.add(2 * k), float32x4x2_t(ev_re, od_re));
+            vst2q_f32(oip.add(2 * k), float32x4x2_t(ev_im, od_im));
+            k += 4;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for k in 0..32 {
         let sb0 = 2 * k;
-        let (pc0, ps0) = tables.ana_post[sb0];
+        let (pc0, ps0) = (tables.ana_even_re[k], tables.ana_even_im[k]);
         let (r0, i0) = (re[k], im[k]);
         out_re[sb0] = r0 * pc0 - i0 * ps0;
         out_im[sb0] = r0 * ps0 + i0 * pc0;
         let sb1 = sb0 + 1;
-        let (pc1, ps1) = tables.ana_post[sb1];
+        let (pc1, ps1) = (tables.ana_odd_re[k], tables.ana_odd_im[k]);
         let (r1, i1) = (re[63 - k], -im[63 - k]);
         out_re[sb1] = r1 * pc1 - i1 * ps1;
         out_im[sb1] = r1 * ps1 + i1 * pc1;
     }
 }
 
+#[inline]
 fn qmf_synthesis_modulate_soa(
     q_re: &[f32; NUM_QMF_SUBBANDS],
     q_im: &[f32; NUM_QMF_SUBBANDS],
@@ -697,14 +793,50 @@ fn qmf_synthesis_modulate_soa(
     let tables = qmf_fft_tables();
     let mut in_re = [0.0f32; 64];
     let mut in_im = [0.0f32; 64];
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{
+            vextq_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vld2q_f32, vmulq_f32, vnegq_f32,
+            vrev64q_f32, vst1q_f32,
+        };
+        let qrp = q_re.as_ptr();
+        let qip = q_im.as_ptr();
+        let irp = in_re.as_mut_ptr();
+        let iip = in_im.as_mut_ptr();
+        let p_ec = tables.syn_even_re.as_ptr();
+        let p_es = tables.syn_even_im.as_ptr();
+        let p_oc = tables.syn_odd_re.as_ptr();
+        let p_os = tables.syn_odd_im.as_ptr();
+        let mut k = 0usize;
+        while k < 32 {
+            let qrv = vld2q_f32(qrp.add(2 * k));
+            let qiv = vld2q_f32(qip.add(2 * k));
+            let d0c = vld1q_f32(p_ec.add(k));
+            let d0s = vld1q_f32(p_es.add(k));
+            vst1q_f32(irp.add(k), vfmsq_f32(vmulq_f32(qrv.0, d0c), qiv.0, d0s));
+            vst1q_f32(iip.add(k), vfmaq_f32(vmulq_f32(qrv.0, d0s), qiv.0, d0c));
+
+            let d1c = vld1q_f32(p_oc.add(k));
+            let d1s = vld1q_f32(p_os.add(k));
+            let tre = vfmsq_f32(vmulq_f32(qrv.1, d1c), qiv.1, d1s);
+            let tim = vnegq_f32(vfmaq_f32(vmulq_f32(qrv.1, d1s), qiv.1, d1c));
+            let tre_sw = vrev64q_f32(tre);
+            let tim_sw = vrev64q_f32(tim);
+            vst1q_f32(irp.add(60 - k), vextq_f32::<2>(tre_sw, tre_sw));
+            vst1q_f32(iip.add(60 - k), vextq_f32::<2>(tim_sw, tim_sw));
+            k += 4;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for k in 0..32 {
         let sb0 = 2 * k;
-        let (d0c, d0s) = tables.syn_demod[sb0];
+        let (d0c, d0s) = (tables.syn_even_re[k], tables.syn_even_im[k]);
         let (qr0, qi0) = (q_re[sb0], q_im[sb0]);
         in_re[k] = qr0 * d0c - qi0 * d0s;
         in_im[k] = qr0 * d0s + qi0 * d0c;
         let sb1 = sb0 + 1;
-        let (d1c, d1s) = tables.syn_demod[sb1];
+        let (d1c, d1s) = (tables.syn_odd_re[k], tables.syn_odd_im[k]);
         let (qr1, qi1) = (q_re[sb1], q_im[sb1]);
         in_re[63 - k] = qr1 * d1c - qi1 * d1s;
         in_im[63 - k] = -(qr1 * d1s + qi1 * d1c);
@@ -712,8 +844,30 @@ fn qmf_synthesis_modulate_soa(
     let mut re = [0.0f32; 64];
     let mut im = [0.0f32; 64];
     fft64_inv_radix4(&in_re, &in_im, &mut re, &mut im, tables);
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        use std::arch::aarch64::{vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vnegq_f32, vst1q_f32};
+        let rp = re.as_ptr();
+        let ip = im.as_ptr();
+        let cp = tables.half_re.as_ptr();
+        let sp = tables.half_im.as_ptr();
+        let lp = out_lo.as_mut_ptr();
+        let hp = out_hi.as_mut_ptr();
+        let mut n = 0usize;
+        while n < 64 {
+            let r = vld1q_f32(rp.add(n));
+            let i = vld1q_f32(ip.add(n));
+            let c = vld1q_f32(cp.add(n));
+            let s = vld1q_f32(sp.add(n));
+            vst1q_f32(lp.add(n), vfmsq_f32(vmulq_f32(r, c), i, s));
+            vst1q_f32(hp.add(n), vnegq_f32(vfmaq_f32(vmulq_f32(r, s), i, c)));
+            n += 4;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for n in 0..64 {
-        let (c, s) = tables.half_step[n];
+        let (c, s) = (tables.half_re[n], tables.half_im[n]);
         let (r, i) = (re[n], im[n]);
         out_lo[n] = r * c - i * s;
         out_hi[n] = -(r * s + i * c);
@@ -813,6 +967,20 @@ impl QmfAnalysisBank {
         let i0 = if self.head == 0 { 9 } else { self.head - 1 };
         self.head = i0;
         let dst = &mut self.ring[i0];
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        unsafe {
+            use std::arch::aarch64::{vextq_f32, vld1q_f32, vrev64q_f32, vst1q_f32};
+            let sp = pcm.as_ptr();
+            let dp = dst.as_mut_ptr();
+            let mut sb = 0usize;
+            while sb < 64 {
+                let sw = vrev64q_f32(vld1q_f32(sp.add(60 - sb)));
+                vst1q_f32(dp.add(sb), vextq_f32::<2>(sw, sw));
+                sb += 4;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for sb in 0..NUM_QMF_SUBBANDS {
             dst[sb] = pcm[63 - sb];
         }
@@ -837,6 +1005,34 @@ impl QmfAnalysisBank {
         let r9 = &self.ring[i9];
         let mut u_lo = [0.0f32; 64];
         let mut u_hi = [0.0f32; 64];
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        unsafe {
+            use std::arch::aarch64::{vaddq_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+            let w = QWIN.as_ptr();
+            let lp = u_lo.as_mut_ptr();
+            let hp = u_hi.as_mut_ptr();
+            let (p0, p2, p4, p6, p8) = (r0.as_ptr(), r2.as_ptr(), r4.as_ptr(), r6.as_ptr(), r8.as_ptr());
+            let (p1, p3, p5, p7, p9) = (r1.as_ptr(), r3.as_ptr(), r5.as_ptr(), r7.as_ptr(), r9.as_ptr());
+            let mut m = 0usize;
+            while m < 64 {
+                let mut a0 = vmulq_f32(vld1q_f32(p0.add(m)), vld1q_f32(w.add(m)));
+                let mut a1 = vmulq_f32(vld1q_f32(p2.add(m)), vld1q_f32(w.add(128 + m)));
+                a0 = vfmaq_f32(a0, vld1q_f32(p4.add(m)), vld1q_f32(w.add(256 + m)));
+                a1 = vfmaq_f32(a1, vld1q_f32(p6.add(m)), vld1q_f32(w.add(384 + m)));
+                a0 = vfmaq_f32(a0, vld1q_f32(p8.add(m)), vld1q_f32(w.add(512 + m)));
+                vst1q_f32(lp.add(m), vaddq_f32(a0, a1));
+
+                let mut b0 = vmulq_f32(vld1q_f32(p1.add(m)), vld1q_f32(w.add(64 + m)));
+                let mut b1 = vmulq_f32(vld1q_f32(p3.add(m)), vld1q_f32(w.add(192 + m)));
+                b0 = vfmaq_f32(b0, vld1q_f32(p5.add(m)), vld1q_f32(w.add(320 + m)));
+                b1 = vfmaq_f32(b1, vld1q_f32(p7.add(m)), vld1q_f32(w.add(448 + m)));
+                b0 = vfmaq_f32(b0, vld1q_f32(p9.add(m)), vld1q_f32(w.add(576 + m)));
+                vst1q_f32(hp.add(m), vaddq_f32(b0, b1));
+                m += 4;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for m in 0..64 {
             u_lo[m] = r0[m] * QWIN[m]
                 + r2[m] * QWIN[128 + m]
@@ -932,6 +1128,31 @@ impl QmfSynthesisBank {
         let r8 = &self.ring_lo[i8];
         let r9 = &self.ring_hi[i9];
         let mut pcm = [0.0f32; NUM_QMF_SUBBANDS];
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        unsafe {
+            use std::arch::aarch64::{vaddq_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+            let w = QWIN.as_ptr();
+            let op = pcm.as_mut_ptr();
+            let (p0, p1, p2, p3, p4) = (r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr(), r4.as_ptr());
+            let (p5, p6, p7, p8, p9) = (r5.as_ptr(), r6.as_ptr(), r7.as_ptr(), r8.as_ptr(), r9.as_ptr());
+            let mut sb = 0usize;
+            while sb < 64 {
+                let mut a0 = vmulq_f32(vld1q_f32(p0.add(sb)), vld1q_f32(w.add(sb)));
+                let mut a1 = vmulq_f32(vld1q_f32(p1.add(sb)), vld1q_f32(w.add(64 + sb)));
+                a0 = vfmaq_f32(a0, vld1q_f32(p2.add(sb)), vld1q_f32(w.add(128 + sb)));
+                a1 = vfmaq_f32(a1, vld1q_f32(p3.add(sb)), vld1q_f32(w.add(192 + sb)));
+                a0 = vfmaq_f32(a0, vld1q_f32(p4.add(sb)), vld1q_f32(w.add(256 + sb)));
+                a1 = vfmaq_f32(a1, vld1q_f32(p5.add(sb)), vld1q_f32(w.add(320 + sb)));
+                a0 = vfmaq_f32(a0, vld1q_f32(p6.add(sb)), vld1q_f32(w.add(384 + sb)));
+                a1 = vfmaq_f32(a1, vld1q_f32(p7.add(sb)), vld1q_f32(w.add(448 + sb)));
+                a0 = vfmaq_f32(a0, vld1q_f32(p8.add(sb)), vld1q_f32(w.add(512 + sb)));
+                a1 = vfmaq_f32(a1, vld1q_f32(p9.add(sb)), vld1q_f32(w.add(576 + sb)));
+                vst1q_f32(op.add(sb), vaddq_f32(a0, a1));
+                sb += 4;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for sb in 0..NUM_QMF_SUBBANDS {
             pcm[sb] = r0[sb] * QWIN[sb]
                 + r1[sb] * QWIN[64 + sb]

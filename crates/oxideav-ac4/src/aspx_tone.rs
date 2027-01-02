@@ -47,21 +47,21 @@ pub struct QmfSine {
 /// State carried across A-SPX intervals for the tone generator.
 #[derive(Debug, Clone, Default)]
 pub struct ToneGenState {
-    /// `sine_idx_prev[sb][ts]` — per Pseudocode 105, the last
-    /// `sine_idx` from the previous A-SPX interval. `None` on the
-    /// first frame (`first_frame == 1` in Pseudocode 105).
     pub prev: Option<Vec<Vec<u32>>>,
+    last_range: (usize, usize, usize, usize),
 }
 
 impl ToneGenState {
-    /// Construct a fresh state (first-frame, `first_frame == 1`).
     pub fn new() -> Self {
-        Self { prev: None }
+        Self {
+            prev: None,
+            last_range: (0, 0, 0, 0),
+        }
     }
 
-    /// Reset the state to the `first_frame == 1` initial condition.
     pub fn reset(&mut self) {
         self.prev = None;
+        self.last_range = (0, 0, 0, 0);
     }
 }
 
@@ -168,6 +168,12 @@ pub fn generate_qmf_sine(
         }
     }
     state.prev = Some(last_indices.clone());
+    state.last_range = (
+        sbx as usize,
+        (sbx + num_sb_aspx).min(num_qmf_subbands) as usize,
+        ts_start as usize,
+        ts_end as usize,
+    );
     QmfSine {
         qmf_sine,
         last_indices,
@@ -200,6 +206,104 @@ pub fn add_qmf_sine(
         for ts in ts_start..hi {
             dst[ts].0 += src[ts].0;
             dst[ts].1 += src[ts].1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inject_qmf_sine_inplace(
+    y: &mut [Vec<(f32, f32)>],
+    sine_lev_sb_adj: &[Vec<f32>],
+    atsg_sig: &[u32],
+    num_ts_in_ats: u32,
+    num_qmf_subbands: u32,
+    sbx: u32,
+    sbz: u32,
+    num_sb_aspx: u32,
+    state: &mut ToneGenState,
+) {
+    let num_atsg_sig = atsg_sig.len().saturating_sub(1);
+    if num_atsg_sig == 0 || num_sb_aspx == 0 {
+        return;
+    }
+    let ts_start = atsg_sig[0].saturating_mul(num_ts_in_ats);
+    let ts_end = atsg_sig[num_atsg_sig].saturating_mul(num_ts_in_ats);
+    let ts_total = ts_end as usize;
+    let n_qmf = num_qmf_subbands as usize;
+    let sbx_u = sbx as usize;
+    let sb_end = (sbx_u + num_sb_aspx as usize).min(n_qmf);
+    let ts_start_u = ts_start as usize;
+
+    let mat = match state.prev.as_mut() {
+        Some(mat) => {
+            let (old_sbx, old_sb_end, old_ts_s, old_ts_e) = if state.last_range == (0, 0, 0, 0) {
+                (0, mat.len(), 0, ts_total)
+            } else {
+                state.last_range
+            };
+            if mat.len() != n_qmf {
+                *mat = (0..n_qmf).map(|_| vec![0u32; ts_total]).collect();
+            } else {
+                for row in mat.iter_mut() {
+                    if row.len() != ts_total {
+                        row.resize(ts_total, 0);
+                    }
+                }
+                if (old_sbx, old_sb_end, old_ts_s, old_ts_e) != (sbx_u, sb_end, ts_start_u, ts_total)
+                {
+                    let clr_hi = old_sb_end.min(n_qmf);
+                    for (sb, row) in mat.iter_mut().enumerate().take(clr_hi).skip(old_sbx) {
+                        if sb < sbx_u || sb >= sb_end {
+                            let lo = old_ts_s.min(ts_total);
+                            let hi = old_ts_e.min(ts_total);
+                            if lo < hi {
+                                row[lo..hi].fill(0);
+                            }
+                        } else {
+                            let lo = old_ts_s.min(ts_start_u).min(ts_total);
+                            let hi = old_ts_e.min(ts_start_u).min(ts_total);
+                            if lo < hi {
+                                row[lo..hi].fill(0);
+                            }
+                        }
+                    }
+                }
+            }
+            mat
+        }
+        None => state
+            .prev
+            .insert((0..n_qmf).map(|_| vec![0u32; ts_total]).collect()),
+    };
+    state.last_range = (sbx_u, sb_end, ts_start_u, ts_total);
+
+    let atsg_sig0_qmf = atsg_sig[0].saturating_mul(num_ts_in_ats);
+    let mut atsg: usize = 0;
+    let add_sb_end = (sbz as usize).min(y.len()).min(n_qmf);
+    for ts in ts_start..ts_end {
+        while atsg + 1 < num_atsg_sig && ts >= atsg_sig[atsg + 1].saturating_mul(num_ts_in_ats) {
+            atsg += 1;
+        }
+        let ts_u = ts as usize;
+        for sb in 0..(sb_end - sbx_u) {
+            let sb_abs = sb + sbx_u;
+            let prev = mat[sb_abs][ts_u];
+            let idx = sine_idx(ts, atsg_sig0_qmf, Some(prev));
+            mat[sb_abs][ts_u] = idx;
+            if sb_abs < add_sb_end && ts_u < y[sb_abs].len() {
+                let lev = sine_lev_sb_adj
+                    .get(sb)
+                    .and_then(|row| row.get(atsg))
+                    .copied()
+                    .unwrap_or(0.0);
+                if lev != 0.0 {
+                    let (st_re, st_im) = SINE_TABLE[idx as usize];
+                    let sign = if (sb_abs & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+                    let dst = &mut y[sb_abs][ts_u];
+                    dst.0 += lev * st_re;
+                    dst.1 += lev * sign * st_im;
+                }
+            }
         }
     }
 }

@@ -795,6 +795,8 @@ pub struct AjocSubstreamDecoder {
     dmx_de_coeff: Vec<Vec<f64>>,
     h_m_prev: Vec<Vec<f64>>,
     imdct_scratch: Vec<f32>,
+    imdct_out: Vec<f32>,
+    pcm_dmx_bufs: Vec<Vec<f32>>,
     x_re: Vec<[f32; crate::qmf::NUM_QMF_SUBBANDS]>,
     x_im: Vec<[f32; crate::qmf::NUM_QMF_SUBBANDS]>,
     z_re: Vec<[f32; crate::qmf::NUM_QMF_SUBBANDS]>,
@@ -829,6 +831,8 @@ impl AjocSubstreamDecoder {
             dmx_de_coeff: Vec::new(),
             h_m_prev: Vec::new(),
             imdct_scratch: Vec::new(),
+            imdct_out: Vec::new(),
+            pcm_dmx_bufs: Vec::new(),
             x_re: Vec::new(),
             x_im: Vec::new(),
             z_re: Vec::new(),
@@ -875,13 +879,14 @@ impl AjocSubstreamDecoder {
         Some((dlg_idx, (max_gain as f32 + 1.0) * 3.0))
     }
 
-    fn imdct_channel_f32(
+    fn imdct_channel_f32_into(
         &mut self,
         ch: usize,
         scaled: &[f32],
         n: usize,
         ti: Option<&crate::asf::AsfTransformInfo>,
-    ) -> Vec<f32> {
+        out: &mut Vec<f32>,
+    ) {
         if self.prev_transform_length != n as u32 {
             self.overlap.clear();
             self.prev_transform_length = n as u32;
@@ -889,35 +894,38 @@ impl AjocSubstreamDecoder {
         while self.overlap.len() <= ch {
             self.overlap.push(crate::mdct::BlockOverlap::new());
         }
-        let mut out = Vec::with_capacity(n);
+        out.clear();
+        out.reserve(n);
         if let Some(blocks) = ti
             .and_then(|t| t.windows(n as u32))
             .filter(|b| b.len() > 1 && b.iter().sum::<usize>() == n)
         {
             let mut pos = 0usize;
             for &len in &blocks {
-                self.imdct_scratch.clear();
-                self.imdct_scratch.resize(len, 0.0f32);
-                if pos < scaled.len() {
-                    let copy = (scaled.len() - pos).min(len);
-                    self.imdct_scratch[..copy].copy_from_slice(&scaled[pos..pos + copy]);
+                if pos + len <= scaled.len() {
+                    crate::mdct::imdct_into(&scaled[pos..pos + len], &mut self.imdct_out);
+                } else {
+                    self.imdct_scratch.clear();
+                    self.imdct_scratch.resize(len, 0.0f32);
+                    if pos < scaled.len() {
+                        let copy = (scaled.len() - pos).min(len);
+                        self.imdct_scratch[..copy].copy_from_slice(&scaled[pos..pos + copy]);
+                    }
+                    crate::mdct::imdct_into(&self.imdct_scratch, &mut self.imdct_out);
                 }
                 pos += len;
-                let y = crate::mdct::imdct(&self.imdct_scratch);
-                self.overlap[ch].block(&y, n, &mut out);
+                self.overlap[ch].block(&self.imdct_out, n, out);
             }
-        } else if scaled.len() == n {
-            let y = crate::mdct::imdct(scaled);
-            self.overlap[ch].block(&y, n, &mut out);
+        } else if scaled.len() >= n {
+            crate::mdct::imdct_into(&scaled[..n], &mut self.imdct_out);
+            self.overlap[ch].block(&self.imdct_out, n, out);
         } else {
             self.imdct_scratch.clear();
             self.imdct_scratch.resize(n, 0.0f32);
-            let copy = scaled.len().min(n);
-            self.imdct_scratch[..copy].copy_from_slice(&scaled[..copy]);
-            let y = crate::mdct::imdct(&self.imdct_scratch);
-            self.overlap[ch].block(&y, n, &mut out);
+            self.imdct_scratch[..scaled.len()].copy_from_slice(scaled);
+            crate::mdct::imdct_into(&self.imdct_scratch, &mut self.imdct_out);
+            self.overlap[ch].block(&self.imdct_out, n, out);
         }
-        out
     }
 
     /// Decode one parsed `audio_data_ajoc()` frame to reconstructed
@@ -946,17 +954,25 @@ impl AjocSubstreamDecoder {
         let num_sb = crate::qmf::NUM_QMF_SUBBANDS;
         let num_ts = n / num_sb;
         let x_len = self.num_dmx * num_ts;
-        self.x_re.clear();
-        self.x_re
-            .resize(x_len, [0.0f32; crate::qmf::NUM_QMF_SUBBANDS]);
-        self.x_im.clear();
-        self.x_im
-            .resize(x_len, [0.0f32; crate::qmf::NUM_QMF_SUBBANDS]);
+        if self.x_re.len() != x_len {
+            self.x_re
+                .resize(x_len, [0.0f32; crate::qmf::NUM_QMF_SUBBANDS]);
+        }
+        if self.x_im.len() != x_len {
+            self.x_im
+                .resize(x_len, [0.0f32; crate::qmf::NUM_QMF_SUBBANDS]);
+        }
         let inv_scale = 1.0f32 / crate::aspx::ASPX_QMF_PCM_SCALE;
         for (ch, slot) in ext.into_iter().enumerate() {
             let xr_ch = &mut self.x_re[ch * num_ts..(ch + 1) * num_ts];
             let xi_ch = &mut self.x_im[ch * num_ts..(ch + 1) * num_ts];
             if let Some((q, _, _)) = slot {
+                if q.len() < num_sb {
+                    for ts in 0..num_ts {
+                        xr_ch[ts] = [0.0f32; crate::qmf::NUM_QMF_SUBBANDS];
+                        xi_ch[ts] = [0.0f32; crate::qmf::NUM_QMF_SUBBANDS];
+                    }
+                }
                 for (sb, row) in q.iter().enumerate().take(num_sb) {
                     let lim = num_ts.min(row.len());
                     for ts in 0..lim {
@@ -964,7 +980,12 @@ impl AjocSubstreamDecoder {
                         xr_ch[ts][sb] = re * inv_scale;
                         xi_ch[ts][sb] = im * inv_scale;
                     }
+                    for ts in lim..num_ts {
+                        xr_ch[ts][sb] = 0.0;
+                        xi_ch[ts][sb] = 0.0;
+                    }
                 }
+                crate::decoder::recycle_qmf_matrix(q);
                 continue;
             }
             let ana = &mut self.analysis[ch];
@@ -973,6 +994,7 @@ impl AjocSubstreamDecoder {
                 ana.process_slot_soa(pcm_slot, &mut xr_ch[ts], &mut xi_ch[ts]);
             }
         }
+        self.pcm_dmx_bufs = pcm_dmx;
         let frame = &ajoc.ajoc_frame;
         let geom = crate::ajoc::AjocGeometry {
             num_dmx: self.num_dmx,
@@ -1038,7 +1060,7 @@ impl AjocSubstreamDecoder {
         frame_len_base: u32,
     ) -> Result<AjocObjectPcm> {
         let n = frame_len_base as usize;
-        let (lfe_pcm, pcm_dmx, ext) = self.decode_dmx_stage(ajoc, frame_len_base)?;
+        let (lfe_pcm, mut pcm_dmx, ext) = self.decode_dmx_stage(ajoc, frame_len_base)?;
         let num_sb = crate::qmf::NUM_QMF_SUBBANDS;
         let num_ts = n / num_sb;
         while self.core_synthesis.len() < self.num_dmx {
@@ -1055,7 +1077,7 @@ impl AjocSubstreamDecoder {
             let de_gain = 10f64.powf(self.de_gain_db.min(gmax) as f64 / 20.0) - 1.0;
             let mut x = vec![vec![vec![(0.0f64, 0.0f64); self.num_dmx]; num_sb]; num_ts];
             let inv64 = inv_scale as f64;
-            for (ch, slot) in ext.iter().enumerate() {
+            for (ch, slot) in ext.into_iter().enumerate() {
                 if let Some((q, _, _)) = slot {
                     for (ts, x_ts) in x.iter_mut().enumerate().take(num_ts) {
                         for (sb, row) in q.iter().enumerate().take(num_sb) {
@@ -1063,6 +1085,7 @@ impl AjocSubstreamDecoder {
                             x_ts[sb][ch] = (re as f64 * inv64, im as f64 * inv64);
                         }
                     }
+                    crate::decoder::recycle_qmf_matrix(q);
                 } else {
                     let slots = self.analysis[ch].process_block(&pcm_dmx[ch]);
                     for (ts, slot) in slots.iter().take(num_ts).enumerate() {
@@ -1072,6 +1095,7 @@ impl AjocSubstreamDecoder {
                     }
                 }
             }
+            self.pcm_dmx_bufs = pcm_dmx;
             let frame = &ajoc.ajoc_frame;
             let geom = crate::ajoc::AjocGeometry {
                 num_dmx: self.num_dmx,
@@ -1120,31 +1144,32 @@ impl AjocSubstreamDecoder {
             return Ok((out, lfe_pcm));
         }
         let mut out = Vec::with_capacity(self.num_dmx);
+        let mut q_re = [0.0f32; crate::qmf::NUM_QMF_SUBBANDS];
+        let mut q_im = [0.0f32; crate::qmf::NUM_QMF_SUBBANDS];
         for (ch, slot) in ext.into_iter().enumerate() {
             match slot {
                 Some((q, _, _)) => {
-                    // Extended channel: synthesise the post-extension
-                    // (post-companding) matrix back to PCM.
                     let mut pcm = Vec::with_capacity(num_ts * num_sb);
                     for ts in 0..num_ts {
-                        let mut col = [(0.0f32, 0.0f32); crate::qmf::NUM_QMF_SUBBANDS];
-                        for (sb, s) in col.iter_mut().enumerate() {
-                            *s = q
+                        for sb in 0..num_sb {
+                            let (re, im) = q
                                 .get(sb)
                                 .and_then(|row| row.get(ts))
                                 .copied()
                                 .unwrap_or((0.0, 0.0));
+                            q_re[sb] = re;
+                            q_im[sb] = im;
                         }
-                        let row = self.core_synthesis[ch].process_slot(&col);
+                        let row = self.core_synthesis[ch].process_slot_soa(&q_re, &q_im);
                         pcm.extend(row.iter().map(|&v| v * inv_scale));
                     }
+                    crate::decoder::recycle_qmf_matrix(q);
                     out.push(pcm);
                 }
-                // SIMPLE-coded channel: the IMDCT output IS the
-                // downmix signal (no filterbank round-trip needed).
-                None => out.push(pcm_dmx[ch].clone()),
+                None => out.push(std::mem::take(&mut pcm_dmx[ch])),
             }
         }
+        self.pcm_dmx_bufs = pcm_dmx;
         Ok((out, lfe_pcm))
     }
 
@@ -1259,16 +1284,21 @@ impl AjocSubstreamDecoder {
                     .is_some_and(|ti| ti.transform_length_0 as usize == n) =>
             {
                 let slot = self.num_dmx;
-                Some(self.imdct_channel_f32(slot, spec, n, None))
+                let mut buf = Vec::new();
+                self.imdct_channel_f32_into(slot, spec, n, None, &mut buf);
+                Some(buf)
             }
             _ => None,
         };
-        let mut pcm_dmx: Vec<Vec<f32>> = Vec::with_capacity(self.num_dmx);
+        let mut pcm_dmx = std::mem::take(&mut self.pcm_dmx_bufs);
+        pcm_dmx.resize_with(self.num_dmx, Vec::new);
         for (ch, spec) in spectra.iter().enumerate() {
             let spec = spec
                 .ok_or_else(|| Error::unsupported("ac4: undecodable downmix channel body"))?;
             let ti = dmx_tis.get(ch).and_then(|t| t.as_ref());
-            pcm_dmx.push(self.imdct_channel_f32(ch, spec, n, ti));
+            let mut buf = std::mem::take(&mut pcm_dmx[ch]);
+            self.imdct_channel_f32_into(ch, spec, n, ti, &mut buf);
+            pcm_dmx[ch] = buf;
         }
         // 2. For the A-SPX downmix form each channel is
         // bandwidth-extended in the QMF domain from its captured
@@ -1467,6 +1497,8 @@ impl AjocSubstreamDecoder {
         br.align_to_byte();
         let audio_start = br.byte_position();
         let sticky = self.sticky_aspx;
+        let br_id = &br as *const BitReader<'_> as usize;
+        let _fast_scope = crate::huffman::FastBitScope::new(br_id, substream_bytes);
         let ajoc = match parse_audio_data_ajoc_inner(
             &mut br,
             params,

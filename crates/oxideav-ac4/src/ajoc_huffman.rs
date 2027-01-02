@@ -209,6 +209,38 @@ pub fn ajoc_huff_data(
     quant_select: AjocQuantMode,
     b_dfonly: bool,
 ) -> Result<(AjocDiffType, Vec<i32>)> {
+    if let Some(res) = crate::huffman::with_fast_reader(br, |fbr| {
+        let diff_type = if b_dfonly {
+            AjocDiffType::Freq
+        } else {
+            AjocDiffType::from_bit(fbr.read_bit()?)
+        };
+        let mut a_huff_data = Vec::with_capacity(data_bands);
+        match diff_type {
+            AjocDiffType::Freq => {
+                if data_bands > 0 {
+                    let (tree_f0, _) = ajoc_huff_tree(data_type, quant_select, AjocHcbType::F0);
+                    a_huff_data.push(tree_f0.decode_fast(fbr)? as i32);
+                    if data_bands > 1 {
+                        let (tree_df, off_df) =
+                            ajoc_huff_tree(data_type, quant_select, AjocHcbType::Df);
+                        for _ in 1..data_bands {
+                            a_huff_data.push(tree_df.decode_fast(fbr)? as i32 - off_df);
+                        }
+                    }
+                }
+            }
+            AjocDiffType::Time => {
+                let (tree_dt, off_dt) = ajoc_huff_tree(data_type, quant_select, AjocHcbType::Dt);
+                for _ in 0..data_bands {
+                    a_huff_data.push(tree_dt.decode_fast(fbr)? as i32 - off_dt);
+                }
+            }
+        }
+        Ok((diff_type, a_huff_data))
+    }) {
+        return res;
+    }
     let diff_type = if b_dfonly {
         AjocDiffType::Freq
     } else {

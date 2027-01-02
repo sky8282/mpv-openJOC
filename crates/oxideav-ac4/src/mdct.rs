@@ -101,10 +101,11 @@ pub fn kbd_window(n: u32) -> Vec<f32> {
 struct MdctTables {
     xcos: Vec<f64>,
     xsin: Vec<f64>,
-    xcos_post: Vec<f64>,
-    xsin_post: Vec<f64>,
+    xcos_f32: Vec<f32>,
+    xsin_f32: Vec<f32>,
+    xcos_post_f32: Vec<f32>,
+    xsin_post_f32: Vec<f32>,
     plan: std::rc::Rc<crate::fft::FftPlan>,
-    window: std::rc::Rc<Vec<f32>>,
 }
 
 #[derive(Default)]
@@ -113,6 +114,9 @@ struct MdctScratch {
     im: Vec<f64>,
     fold: Vec<f64>,
     fft: crate::fft::FftScratch,
+    re_f32: Vec<f32>,
+    im_f32: Vec<f32>,
+    fft_f32: crate::fft::FftScratchF32,
 }
 
 #[derive(Default)]
@@ -145,8 +149,10 @@ fn tables(big_n: usize) -> std::rc::Rc<MdctTables> {
                 let half = big_n / 2;
                 let mut xcos = Vec::with_capacity(half);
                 let mut xsin = Vec::with_capacity(half);
-                let mut xcos_post = Vec::with_capacity(half);
-                let mut xsin_post = Vec::with_capacity(half);
+                let mut xcos_f32 = Vec::with_capacity(half);
+                let mut xsin_f32 = Vec::with_capacity(half);
+                let mut xcos_post_f32 = Vec::with_capacity(half);
+                let mut xsin_post_f32 = Vec::with_capacity(half);
                 for k in 0..half {
                     let a = 2.0 * std::f64::consts::PI * (8 * k + 1) as f64 / (16.0 * fp_n);
                     let (s, c) = a.sin_cos();
@@ -154,16 +160,19 @@ fn tables(big_n: usize) -> std::rc::Rc<MdctTables> {
                     let xs = -s;
                     xcos.push(xc);
                     xsin.push(xs);
-                    xcos_post.push(xc * inv_n);
-                    xsin_post.push(xs * inv_n);
+                    xcos_f32.push(xc as f32);
+                    xsin_f32.push(xs as f32);
+                    xcos_post_f32.push((xc * inv_n) as f32);
+                    xsin_post_f32.push((xs * inv_n) as f32);
                 }
                 std::rc::Rc::new(MdctTables {
                     xcos,
                     xsin,
-                    xcos_post,
-                    xsin_post,
+                    xcos_f32,
+                    xsin_f32,
+                    xcos_post_f32,
+                    xsin_post_f32,
                     plan: crate::fft::plan(half),
-                    window: std::rc::Rc::new(kbd_window(big_n as u32)),
                 })
             })
             .clone();
@@ -284,32 +293,79 @@ pub fn imdct_into(x: &[f32], out: &mut Vec<f32>) {
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let sc = &mut *guard;
-        if sc.re.len() != half_n {
-            sc.re.resize(half_n, 0.0);
-            sc.im.resize(half_n, 0.0);
+        if sc.re_f32.len() != half_n {
+            sc.re_f32.resize(half_n, 0.0);
+            sc.im_f32.resize(half_n, 0.0);
         }
-        let xcos = t.xcos.as_slice();
-        let xsin = t.xsin.as_slice();
-        for k in 0..half_n {
+        let xcos = t.xcos_f32.as_slice();
+        let xsin = t.xsin_f32.as_slice();
+        let mut k = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        unsafe {
+            use std::arch::aarch64::{
+                vextq_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vld2q_f32, vmulq_f32, vrev64q_f32,
+                vst1q_f32,
+            };
+            let xp = x.as_ptr();
+            let xcp = xcos.as_ptr();
+            let xsp = xsin.as_ptr();
+            let rp = sc.re_f32.as_mut_ptr();
+            let ip = sc.im_f32.as_mut_ptr();
+            while k + 4 <= half_n {
+                let b = vld2q_f32(xp.add(2 * k)).0;
+                let a_fwd = vld2q_f32(xp.add(big_n - 2 * k - 8)).1;
+                let a_swp = vrev64q_f32(a_fwd);
+                let a = vextq_f32::<2>(a_swp, a_swp);
+                let xc = vld1q_f32(xcp.add(k));
+                let xs = vld1q_f32(xsp.add(k));
+                vst1q_f32(rp.add(k), vfmsq_f32(vmulq_f32(a, xc), b, xs));
+                vst1q_f32(ip.add(k), vfmaq_f32(vmulq_f32(b, xc), a, xs));
+                k += 4;
+            }
+        }
+        while k < half_n {
             let xc = xcos[k];
             let xs = xsin[k];
-            let a = x[big_n - 2 * k - 1] as f64;
-            let b = x[2 * k] as f64;
-            sc.re[k] = a * xc - b * xs;
-            sc.im[k] = b * xc + a * xs;
+            let a = x[big_n - 2 * k - 1];
+            let b = x[2 * k];
+            sc.re_f32[k] = a * xc - b * xs;
+            sc.im_f32[k] = b * xc + a * xs;
+            k += 1;
         }
-        t.plan.inverse(&mut sc.re, &mut sc.im, &mut sc.fft);
-        let xcos_p = t.xcos_post.as_slice();
-        let xsin_p = t.xsin_post.as_slice();
-        for n in 0..half_n {
+        t.plan
+            .inverse_f32(&mut sc.re_f32, &mut sc.im_f32, &mut sc.fft_f32);
+        let xcos_p = t.xcos_post_f32.as_slice();
+        let xsin_p = t.xsin_post_f32.as_slice();
+        let mut n = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        unsafe {
+            use std::arch::aarch64::{vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+            let xcp = xcos_p.as_ptr();
+            let xsp = xsin_p.as_ptr();
+            let rp = sc.re_f32.as_mut_ptr();
+            let ip = sc.im_f32.as_mut_ptr();
+            while n + 4 <= half_n {
+                let xc = vld1q_f32(xcp.add(n));
+                let xs = vld1q_f32(xsp.add(n));
+                let zr = vld1q_f32(rp.add(n));
+                let zi = vld1q_f32(ip.add(n));
+                vst1q_f32(rp.add(n), vfmsq_f32(vmulq_f32(zr, xc), zi, xs));
+                vst1q_f32(ip.add(n), vfmaq_f32(vmulq_f32(zi, xc), zr, xs));
+                n += 4;
+            }
+        }
+        while n < half_n {
             let xc = xcos_p[n];
             let xs = xsin_p[n];
-            let zr = sc.re[n];
-            let zi = sc.im[n];
-            sc.re[n] = zr * xc - zi * xs;
-            sc.im[n] = zi * xc + zr * xs;
+            let zr = sc.re_f32[n];
+            let zi = sc.im_f32[n];
+            sc.re_f32[n] = zr * xc - zi * xs;
+            sc.im_f32[n] = zi * xc + zr * xs;
+            n += 1;
         }
-        let (yr, yi) = (sc.re.as_slice(), sc.im.as_slice());
+        let (yr, yi) = (sc.re_f32.as_slice(), sc.im_f32.as_slice());
         let two_n = 2 * big_n;
         if out.len() != two_n {
             out.resize(two_n, 0.0);
@@ -318,16 +374,51 @@ pub fn imdct_into(x: &[f32], out: &mut Vec<f32>) {
         let off1 = big_n / 2;
         let off2 = big_n;
         let off3 = 3 * big_n / 2;
-        for n in 0..quarter {
-            let n2 = 2 * n;
-            out[n2] = yi[quarter + n] as f32;
-            out[n2 + 1] = (-yr[quarter - n - 1]) as f32;
-            out[off1 + n2] = yr[n] as f32;
-            out[off1 + n2 + 1] = (-yi[half_n - n - 1]) as f32;
-            out[off2 + n2] = yr[quarter + n] as f32;
-            out[off2 + n2 + 1] = (-yi[quarter - n - 1]) as f32;
-            out[off3 + n2] = (-yi[n]) as f32;
-            out[off3 + n2 + 1] = yr[half_n - n - 1] as f32;
+        let mut idx = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        unsafe {
+            use std::arch::aarch64::{
+                float32x4x2_t, vextq_f32, vld1q_f32, vnegq_f32, vrev64q_f32, vst2q_f32,
+            };
+            let yrp = yr.as_ptr();
+            let yip = yi.as_ptr();
+            let op = out.as_mut_ptr();
+            while idx + 4 <= quarter {
+                let n2 = 2 * idx;
+                let yi_hi = vld1q_f32(yip.add(quarter + idx));
+                let yr_hi = vld1q_f32(yrp.add(quarter + idx));
+                let yr_lo = vld1q_f32(yrp.add(idx));
+                let yi_lo = vld1q_f32(yip.add(idx));
+
+                let yr_q = vrev64q_f32(vld1q_f32(yrp.add(quarter - idx - 4)));
+                let yr_qrev = vextq_f32::<2>(yr_q, yr_q);
+                let yi_q = vrev64q_f32(vld1q_f32(yip.add(quarter - idx - 4)));
+                let yi_qrev = vextq_f32::<2>(yi_q, yi_q);
+
+                let yr_h = vrev64q_f32(vld1q_f32(yrp.add(half_n - idx - 4)));
+                let yr_hrev = vextq_f32::<2>(yr_h, yr_h);
+                let yi_h = vrev64q_f32(vld1q_f32(yip.add(half_n - idx - 4)));
+                let yi_hrev = vextq_f32::<2>(yi_h, yi_h);
+
+                vst2q_f32(op.add(n2), float32x4x2_t(yi_hi, vnegq_f32(yr_qrev)));
+                vst2q_f32(op.add(off1 + n2), float32x4x2_t(yr_lo, vnegq_f32(yi_hrev)));
+                vst2q_f32(op.add(off2 + n2), float32x4x2_t(yr_hi, vnegq_f32(yi_qrev)));
+                vst2q_f32(op.add(off3 + n2), float32x4x2_t(vnegq_f32(yi_lo), yr_hrev));
+                idx += 4;
+            }
+        }
+        while idx < quarter {
+            let n2 = 2 * idx;
+            out[n2] = yi[quarter + idx];
+            out[n2 + 1] = -yr[quarter - idx - 1];
+            out[off1 + n2] = yr[idx];
+            out[off1 + n2 + 1] = -yi[half_n - idx - 1];
+            out[off2 + n2] = yr[quarter + idx];
+            out[off2 + n2 + 1] = -yi[quarter - idx - 1];
+            out[off3 + n2] = -yi[idx];
+            out[off3 + n2 + 1] = yr[half_n - idx - 1];
+            idx += 1;
         }
     });
 }
@@ -461,30 +552,29 @@ impl BlockOverlap {
         let nskip = (n_full - n) / 2;
         let nskip_prev = (n_full - n_prev) / 2;
         let nw = n.min(n_prev);
-        let kbd = if self.cached_nw == nw {
-            if let Some(arc) = self.cached_kbd.as_ref() {
-                arc.clone()
-            } else {
-                let arc = kbd_window_shared(nw as u32);
-                self.cached_kbd = Some(arc.clone());
-                arc
-            }
-        } else {
-            let arc = kbd_window_shared(nw as u32);
+        if self.cached_nw != nw || self.cached_kbd.is_none() {
+            self.cached_kbd = Some(kbd_window_shared(nw as u32));
             self.cached_nw = nw;
-            self.cached_kbd = Some(arc.clone());
-            arc
-        };
-        // Right-half window on the previous block's stored half.
+        }
+        let kbd = self.cached_kbd.as_ref().unwrap().as_slice();
+        if n == n_full && n_prev == n_full {
+            let buf = &mut self.buf[..n];
+            let kbd_l = &kbd[..n];
+            let kbd_r = &kbd[n..2 * n];
+            let x_l = &x[..n];
+            for i in 0..n {
+                buf[i] = buf[i] * kbd_r[i] + x_l[i] * kbd_l[i];
+            }
+            out.extend_from_slice(buf);
+            buf.copy_from_slice(&x[n..2 * n]);
+            return;
+        }
         let rs = (n_prev - nw) / 2;
         let prev = &mut self.buf[nskip_prev..nskip_prev + n_prev];
         for (v, w) in prev[rs..rs + nw].iter_mut().zip(&kbd[nw..]) {
             *v *= *w;
         }
-        for v in &mut prev[rs + nw..] {
-            *v = 0.0;
-        }
-        // Left-half window on this block, overlap/add.
+        prev[rs + nw..].fill(0.0);
         let ls = (n - nw) / 2;
         let cur = &mut self.buf[nskip..nskip + n];
         for ((v, xi), w) in cur[ls..ls + nw]
@@ -498,13 +588,9 @@ impl BlockOverlap {
             *v += *xi;
         }
         out.extend_from_slice(&self.buf[..n]);
-        // Keep what is not output yet, then store the unwindowed
-        // second half for the next overlap/add.
         self.buf.copy_within(n..n + nskip, 0);
         self.buf[nskip..nskip + n].copy_from_slice(&x[n..2 * n]);
-        for v in &mut self.buf[nskip + n..] {
-            *v = 0.0;
-        }
+        self.buf[nskip + n..].fill(0.0);
         self.n_prev = n;
     }
 }

@@ -606,8 +606,127 @@ pub fn reconstruct(layout: &AsfLayout, coded: &AsfCoded) -> Vec<f32> {
     layout.ungroup(&flat)
 }
 
+#[derive(Default)]
+struct SfScratch {
+    sections: Vec<asf_data::AsfSections>,
+    quant: Vec<Vec<i32>>,
+    mqi: Vec<Vec<u32>>,
+    sf_gain: Vec<Vec<f32>>,
+    dpcm_snf: Vec<Vec<i32>>,
+    grid: Vec<u32>,
+    tls: Vec<u32>,
+}
+
+thread_local! {
+    static SF_SCRATCH: RefCell<SfScratch> = RefCell::new(SfScratch::default());
+}
+
 pub fn decode_sf_data(br: &mut BitReader<'_>, layout: &AsfLayout) -> Option<Vec<f32>> {
     let n_groups = layout.groups.len();
+    if let Some(res) = crate::huffman::with_fast_reader(br, |fbr| {
+        SF_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let sc = &mut *guard;
+            if sc.sections.len() < n_groups {
+                sc.sections.resize_with(n_groups, asf_data::AsfSections::default);
+            }
+            if sc.quant.len() < n_groups {
+                sc.quant.resize_with(n_groups, Vec::new);
+            }
+            if sc.mqi.len() < n_groups {
+                sc.mqi.resize_with(n_groups, Vec::new);
+            }
+            for (g, grp) in layout.groups.iter().enumerate() {
+                asf_data::parse_asf_section_data_fast_into(
+                    fbr,
+                    grp.tl_code,
+                    grp.tl,
+                    grp.max_sfb,
+                    &mut sc.sections[g],
+                )?;
+            }
+            for (g, grp) in layout.groups.iter().enumerate() {
+                asf_data::parse_asf_spectral_data_fast_into(
+                    fbr,
+                    &sc.sections[g],
+                    &grp.sect_offs,
+                    grp.max_sfb,
+                    &mut sc.quant[g],
+                    &mut sc.mqi[g],
+                )?;
+            }
+            let mut grid_arr = [0u32; 8];
+            let mut tls_arr = [0u32; 8];
+            let has_snf = if n_groups <= 8 {
+                for (i, grp) in layout.groups.iter().enumerate() {
+                    grid_arr[i] = grp.max_sfb;
+                    tls_arr[i] = grp.tl;
+                }
+                let grid = &grid_arr[..n_groups];
+                let tls = &tls_arr[..n_groups];
+                asf_data::parse_asf_scalefac_data_grouped_fast_into(
+                    fbr,
+                    &sc.sections[..n_groups],
+                    &sc.mqi[..n_groups],
+                    grid,
+                    tls,
+                    &mut sc.sf_gain,
+                )?;
+                asf_data::parse_asf_snf_data_grouped_fast_into(
+                    fbr,
+                    &sc.sections[..n_groups],
+                    &sc.mqi[..n_groups],
+                    grid,
+                    tls,
+                    &mut sc.dpcm_snf,
+                )?
+            } else {
+                sc.grid.clear();
+                sc.tls.clear();
+                for grp in &layout.groups {
+                    sc.grid.push(grp.max_sfb);
+                    sc.tls.push(grp.tl);
+                }
+                asf_data::parse_asf_scalefac_data_grouped_fast_into(
+                    fbr,
+                    &sc.sections[..n_groups],
+                    &sc.mqi[..n_groups],
+                    &sc.grid,
+                    &sc.tls,
+                    &mut sc.sf_gain,
+                )?;
+                asf_data::parse_asf_snf_data_grouped_fast_into(
+                    fbr,
+                    &sc.sections[..n_groups],
+                    &sc.mqi[..n_groups],
+                    &sc.grid,
+                    &sc.tls,
+                    &mut sc.dpcm_snf,
+                )?
+            };
+            let mut flat = vec![0.0f32; layout.coded_len()];
+            for (g, grp) in layout.groups.iter().enumerate() {
+                let len = *grp.sect_offs.last().unwrap_or(&0) as usize;
+                asf_data::dequantise_and_scale_into(
+                    &sc.quant[g],
+                    &sc.sf_gain[g],
+                    &grp.sect_offs,
+                    grp.max_sfb,
+                    &mut flat[grp.offset..grp.offset + len],
+                );
+            }
+            if has_snf {
+                apply_snf(&mut flat, layout, &sc.dpcm_snf[..n_groups]);
+            }
+            if layout.is_single_block() {
+                Ok(flat)
+            } else {
+                Ok(layout.ungroup(&flat))
+            }
+        })
+    }) {
+        return res.ok();
+    }
     let mut sections = Vec::with_capacity(n_groups);
     for g in &layout.groups {
         sections.push(asf_data::parse_asf_section_data(br, g.tl_code, g.tl, g.max_sfb).ok()?);

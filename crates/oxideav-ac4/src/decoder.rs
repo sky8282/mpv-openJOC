@@ -198,14 +198,12 @@ pub struct Ac4Decoder {
     last_was_source_change: bool,
     /// Error concealment enabled (see [`Self::set_error_concealment`]).
     concealment: bool,
-    /// Concealing until the next I-frame (after a damaged frame or a
-    /// source change, when concealment is enabled).
     await_iframe: bool,
-    /// Frames replaced by concealment output so far.
+    await_iframe_skipped: u32,
     concealed_frames: u64,
-    /// `(channels, samples)` of the last frame returned — the shape a
-    /// concealment frame takes.
     last_shape: Option<(usize, u32)>,
+    last_was_ajoc: bool,
+    last_sample_rate: u32,
     /// Per-channel A-SPX persistent state — noise generator
     /// `noise_idx_prev` (§5.7.6.4.3 Pseudocode 103), tone generator
     /// `sine_idx_prev` (§5.7.6.4.4 Pseudocode 105), and the
@@ -398,6 +396,78 @@ struct AcplPairCarriers {
     e: Option<Vec<f32>>,
 }
 
+thread_local! {
+    static QMF_POOL: std::cell::RefCell<Vec<aspx::QmfMatrix>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PATCH_CACHE: std::cell::RefCell<
+        Option<(u32, u32, u32, u32, bool, std::rc::Rc<aspx::AspxPatchTables>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn take_qmf_matrix(n_slots: usize, zero_from: usize) -> aspx::QmfMatrix {
+    const NUM_QMF: usize = qmf::NUM_QMF_SUBBANDS;
+    let mut q = QMF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| (0..NUM_QMF).map(|_| vec![(0.0f32, 0.0f32); n_slots]).collect());
+    if q.len() != NUM_QMF {
+        q.resize_with(NUM_QMF, || vec![(0.0f32, 0.0f32); n_slots]);
+    }
+    for (sb, row) in q.iter_mut().enumerate() {
+        if row.len() != n_slots {
+            row.resize(n_slots, (0.0f32, 0.0f32));
+        }
+        if sb >= zero_from {
+            row.fill((0.0f32, 0.0f32));
+        }
+    }
+    q
+}
+
+pub(crate) fn recycle_qmf_matrix(q: aspx::QmfMatrix) {
+    QMF_POOL.with(|pool| {
+        let mut guard = pool.borrow_mut();
+        if guard.len() < 16 {
+            guard.push(q);
+        }
+    });
+}
+
+fn cached_patch_tables(
+    tables: &aspx::AspxFrequencyTables,
+    is_highres: bool,
+) -> std::rc::Rc<aspx::AspxPatchTables> {
+    PATCH_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((sba, sbx, num_sb_aspx, num_sbg_master, hr, ref rc)) = *guard
+            && sba == tables.sba
+            && sbx == tables.sbx
+            && num_sb_aspx == tables.num_sb_aspx
+            && num_sbg_master == tables.num_sbg_master
+            && hr == is_highres
+        {
+            return rc.clone();
+        }
+        let rc = std::rc::Rc::new(aspx::derive_patch_tables(
+            &tables.sbg_master,
+            tables.num_sbg_master,
+            tables.sba,
+            tables.sbx,
+            tables.num_sb_aspx,
+            true,
+            is_highres,
+        ));
+        *guard = Some((
+            tables.sba,
+            tables.sbx,
+            tables.num_sb_aspx,
+            tables.num_sbg_master,
+            is_highres,
+            rc.clone(),
+        ));
+        rc
+    })
+}
+
 /// Round 45: per-channel input bundle for the stereo-CPE M=2 synced
 /// companding helper [`Ac4Decoder::extend_stereo_cpe_pair_with_sync_companding`].
 /// Mirrors the per-channel arguments of [`Ac4Decoder::aspx_extend_pcm`]
@@ -465,8 +535,11 @@ impl Ac4Decoder {
             last_was_source_change: false,
             concealment: matches!(params.options.get("concealment"), Some("on" | "true" | "1")),
             await_iframe: false,
+            await_iframe_skipped: 0,
             concealed_frames: 0,
             last_shape: None,
+            last_was_ajoc: false,
+            last_sample_rate: params.sample_rate.unwrap_or(48_000),
             aspx_ext_state: Vec::new(),
             acpl_state: acpl_synth::AcplSubstreamState::new(),
             acpl_5x_pair_state: acpl_synth::Acpl5xPairPcmState::new(),
@@ -550,6 +623,11 @@ impl Ac4Decoder {
         self.concealment = on;
     }
 
+    pub fn require_iframe(&mut self) {
+        self.await_iframe = true;
+        self.await_iframe_skipped = 0;
+    }
+
     /// Source changes detected so far: frames whose `sequence_counter`
     /// is neither the previous one plus one, nor the 1 020 → 1 wrap,
     /// nor any non-zero value after a splice marker 0 (§4.3.3.2.2).
@@ -595,17 +673,95 @@ impl Ac4Decoder {
         fresh.last_was_source_change = self.last_was_source_change;
         fresh.concealment = self.concealment;
         fresh.await_iframe = self.await_iframe;
+        fresh.await_iframe_skipped = self.await_iframe_skipped;
         fresh.concealed_frames = self.concealed_frames;
         fresh.last_shape = self.last_shape;
+        fresh.last_was_ajoc = self.last_was_ajoc;
+        fresh.last_sample_rate = self.last_sample_rate;
         fresh.last_info = self.last_info.take();
         *self = fresh;
     }
 
-    /// A silent frame of the stream's last shape, or `None` before any
-    /// frame was decoded.
     fn concealment_frame(&mut self, pts: Option<i64>) -> Option<Frame> {
         let (channels, samples) = self.last_shape?;
         self.concealed_frames += 1;
+        if self.ajoc_scene_only && self.last_was_ajoc {
+            let sr = if self.last_sample_rate > 0 {
+                self.last_sample_rate
+            } else {
+                self.hint_sample_rate
+            };
+            self.last_ajoc_scene = Some(AjocSceneFrame {
+                sample_rate: sr,
+                samples: samples as usize,
+                lfe: None,
+                objects: Vec::new(),
+                meta: Vec::new(),
+                subblocks: Vec::new(),
+                confirmed: false,
+                presentation_id: self.preferred_presentation.max(0),
+                substream_index: 0,
+                sequence: self.seq_prev.unwrap_or(0),
+                delay_samples: self.route_delay as u32,
+            });
+            return Some(Frame::Audio(AudioFrame {
+                samples,
+                pts,
+                data: Vec::new(),
+            }));
+        }
+        Some(Frame::Audio(AudioFrame {
+            samples,
+            pts,
+            data: vec![vec![0u8; channels * samples as usize * 2]],
+        }))
+    }
+
+    fn concealment_frame_from_info(
+        &mut self,
+        info: &toc::Ac4FrameInfo,
+        pts: Option<i64>,
+    ) -> Option<Frame> {
+        if let Some(f) = self.concealment_frame(pts) {
+            return Some(f);
+        }
+        let samples = if info.frame_length > 0 {
+            info.frame_length
+        } else {
+            1920
+        };
+        let sr = if info.sample_rate > 0 {
+            info.sample_rate
+        } else {
+            self.hint_sample_rate
+        };
+        self.concealed_frames += 1;
+        if self.ajoc_scene_only && !info.ajoc_substreams.is_empty() {
+            self.last_ajoc_scene = Some(AjocSceneFrame {
+                sample_rate: sr,
+                samples: samples as usize,
+                lfe: None,
+                objects: Vec::new(),
+                meta: Vec::new(),
+                subblocks: Vec::new(),
+                confirmed: false,
+                presentation_id: self.preferred_presentation.max(0),
+                substream_index: 0,
+                sequence: info.sequence_counter,
+                delay_samples: self.route_delay as u32,
+            });
+            return Some(Frame::Audio(AudioFrame {
+                samples,
+                pts,
+                data: Vec::new(),
+            }));
+        }
+        let channels = if info.channels > 0 {
+            info.channels as usize
+        } else {
+            self.hint_channels as usize
+        }
+        .max(1);
         Some(Frame::Audio(AudioFrame {
             samples,
             pts,
@@ -936,7 +1092,9 @@ impl Ac4Decoder {
             Some((mut q, sbx_eff, sbz_eff)) => {
                 let compand_sb0 = compand_sb0_override.unwrap_or(sbx_eff);
                 aspx::apply_companding_on_qmf_with_mode(&mut q, compand_sb0, sbz_eff, compand_mode);
-                Self::qmf_synthesise_pcm_stateful(&mut state.synthesis, &q, pcm_in.len())
+                let out = Self::qmf_synthesise_pcm_stateful(&mut state.synthesis, &q, pcm_in.len());
+                recycle_qmf_matrix(q);
+                out
             }
             None => pcm_in.to_vec(),
         }
@@ -996,22 +1154,12 @@ impl Ac4Decoder {
             return None;
         }
         let is_highres = matches!(cfg.master_freq_scale, aspx::AspxMasterFreqScale::HighRes);
-        let patches = aspx::derive_patch_tables(
-            &tables.sbg_master,
-            tables.num_sbg_master,
-            tables.sba,
-            tables.sbx,
-            tables.num_sb_aspx,
-            true,
-            is_highres,
-        );
+        let patches = cached_patch_tables(tables, is_highres);
         if patches.num_sbg_patches == 0 {
             return None;
         }
         let n_slots = pcm_in.len() / NUM_QMF;
-        let mut q: Vec<Vec<(f32, f32)>> = (0..NUM_QMF)
-            .map(|_| vec![(0.0f32, 0.0f32); n_slots])
-            .collect();
+        let mut q = take_qmf_matrix(n_slots, sbx);
         let mut pcm_slot = [0.0f32; NUM_QMF];
         let mut out_re = [0.0f32; NUM_QMF];
         let mut out_im = [0.0f32; NUM_QMF];
@@ -1026,52 +1174,29 @@ impl Ac4Decoder {
                 q[sb][ts] = (out_re[sb], out_im[sb]);
             }
         }
-        // HF generation: when the substream gave us aspx_tna_mode + a
-        // framing we can derive atsg_sig and run the full §5.7.6.4.1.3
-        // / .4 TNS body (Pseudocodes 86 → 89). Covers FIXFIX (Pseudocode
-        // 76) and variable interval classes (Pseudocode 77).
-        // Otherwise fall back to the bare tile copy in §5.7.6.4.1.4.
-        let mut tns_used = false;
-        if let (Some(tna), Some(frm)) = (tna_mode, framing) {
+        let atsg_borders = framing.and_then(|frm| {
             let num_aspx_ts = (n_slots as u32) / num_ts_in_ats.max(1);
-            let atsg_sig_opt = aspx::derive_atsg_borders(num_aspx_ts, frm).map(|(s, _)| s);
-            if let Some(atsg_sig) = atsg_sig_opt
-                && !tna.is_empty()
-            {
-                let q_low_ext = crate::aspx_tns::build_q_low_ext(&q, &state.q_low_prev, tables.sba);
-                let cov = crate::aspx_tns::compute_covariance(&q_low_ext, tables.sba);
-                let (alpha0, alpha1) = crate::aspx_tns::compute_alphas(&cov);
-                let chirp = crate::aspx_tns::chirp_factors(tna, &state.tns);
-                let gain_vec = if cfg.preflat {
-                    Some(crate::aspx_tns::compute_preflat_gains(
-                        &q,
-                        tables.sbx,
-                        &atsg_sig,
-                        num_ts_in_ats,
-                    ))
-                } else {
-                    None
-                };
-                let q_high = crate::aspx_tns::hf_tile_tns(
-                    &q_low_ext,
-                    &patches,
-                    &tables.sbg_noise,
-                    &chirp.chirp_arr,
-                    &alpha0,
-                    &alpha1,
-                    gain_vec.as_deref(),
-                    tables.sbx,
-                    NUM_QMF as u32,
-                    &atsg_sig,
-                    num_ts_in_ats,
-                );
-                for (dst, src) in q.iter_mut().zip(q_high.iter()).take(sbz).skip(sbx) {
-                    let len = dst.len().min(src.len());
-                    dst[..len].copy_from_slice(&src[..len]);
-                }
-                crate::aspx_tns::advance_tns_state(&mut state.tns, &chirp);
-                tns_used = true;
-            }
+            aspx::derive_atsg_borders(num_aspx_ts, frm)
+        });
+        let mut tns_used = false;
+        if let (Some(tna), Some((atsg_sig, _))) = (tna_mode, atsg_borders.as_ref())
+            && !tna.is_empty()
+        {
+            crate::aspx_tns::run_tns_inplace(
+                &mut q,
+                &state.q_low_prev,
+                &patches,
+                &tables.sbg_noise,
+                tna,
+                cfg.preflat,
+                tables.sba,
+                tables.sbx,
+                tables.sbz,
+                atsg_sig,
+                num_ts_in_ats,
+                &mut state.tns,
+            );
+            tns_used = true;
         }
         if !tns_used {
             let mut sum_sb_patches: u32 = 0;
@@ -1101,104 +1226,29 @@ impl Ac4Decoder {
                 dst.extend_from_slice(&q[sb]);
             }
         }
-        // Per-envelope HF envelope adjustment (§5.7.6.4.2 Pseudocodes
-        // 90 / 91 / 95) when the bitstream surface carried envelope
-        // deltas, followed by noise + tone injection (§5.7.6.4.3 / .4 /
-        // .5 Pseudocodes 102 / 104 / 107 / 108) when add_harmonic flags
-        // are available. Otherwise fall back to the flat-gain scaffold
-        // so output PCM still has audible HF content.
-        let mut used_envelope = false;
-        if let Some(frm) = framing {
-            let num_aspx_ts = (n_slots as u32) / num_ts_in_ats.max(1);
-            // §5.7.6.3.3.1 Pseudocode 76 (FIXFIX) or §5.7.6.3.3.2
-            // Pseudocode 77 (FIXVAR / VARFIX / VARVAR) border derivation.
-            if let Some((atsg_sig, atsg_noise)) = aspx::derive_atsg_borders(num_aspx_ts, frm) {
-                // Build the envelope adjuster: either from the
-                // pair-level joint decode's precomputed scale factors
-                // (aspx_balance == 1, Pseudocode 84) or through the
-                // per-channel Pseudocode 80-83 path.
-                let adjuster_opt = if let Some(pscf) = precomputed_scf {
-                    let n_env = pscf.scf_sig_sbg.first().map(|row| row.len()).unwrap_or(0);
-                    (n_env as u32 == frm.num_env).then(|| {
-                        aspx::AspxEnvelopeAdjuster::from_scf(
-                            &q,
-                            tables,
-                            pscf,
-                            &atsg_sig,
-                            &atsg_noise,
-                            num_ts_in_ats,
-                            cfg.interpolation,
-                        )
-                    })
-                } else if let (Some(sig), Some(noise), Some(qm), Some(dd)) =
-                    (sig_deltas, noise_deltas, qmode_env, delta_dir)
-                {
-                    (sig.len() as u32 == frm.num_env).then(|| {
-                        aspx::AspxEnvelopeAdjuster::from_deltas_stateful(
-                            &q,
-                            tables,
-                            sig,
-                            noise,
-                            qm,
-                            &dd.sig_delta_dir,
-                            &frm.freq_res,
-                            &atsg_sig,
-                            &atsg_noise,
-                            num_ts_in_ats,
-                            cfg.interpolation,
-                            &mut state.env_prev,
-                        )
-                    })
-                } else {
-                    None
-                };
-                if let Some(adjuster) = adjuster_opt {
-                    // Noise + tone injection on top of the
-                    // envelope-adjusted HF. `add_harmonic` is sized
-                    // to `num_sbg_sig_highres`; if the caller didn't
-                    // provide one (no aspx_hfgen_iwc in the
-                    // substream), default to an all-false slice so
-                    // only the noise floor contributes.
-                    let num_sbg_sig_highres = tables.sbg_sig_highres.len().saturating_sub(1);
-                    let default_ah = [false; 32];
-                    let ah: &[bool] = match add_harmonic {
-                        Some(s) if s.len() == num_sbg_sig_highres => s,
-                        _ => &default_ah[..num_sbg_sig_highres.min(default_ah.len())],
-                    };
-                    // tsg_ptr: 0 for FIXFIX (§4.3.10.4.7), from
-                    // framing.tsg_ptr for variable interval classes.
-                    let aspx_tsg_ptr: u32 = frm.tsg_ptr.map(|p| p as u32).unwrap_or(0);
-                    if matches!(frm.int_class, aspx::AspxIntClass::FixFix) && cfg.limiter {
-                        // §5.7.6.4.2.2 limiter pipeline (Pseudocodes
-                        // 96 → 101) replaces the raw sig_gain with
-                        // the boost-corrected sig_gain_sb_adj, so
-                        // do NOT pre-apply adjuster.apply here.
-                        aspx::inject_noise_and_tone_with_limiter(
-                            &mut q,
-                            &adjuster,
-                            tables,
-                            &patches,
-                            &atsg_noise,
-                            ah,
-                            aspx_tsg_ptr,
-                            state,
-                        );
-                    } else {
-                        adjuster.apply(&mut q);
-                        aspx::inject_noise_and_tone(
-                            &mut q,
-                            &adjuster,
-                            tables,
-                            &atsg_noise,
-                            ah,
-                            aspx_tsg_ptr,
-                            state,
-                        );
-                    }
-                    used_envelope = true;
-                }
-            }
-        }
+        let used_envelope = if let (Some(frm), Some((atsg_sig, atsg_noise))) =
+            (framing, atsg_borders.as_ref())
+        {
+            aspx::run_envelope_and_inject_inplace(
+                &mut q,
+                tables,
+                &patches,
+                cfg,
+                frm,
+                atsg_sig,
+                atsg_noise,
+                num_ts_in_ats,
+                precomputed_scf,
+                sig_deltas,
+                noise_deltas,
+                qmode_env,
+                delta_dir,
+                add_harmonic,
+                state,
+            )
+        } else {
+            false
+        };
         if !used_envelope {
             // Flat envelope gain fallback (scaffold kept for the
             // non-FIXFIX / missing-envelope paths). Using 0.5 so the
@@ -1252,15 +1302,20 @@ impl Ac4Decoder {
         }
         let n_slots = out_len / NUM_QMF;
         let inv_scale = 1.0 / aspx::ASPX_QMF_PCM_SCALE;
-        let mut out = Vec::with_capacity(out_len);
-        #[allow(clippy::needless_range_loop)] // ETSI TS 103 190-2 §4.4.7 q[sb][ts] indexing
+        let mut out = vec![0.0f32; n_slots * NUM_QMF];
+        let mut q_re = [0.0f32; NUM_QMF];
+        let mut q_im = [0.0f32; NUM_QMF];
         for ts in 0..n_slots {
-            let mut slot = [(0.0f32, 0.0f32); NUM_QMF];
-            for (sb, s) in slot.iter_mut().enumerate() {
-                *s = q[sb][ts];
+            for sb in 0..NUM_QMF {
+                let (r, i) = q[sb][ts];
+                q_re[sb] = r;
+                q_im[sb] = i;
             }
-            let row = syn.process_slot(&slot);
-            out.extend(row.iter().map(|&v| v * inv_scale));
+            let row = syn.process_slot_soa(&q_re, &q_im);
+            let dst = &mut out[ts * NUM_QMF..(ts + 1) * NUM_QMF];
+            for sb in 0..NUM_QMF {
+                dst[sb] = row[sb] * inv_scale;
+            }
         }
         out
     }
@@ -2357,11 +2412,15 @@ impl Ac4Decoder {
         let mut out: Vec<(usize, Vec<f32>)> = Vec::with_capacity(entries.len());
         for (i, (slot, pcm_len, q_opt)) in phase1.into_iter().enumerate() {
             let pcm = match q_opt {
-                Some((q, _, _)) => Self::qmf_synthesise_pcm_stateful(
-                    &mut self.aspx_ext_state[slot].synthesis,
-                    &q,
-                    pcm_len,
-                ),
+                Some((q, _, _)) => {
+                    let res = Self::qmf_synthesise_pcm_stateful(
+                        &mut self.aspx_ext_state[slot].synthesis,
+                        &q,
+                        pcm_len,
+                    );
+                    recycle_qmf_matrix(q);
+                    res
+                }
                 None => entries[i].1.to_vec(),
             };
             out.push((slot, pcm));
@@ -2469,18 +2528,31 @@ impl Ac4Decoder {
         // Phase 3: synthesise per-channel PCM. Channels whose phase-1
         // returned None fall back to the unmodified input PCM (same
         // contract as `aspx_extend_pcm`).
-        let mut pcm_out = |idx: usize, fallback: &[f32]| -> Vec<f32> {
-            match &phase1[idx].2 {
-                Some((q, _, _)) => Self::qmf_synthesise_pcm_stateful(
-                    &mut self.aspx_ext_state[phase1[idx].0].synthesis,
-                    q,
-                    phase1[idx].1,
-                ),
-                None => fallback.to_vec(),
+        let [p0, p1] = phase1;
+        let pri = match p0.2 {
+            Some((q, _, _)) => {
+                let res = Self::qmf_synthesise_pcm_stateful(
+                    &mut self.aspx_ext_state[p0.0].synthesis,
+                    &q,
+                    p0.1,
+                );
+                recycle_qmf_matrix(q);
+                res
             }
+            None => primary.pcm_in.to_vec(),
         };
-        let pri = pcm_out(0, primary.pcm_in);
-        let sec = pcm_out(1, secondary.pcm_in);
+        let sec = match p1.2 {
+            Some((q, _, _)) => {
+                let res = Self::qmf_synthesise_pcm_stateful(
+                    &mut self.aspx_ext_state[p1.0].synthesis,
+                    &q,
+                    p1.1,
+                );
+                recycle_qmf_matrix(q);
+                res
+            }
+            None => secondary.pcm_in.to_vec(),
+        };
         (pri, sec)
     }
 
@@ -3090,7 +3162,113 @@ impl Ac4Decoder {
         // `self.overlap` without a borrow conflict.
         let mut pcm_per_channel: Vec<Option<Vec<i16>>> = vec![None; channels as usize];
         self.slot_blocks.clear();
-        // Detach the inputs + the ASPX tables once so we can run IMDCT
+        let is_5x_simple_aspx = self.last_substream.as_ref().is_some_and(|sub| {
+            matches!(
+                sub.tools.five_x_mode,
+                Some(crate::mch::FiveXCodecMode::Simple | crate::mch::FiveXCodecMode::Aspx)
+            ) && sub.tools.scaled_spec_primary.is_none()
+                && sub.tools.scaled_spec_secondary.is_none()
+                && sub.tools.ssf_data_primary.is_none()
+                && sub.tools.ssf_data_secondary.is_none()
+                && sub.tools.seven_x_mode.is_none()
+        });
+        if is_5x_simple_aspx {
+            let sub = self.last_substream.take().unwrap();
+            let t = &sub.tools;
+            let num_ts_in_ats = aspx::num_ts_in_ats(frame_len_base.max(1));
+            while self.aspx_ext_state.len() < channels as usize {
+                self.aspx_ext_state.push(aspx::AspxChannelExtState::new());
+            }
+            match t.five_x_coding_config {
+                Some(crate::mch::FiveXCodingConfig::Cfg0Stereo2plusMono)
+                    if t.two_channel_data.len() >= 2 =>
+                {
+                    self.dispatch_5x_cfg0_simple_aspx(
+                        &t.two_channel_data[0],
+                        &t.two_channel_data[1],
+                        t.b_2ch_mode.unwrap_or(false),
+                        t.cfg0_centre_mono.as_ref(),
+                        t.cfg0_aspx_lr.as_ref(),
+                        t.cfg0_aspx_ls_rs.as_ref(),
+                        t.cfg0_aspx_centre.as_ref(),
+                        t.aspx_config,
+                        t.companding.as_ref(),
+                        num_ts_in_ats,
+                        samples as usize,
+                        &mut pcm_per_channel,
+                    );
+                }
+                Some(crate::mch::FiveXCodingConfig::Cfg1ThreeStereo) => {
+                    if let (Some(three), Some(tcd)) =
+                        (t.three_channel_data.as_ref(), t.two_channel_data.first())
+                    {
+                        self.dispatch_5x_cfg1_simple_aspx(
+                            three,
+                            tcd,
+                            t.cfg1_aspx_lr.as_ref(),
+                            t.cfg1_aspx_ls_rs.as_ref(),
+                            t.cfg1_aspx_centre.as_ref(),
+                            t.aspx_config,
+                            t.companding.as_ref(),
+                            num_ts_in_ats,
+                            samples as usize,
+                            &mut pcm_per_channel,
+                        );
+                    }
+                }
+                Some(crate::mch::FiveXCodingConfig::Cfg2FourMono) => {
+                    if let Some(four) = t.four_channel_data.as_ref() {
+                        self.dispatch_5x_cfg2_simple_aspx(
+                            four,
+                            t.cfg2_back_mono.as_ref(),
+                            t.cfg2_aspx_lr.as_ref(),
+                            t.cfg2_aspx_ls_rs.as_ref(),
+                            t.cfg2_aspx_centre.as_ref(),
+                            t.aspx_config,
+                            t.companding.as_ref(),
+                            num_ts_in_ats,
+                            samples as usize,
+                            &mut pcm_per_channel,
+                        );
+                    }
+                }
+                Some(crate::mch::FiveXCodingConfig::Cfg3Five) => {
+                    if let Some(five) = t.five_channel_data.as_ref() {
+                        self.dispatch_5x_cfg3_simple_aspx(
+                            five,
+                            t.cfg3_aspx_lr.as_ref(),
+                            t.cfg3_aspx_ls_rs.as_ref(),
+                            t.cfg3_aspx_centre.as_ref(),
+                            t.aspx_config,
+                            t.companding.as_ref(),
+                            num_ts_in_ats,
+                            samples as usize,
+                            &mut pcm_per_channel,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            if channels == 6 || channels == 8 {
+                let lfe_slot = (channels as usize) - 1;
+                if let Some(lfe) = t.lfe_mono_data.as_ref()
+                    && let Some(pcm_f) =
+                        self.imdct_mono_lfe_data_f32(lfe, lfe_slot, samples as usize)
+                {
+                    while pcm_per_channel.len() <= lfe_slot {
+                        pcm_per_channel.push(None);
+                    }
+                    let pcm_f = if matches!(t.five_x_mode, Some(crate::mch::FiveXCodecMode::Aspx)) {
+                        self.acpl_align[4].delay(&pcm_f, qmf::QMF_ROUND_TRIP_DELAY)
+                    } else {
+                        pcm_f
+                    };
+                    pcm_per_channel[lfe_slot] = Some(Self::pcm_f32_to_i16(&pcm_f));
+                }
+            }
+            self.last_substream = Some(sub);
+            return pcm_per_channel;
+        }
         // (which mutates overlap state) and the ASPX extension without
         // a borrow conflict on self.
         // Detach A-CPL config + parsed data so the synth call below
@@ -4168,13 +4346,14 @@ impl Ac4Decoder {
                 info.frame_length,
             )?
         };
+        let core_dyn_qmf = body.var_element.as_ref().is_some_and(|e| e.aspx_mode);
         let samples = info.frame_length;
-        self.route_delay = if core_mode {
+        self.route_delay = if core_mode && !core_dyn_qmf {
             0
         } else {
             qmf::QMF_ROUND_TRIP_DELAY
         };
-        if !core_mode && self.route_delay > 0 {
+        if self.route_delay > 0 {
             if let Some(lfe_pcm) = lfe.as_mut() {
                 *lfe_pcm = self.lfe_align[0].delay(lfe_pcm, self.route_delay);
             }
@@ -4216,29 +4395,43 @@ impl Ac4Decoder {
             }
             vec![buf]
         };
-        let oamd_src = if core_mode {
-            body.dmx_dyndata.as_ref().unwrap_or(&body.umx_dyndata)
+        let bed_channels = if core_mode {
+            desc.dmx_bed_channels()
         } else {
-            &body.umx_dyndata
+            desc.umx_bed_channels()
+        };
+        let oamd_src = if core_mode {
+            body.dmx_dyndata.as_ref()
+        } else {
+            Some(&body.umx_dyndata)
         };
         let lfe_off = usize::from(desc.b_lfe);
         if self.ajoc_obj_states.len() != objects.len() {
-            self.ajoc_obj_states = vec![
-                AjocObjectState {
-                    active: true,
-                    x: 31,
-                    y: 0,
-                    z: 0,
-                    gain: 1.0,
-                };
-                objects.len()
-            ];
+            self.ajoc_obj_states = (0..objects.len())
+                .map(|o| {
+                    let (x, y, z) = bed_channels
+                        .get(o)
+                        .map(|c| c.oamd_position())
+                        .unwrap_or((31, 0, 0));
+                    AjocObjectState {
+                        active: true,
+                        x,
+                        y,
+                        z,
+                        gain: 1.0,
+                    }
+                })
+                .collect();
         }
-        let max_blks = (0..objects.len())
-            .filter_map(|o| oamd_src.object_blocks.get(o + lfe_off).map(|b| b.len()))
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        let max_blks = oamd_src
+            .map(|src| {
+                (0..objects.len())
+                    .filter_map(|o| src.object_blocks.get(o + lfe_off).map(|b| b.len()))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1)
+            })
+            .unwrap_or(1);
         let mut subblocks = if max_blks > 1 {
             Vec::with_capacity(max_blks)
         } else {
@@ -4247,9 +4440,14 @@ impl Ac4Decoder {
         for b_idx in 0..max_blks {
             let mut prev_gain = 1.0_f32;
             for (o, st) in self.ajoc_obj_states.iter_mut().enumerate() {
+                if let Some(&bed_ch) = bed_channels.get(o) {
+                    let (bx, by, bz) = bed_ch.oamd_position();
+                    st.x = bx;
+                    st.y = by;
+                    st.z = bz;
+                }
                 if let Some(blk) = oamd_src
-                    .object_blocks
-                    .get(o + lfe_off)
+                    .and_then(|src| src.object_blocks.get(o + lfe_off))
                     .and_then(|blks| blks.get(b_idx))
                 {
                     st.active = !blk.b_object_not_active;
@@ -4307,6 +4505,9 @@ impl Ac4Decoder {
                         }
                         crate::oamd::InfoStatus::Default | crate::oamd::InfoStatus::Reuse => {}
                     }
+                } else if oamd_src.is_none() {
+                    st.active = true;
+                    st.gain = 1.0;
                 }
                 prev_gain = st.gain;
             }
@@ -4319,7 +4520,17 @@ impl Ac4Decoder {
         } else {
             self.hint_sample_rate
         };
-        let confirmed = !objects.is_empty() && !oamd_src.object_blocks.is_empty();
+        let confirmed = !objects.is_empty()
+            && (oamd_src.is_some_and(|src| !src.object_blocks.is_empty())
+                || (core_mode && desc.b_static_dmx));
+        let channels_shape = if core_mode {
+            num_dmx + usize::from(desc.b_lfe)
+        } else {
+            desc.n_umx_signals() as usize
+        };
+        self.last_shape = Some((channels_shape.max(1), samples));
+        self.last_was_ajoc = true;
+        self.last_sample_rate = sr;
         self.last_ajoc_scene = Some(AjocSceneFrame {
             sample_rate: sr,
             samples: samples as usize,
@@ -4412,26 +4623,6 @@ impl Ac4Decoder {
         chans
     }
 
-    /// Plain (extension-free) QMF analysis of one channel's PCM into a
-    /// `q[sb][ts]` matrix — the fallback when a core channel has no
-    /// usable A-SPX payload.
-    fn ice_plain_qmf(pcm: &[f32]) -> aspx::QmfMatrix {
-        const NUM_QMF: usize = qmf::NUM_QMF_SUBBANDS;
-        let n_slots = pcm.len() / NUM_QMF;
-        let mut ana = qmf::QmfAnalysisBank::new();
-        let scaled: Vec<f32> = pcm.iter().map(|&v| v * aspx::ASPX_QMF_PCM_SCALE).collect();
-        let slots = ana.process_block(&scaled);
-        let mut q: Vec<Vec<(f32, f32)>> = (0..NUM_QMF)
-            .map(|_| vec![(0.0f32, 0.0f32); n_slots])
-            .collect();
-        for (ts, slot) in slots.iter().take(n_slots).enumerate() {
-            for (sb, s) in slot.iter().enumerate() {
-                q[sb][ts] = *s;
-            }
-        }
-        q
-    }
-
     /// A-SPX-extend one immersive core channel into the QMF domain
     /// using a captured payload trailer; falls back to the plain
     /// low-band analysis when the extension guards trip.
@@ -4474,7 +4665,7 @@ impl Ac4Decoder {
             num_ts_in_ats,
         ) {
             Some((q, sb0, sb1)) => (q, Some((sb0, sb1))),
-            None => (Self::ice_plain_qmf(pcm), None),
+            None => (self.ice_plain_qmf_streaming(slot, pcm), None),
         }
     }
 
@@ -5791,14 +5982,29 @@ impl Ac4Decoder {
                     if self.concealment {
                         self.reset_stream_state();
                         self.await_iframe = true;
+                        self.await_iframe_skipped = 0;
                     }
                 }
                 self.seq_prev = Some(seq);
                 if self.concealment && self.await_iframe {
-                    if info.b_iframe_global {
+                    let chosen_ajoc = usize::try_from(self.preferred_presentation)
+                        .ok()
+                        .filter(|&idx| idx < info.ajoc_substreams.len())
+                        .unwrap_or(0);
+                    let is_iframe = info.b_iframe_global
+                        || info
+                            .ajoc_substreams
+                            .get(chosen_ajoc)
+                            .is_some_and(|d| d.b_iframe())
+                        || info.first_chan_b_iframe == Some(true);
+                    if is_iframe || self.await_iframe_skipped >= 48 {
                         self.await_iframe = false;
-                    } else if let Some(f) = self.concealment_frame(pkt.pts) {
-                        return Ok(f);
+                        self.await_iframe_skipped = 0;
+                    } else {
+                        self.await_iframe_skipped += 1;
+                        if let Some(f) = self.concealment_frame_from_info(&info, pkt.pts) {
+                            return Ok(f);
+                        }
                     }
                 }
                 (raw, info)
@@ -5807,6 +6013,7 @@ impl Ac4Decoder {
                 if self.concealment {
                     self.reset_stream_state();
                     self.await_iframe = true;
+                    self.await_iframe_skipped = 0;
                     self.seq_prev = None;
                     if let Some(f) = self.concealment_frame(pkt.pts) {
                         return Ok(f);
@@ -5819,8 +6026,17 @@ impl Ac4Decoder {
         if let Frame::Audio(af) = &frame
             && af.samples > 0
             && let Some(bytes) = af.data.first()
+            && !bytes.is_empty()
         {
             self.last_shape = Some((bytes.len() / 2 / af.samples as usize, af.samples));
+            if self.last_ajoc_scene.is_none() {
+                self.last_was_ajoc = false;
+            }
+            if let Some(info) = self.last_info.as_ref()
+                && info.sample_rate > 0
+            {
+                self.last_sample_rate = info.sample_rate;
+            }
         }
         Ok(frame)
     }

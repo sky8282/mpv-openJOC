@@ -389,46 +389,44 @@ pub fn interpolate(
     param_timeslots: &[u8],
 ) -> f32 {
     let sb_idx = sb as usize;
+    let prev = inputs.prev.get(sb_idx).copied().unwrap_or(0.0);
+    if inputs.by_pset.is_empty() || num_pset == 0 {
+        return prev;
+    }
+    let single = num_pset == 1 || inputs.by_pset.len() < 2;
     if !interp_steep {
-        // Smooth interpolation
-        if num_pset == 1 {
+        if single {
             let p = inputs.by_pset[0].get(sb_idx).copied().unwrap_or(0.0);
-            let prev = inputs.prev.get(sb_idx).copied().unwrap_or(0.0);
             let delta = p - prev;
-            prev + ((ts + 1) as f32) * delta / (num_ts as f32)
+            prev + ((ts + 1) as f32) * delta / (num_ts.max(1) as f32)
         } else {
-            // 2 parameter sets
-            let ts_2 = num_ts / 2;
+            let ts_2 = (num_ts / 2).max(1);
             let p0 = inputs.by_pset[0].get(sb_idx).copied().unwrap_or(0.0);
             let p1 = inputs.by_pset[1].get(sb_idx).copied().unwrap_or(0.0);
             if ts < ts_2 {
-                let prev = inputs.prev.get(sb_idx).copied().unwrap_or(0.0);
                 let delta = p0 - prev;
                 prev + ((ts + 1) as f32) * delta / (ts_2 as f32)
             } else {
                 let delta = p1 - p0;
-                p0 + ((ts - ts_2 + 1) as f32) * delta / ((num_ts - ts_2) as f32)
+                p0 + ((ts - ts_2 + 1) as f32) * delta / (num_ts.saturating_sub(ts_2).max(1) as f32)
             }
         }
-    } else {
-        // Steep interpolation
-        if num_pset == 1 {
-            let bound = param_timeslots.first().copied().unwrap_or(0) as u32;
-            if ts < bound {
-                inputs.prev.get(sb_idx).copied().unwrap_or(0.0)
-            } else {
-                inputs.by_pset[0].get(sb_idx).copied().unwrap_or(0.0)
-            }
+    } else if single {
+        let bound = param_timeslots.first().copied().unwrap_or(0) as u32;
+        if ts < bound {
+            prev
         } else {
-            let bound0 = param_timeslots.first().copied().unwrap_or(0) as u32;
-            let bound1 = param_timeslots.get(1).copied().unwrap_or(0) as u32;
-            if ts < bound0 {
-                inputs.prev.get(sb_idx).copied().unwrap_or(0.0)
-            } else if ts < bound1 {
-                inputs.by_pset[0].get(sb_idx).copied().unwrap_or(0.0)
-            } else {
-                inputs.by_pset[1].get(sb_idx).copied().unwrap_or(0.0)
-            }
+            inputs.by_pset[0].get(sb_idx).copied().unwrap_or(0.0)
+        }
+    } else {
+        let bound0 = param_timeslots.first().copied().unwrap_or(0) as u32;
+        let bound1 = param_timeslots.get(1).copied().unwrap_or(0) as u32;
+        if ts < bound0 {
+            prev
+        } else if ts < bound1 {
+            inputs.by_pset[0].get(sb_idx).copied().unwrap_or(0.0)
+        } else {
+            inputs.by_pset[1].get(sb_idx).copied().unwrap_or(0.0)
         }
     }
 }
@@ -2033,6 +2031,10 @@ pub struct AcplSubstreamState {
     pub alpha_diff: AcplDiffState,
     pub beta_diff: AcplDiffState,
     pub cpe: AcplCpeState,
+    pub ana_m: QmfAnalysisBank,
+    pub ana_s: QmfAnalysisBank,
+    pub syn_l: QmfSynthesisBank,
+    pub syn_r: QmfSynthesisBank,
 }
 
 impl AcplSubstreamState {
@@ -2041,6 +2043,10 @@ impl AcplSubstreamState {
             alpha_diff: AcplDiffState::new(),
             beta_diff: AcplDiffState::new(),
             cpe: AcplCpeState::new(DecorrelatorId::D0),
+            ana_m: QmfAnalysisBank::new(),
+            ana_s: QmfAnalysisBank::new(),
+            syn_l: QmfSynthesisBank::new(),
+            syn_r: QmfSynthesisBank::new(),
         }
     }
 }
@@ -2079,19 +2085,13 @@ pub fn run_acpl_1ch_pcm(
     if n_slots == 0 {
         return None;
     }
-    // Forward QMF analysis on the input PCM. `process_block` already
-    // returns the per-slot `[(re, im); 64]` columns we need.
-    let mut ana = QmfAnalysisBank::new();
-    let x0 = ana.process_block(pcm_in);
-    // Differential decode + dequantize ALPHA / BETA.
+    let x0 = state.ana_m.process_block(pcm_in);
     let alpha_q = differential_decode(&data.alpha1, cfg.num_param_bands, &mut state.alpha_diff);
     let beta_q = differential_decode(&data.beta1, cfg.num_param_bands, &mut state.beta_diff);
     let (alpha_dq, beta_dq) = dequantize_alpha_beta(&alpha_q, &beta_q, cfg.quant_mode);
     if alpha_dq.is_empty() {
         return None;
     }
-    // Run the §5.7.7.5 channel-pair element. ASPX_ACPL_2 has x1 == None
-    // (single ASPX channel — the spec's "1-channel A-CPL").
     let frame = AcplCpeFrame {
         x0: &x0,
         x1: None,
@@ -2106,14 +2106,11 @@ pub fn run_acpl_1ch_pcm(
         param_timeslots: &data.framing.param_timeslots,
     };
     let out = run_pseudocode_115_pair(&mut state.cpe, frame);
-    // Inverse QMF synthesis for both output channels.
-    let mut syn0 = QmfSynthesisBank::new();
-    let mut syn1 = QmfSynthesisBank::new();
     let mut left = Vec::with_capacity(pcm_in.len());
     let mut right = Vec::with_capacity(pcm_in.len());
     for ts in 0..n_slots {
-        left.extend_from_slice(&syn0.process_slot(&out.z0[ts]));
-        right.extend_from_slice(&syn1.process_slot(&out.z1[ts]));
+        left.extend_from_slice(&state.syn_l.process_slot(&out.z0[ts]));
+        right.extend_from_slice(&state.syn_r.process_slot(&out.z1[ts]));
     }
     Some((left, right))
 }
@@ -2153,10 +2150,8 @@ pub fn run_acpl_1ch_pcm_stereo(
     if n_slots == 0 {
         return None;
     }
-    let mut ana_m = QmfAnalysisBank::new();
-    let mut ana_s = QmfAnalysisBank::new();
-    let x0 = ana_m.process_block(pcm_m);
-    let x1 = ana_s.process_block(pcm_s);
+    let x0 = state.ana_m.process_block(pcm_m);
+    let x1 = state.ana_s.process_block(pcm_s);
     let alpha_q = differential_decode(&data.alpha1, cfg.num_param_bands, &mut state.alpha_diff);
     let beta_q = differential_decode(&data.beta1, cfg.num_param_bands, &mut state.beta_diff);
     let (alpha_dq, beta_dq) = dequantize_alpha_beta(&alpha_q, &beta_q, cfg.quant_mode);
@@ -2177,13 +2172,11 @@ pub fn run_acpl_1ch_pcm_stereo(
         param_timeslots: &data.framing.param_timeslots,
     };
     let out = run_pseudocode_115_pair(&mut state.cpe, frame);
-    let mut syn0 = QmfSynthesisBank::new();
-    let mut syn1 = QmfSynthesisBank::new();
     let mut left = Vec::with_capacity(pcm_m.len());
     let mut right = Vec::with_capacity(pcm_m.len());
     for ts in 0..n_slots {
-        left.extend_from_slice(&syn0.process_slot(&out.z0[ts]));
-        right.extend_from_slice(&syn1.process_slot(&out.z1[ts]));
+        left.extend_from_slice(&state.syn_l.process_slot(&out.z0[ts]));
+        right.extend_from_slice(&state.syn_r.process_slot(&out.z1[ts]));
     }
     Some((left, right))
 }

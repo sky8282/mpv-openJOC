@@ -116,7 +116,7 @@ const struct m_sub_options ad_ac4_conf = {
     },
 };
 
-#define AC4_PULL_BLOCK 512
+#define AC4_PULL_BLOCK 2048
 
 #define AC4_CTRL_MAGIC     0x43434F4Au
 #define AC4_UDP_VERSION_V1 1u
@@ -916,15 +916,19 @@ static bool emit(struct mp_filter *f)
     struct priv *p = f->priv;
     if (!p->stream || !mp_pin_in_needs_data(f->ppins[1]))
         return false;
+    int32_t avail = ac4_buffered(p->stream);
+    if (avail <= 0)
+        return false;
     if (!ensure_format(f))
         return false;
 
     poll_and_apply_controls(p);
 
+    int want = avail < AC4_PULL_BLOCK ? avail : AC4_PULL_BLOCK;
     struct mp_aframe *frame = mp_aframe_new_ref(p->fmt);
     if (!frame)
         return false;
-    if (mp_aframe_pool_allocate(p->pool, frame, AC4_PULL_BLOCK) < 0) {
+    if (mp_aframe_pool_allocate(p->pool, frame, want) < 0) {
         talloc_free(frame);
         return false;
     }
@@ -934,7 +938,7 @@ static bool emit(struct mp_filter *f)
         return false;
     }
 
-    int32_t rc = ac4_pull(p->stream, (float *)data[0], AC4_PULL_BLOCK);
+    int32_t rc = ac4_pull(p->stream, (float *)data[0], (uint32_t)want);
     if (rc < 0) {
         MP_ERR(f, "ac4 pull failed: %s\n", ac4_last_error_cstr());
         talloc_free(frame);

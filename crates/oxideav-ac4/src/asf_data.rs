@@ -26,7 +26,8 @@ use oxideav_core::bits::BitReader;
 use oxideav_core::{Error, Result};
 
 use crate::huffman::{
-    CB_DIM, UNSIGNED_CB, asf_fast_hcb, ext_decode, scalefac_tree, snf_tree,
+    CB_DIM, FastBitReader, UNSIGNED_CB, asf_fast_hcb, ext_decode, ext_decode_fast, scalefac_tree,
+    snf_tree,
 };
 use crate::tables::num_sfb_48;
 
@@ -70,8 +71,12 @@ pub fn parse_asf_section_data(
         .ok_or_else(|| Error::invalid("ac4: asf_section_data: unsupported transform_length"))?;
 
     let mut out = AsfSections {
+        sect_cb: Vec::with_capacity(8),
+        sect_start: Vec::with_capacity(8),
+        sect_end: Vec::with_capacity(8),
         sfb_cb: vec![0u8; max_sfb as usize],
-        ..Default::default()
+        num_sec: 0,
+        num_sec_lsf: 0,
     };
     let mut k: u32 = 0;
     while k < max_sfb {
@@ -159,16 +164,18 @@ pub fn parse_asf_spectral_data(
         if dim == 4 {
             if !unsig {
                 while k < sect_end_line {
-                    let q4 = lut[tree.decode(br)? as usize];
-                    if k + 4 <= end_bin {
-                        quant_spec[k] = q4[0] as i32;
-                        quant_spec[k + 1] = q4[1] as i32;
-                        quant_spec[k + 2] = q4[2] as i32;
-                        quant_spec[k + 3] = q4[3] as i32;
-                    } else {
-                        for t in 0..4 {
-                            if k + t < end_bin {
-                                quant_spec[k + t] = q4[t] as i32;
+                    let e = lut[tree.decode(br)? as usize];
+                    if e.nz != 0 {
+                        if k + 4 <= end_bin {
+                            quant_spec[k] = e.q[0] as i32;
+                            quant_spec[k + 1] = e.q[1] as i32;
+                            quant_spec[k + 2] = e.q[2] as i32;
+                            quant_spec[k + 3] = e.q[3] as i32;
+                        } else {
+                            for t in 0..4 {
+                                if k + t < end_bin {
+                                    quant_spec[k + t] = e.q[t] as i32;
+                                }
                             }
                         }
                     }
@@ -176,22 +183,52 @@ pub fn parse_asf_spectral_data(
                 }
             } else {
                 while k < sect_end_line {
-                    let q4 = lut[tree.decode(br)? as usize];
-                    let mut q0 = q4[0] as i32;
-                    let mut q1 = q4[1] as i32;
-                    let mut q2 = q4[2] as i32;
-                    let mut q3 = q4[3] as i32;
-                    if q0 != 0 && br.read_bit()? {
-                        q0 = -q0;
+                    let e = lut[tree.decode(br)? as usize];
+                    let nz = e.nz;
+                    if nz == 0 {
+                        k += 4;
+                        continue;
                     }
-                    if q1 != 0 && br.read_bit()? {
-                        q1 = -q1;
-                    }
-                    if q2 != 0 && br.read_bit()? {
-                        q2 = -q2;
-                    }
-                    if q3 != 0 && br.read_bit()? {
-                        q3 = -q3;
+                    let mut q0 = e.q[0] as i32;
+                    let mut q1 = e.q[1] as i32;
+                    let mut q2 = e.q[2] as i32;
+                    let mut q3 = e.q[3] as i32;
+                    if nz == 1 {
+                        if br.read_bit()? {
+                            if q0 != 0 {
+                                q0 = -q0;
+                            } else if q1 != 0 {
+                                q1 = -q1;
+                            } else if q2 != 0 {
+                                q2 = -q2;
+                            } else {
+                                q3 = -q3;
+                            }
+                        }
+                    } else {
+                        let signs = br.read_u32(u32::from(nz))?;
+                        let mut shift = nz;
+                        if q0 != 0 {
+                            shift -= 1;
+                            if (signs >> shift) & 1 != 0 {
+                                q0 = -q0;
+                            }
+                        }
+                        if q1 != 0 {
+                            shift -= 1;
+                            if (signs >> shift) & 1 != 0 {
+                                q1 = -q1;
+                            }
+                        }
+                        if q2 != 0 {
+                            shift -= 1;
+                            if (signs >> shift) & 1 != 0 {
+                                q2 = -q2;
+                            }
+                        }
+                        if q3 != 0 && (signs & 1) != 0 {
+                            q3 = -q3;
+                        }
                     }
                     if k + 4 <= end_bin {
                         quant_spec[k] = q0;
@@ -211,25 +248,43 @@ pub fn parse_asf_spectral_data(
             }
         } else if !unsig {
             while k < sect_end_line {
-                let q4 = lut[tree.decode(br)? as usize];
-                if k + 2 <= end_bin {
-                    quant_spec[k] = q4[0] as i32;
-                    quant_spec[k + 1] = q4[1] as i32;
-                } else if k < end_bin {
-                    quant_spec[k] = q4[0] as i32;
+                let e = lut[tree.decode(br)? as usize];
+                if e.nz != 0 {
+                    if k + 2 <= end_bin {
+                        quant_spec[k] = e.q[0] as i32;
+                        quant_spec[k + 1] = e.q[1] as i32;
+                    } else if k < end_bin {
+                        quant_spec[k] = e.q[0] as i32;
+                    }
                 }
                 k += 2;
             }
         } else if cb != 11 {
             while k < sect_end_line {
-                let q4 = lut[tree.decode(br)? as usize];
-                let mut q0 = q4[0] as i32;
-                let mut q1 = q4[1] as i32;
-                if q0 != 0 && br.read_bit()? {
-                    q0 = -q0;
+                let e = lut[tree.decode(br)? as usize];
+                let nz = e.nz;
+                if nz == 0 {
+                    k += 2;
+                    continue;
                 }
-                if q1 != 0 && br.read_bit()? {
-                    q1 = -q1;
+                let mut q0 = e.q[0] as i32;
+                let mut q1 = e.q[1] as i32;
+                if nz == 1 {
+                    if br.read_bit()? {
+                        if q0 != 0 {
+                            q0 = -q0;
+                        } else {
+                            q1 = -q1;
+                        }
+                    }
+                } else {
+                    let signs = br.read_u32(2)?;
+                    if (signs & 2) != 0 {
+                        q0 = -q0;
+                    }
+                    if (signs & 1) != 0 {
+                        q1 = -q1;
+                    }
                 }
                 if k + 2 <= end_bin {
                     quant_spec[k] = q0;
@@ -241,20 +296,36 @@ pub fn parse_asf_spectral_data(
             }
         } else {
             while k < sect_end_line {
-                let q4 = lut[tree.decode(br)? as usize];
-                let mut q0 = q4[0] as i32;
-                let mut q1 = q4[1] as i32;
-                if q0 != 0 && br.read_bit()? {
-                    q0 = -q0;
+                let e = lut[tree.decode(br)? as usize];
+                let nz = e.nz;
+                if nz == 0 {
+                    k += 2;
+                    continue;
                 }
-                if q1 != 0 && br.read_bit()? {
-                    q1 = -q1;
+                let mut q0 = e.q[0] as i32;
+                let mut q1 = e.q[1] as i32;
+                if nz == 1 {
+                    if br.read_bit()? {
+                        if q0 != 0 {
+                            q0 = -q0;
+                        } else {
+                            q1 = -q1;
+                        }
+                    }
+                } else {
+                    let signs = br.read_u32(2)?;
+                    if (signs & 2) != 0 {
+                        q0 = -q0;
+                    }
+                    if (signs & 1) != 0 {
+                        q1 = -q1;
+                    }
                 }
-                if q0 == 16 || q0 == -16 {
+                if e.q[0] == 16 {
                     let ext = ext_decode(br)? as i32;
                     q0 = if q0 < 0 { -ext } else { ext };
                 }
-                if q1 == 16 || q1 == -16 {
+                if e.q[1] == 16 {
                     let ext = ext_decode(br)? as i32;
                     q1 = if q1 < 0 { -ext } else { ext };
                 }
@@ -269,6 +340,9 @@ pub fn parse_asf_spectral_data(
         }
     }
     for sfb in 0..max_sfb as usize {
+        if sections.sfb_cb[sfb] == 0 {
+            continue;
+        }
         let a = sfb_offset[sfb] as usize;
         let b = (sfb_offset[sfb + 1] as usize).min(end_bin);
         let mut m: u32 = 0;
@@ -310,8 +384,7 @@ pub fn parse_asf_scalefac_data(
         } else {
             first_scf_found = true;
         }
-        let exp = (scale_factor as f32 - 160.0) * 0.25;
-        sf_gain[sfb] = exp.exp2();
+        sf_gain[sfb] = sf_gain_from_sf(scale_factor);
     }
     Ok(sf_gain)
 }
@@ -471,8 +544,7 @@ pub fn parse_asf_scalefac_data_grouped(
             } else {
                 first_scf_found = true;
             }
-            let exp = (scale_factor as f32 - 160.0) * 0.25;
-            sf_gain[sfb] = exp.exp2();
+            sf_gain[sfb] = sf_gain_from_sf(scale_factor);
         }
         out.push(sf_gain);
     }
@@ -525,14 +597,466 @@ pub fn parse_asf_snf_data_grouped(
     Ok(Some(out))
 }
 
+pub(crate) fn parse_asf_section_data_fast_into(
+    fbr: &mut FastBitReader<'_>,
+    transf_length_idx: u32,
+    transform_length: u32,
+    max_sfb: u32,
+    out: &mut AsfSections,
+) -> Result<()> {
+    let (n_sect_bits, sect_esc_val) = if transf_length_idx <= 2 {
+        (3u32, 7u32)
+    } else {
+        (5u32, 31u32)
+    };
+    let num_sfb = num_sfb_48(transform_length)
+        .ok_or_else(|| Error::invalid("ac4: asf_section_data: unsupported transform_length"))?;
+
+    out.sect_cb.clear();
+    out.sect_start.clear();
+    out.sect_end.clear();
+    out.sfb_cb.clear();
+    out.sfb_cb.resize(max_sfb as usize, 0u8);
+    out.num_sec = 0;
+    out.num_sec_lsf = 0;
+
+    let mut k: u32 = 0;
+    while k < max_sfb {
+        let sect_cb = fbr.read_u32(4)? as u8;
+        if sect_cb > 11 {
+            return Err(Error::invalid("ac4: asf_section_data: invalid codebook"));
+        }
+        let mut sect_len: u32 = 0;
+        loop {
+            let incr = fbr.read_u32(n_sect_bits)?;
+            sect_len += incr;
+            if incr != sect_esc_val {
+                break;
+            }
+        }
+        sect_len += 1;
+        let sect_start = k;
+        let sect_end = k + sect_len;
+        if sect_end > max_sfb {
+            return Err(Error::invalid("ac4: asf_section_data: section exceeds max_sfb"));
+        }
+        if sect_start < num_sfb && sect_end > num_sfb {
+            out.sect_cb.push(sect_cb);
+            out.sect_start.push(sect_start as u16);
+            out.sect_end.push(num_sfb as u16);
+            out.num_sec_lsf = out.sect_cb.len() as u32;
+            out.sect_cb.push(sect_cb);
+            out.sect_start.push(num_sfb as u16);
+            out.sect_end.push(sect_end as u16);
+            let hi = (sect_end as usize).min(out.sfb_cb.len());
+            out.sfb_cb[sect_start as usize..hi].fill(sect_cb);
+            k += sect_len;
+            continue;
+        }
+        out.sect_cb.push(sect_cb);
+        out.sect_start.push(sect_start as u16);
+        out.sect_end.push(sect_end as u16);
+        let hi = (sect_end as usize).min(out.sfb_cb.len());
+        out.sfb_cb[sect_start as usize..hi].fill(sect_cb);
+        k += sect_len;
+    }
+    out.num_sec = out.sect_cb.len() as u32;
+    if out.num_sec_lsf == 0 {
+        out.num_sec_lsf = out.num_sec;
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_asf_spectral_data_fast_into(
+    fbr: &mut FastBitReader<'_>,
+    sections: &AsfSections,
+    sfb_offset: &[u16],
+    max_sfb: u32,
+    quant_spec: &mut Vec<i32>,
+    max_quant_idx: &mut Vec<u32>,
+) -> Result<()> {
+    let end_bin = sfb_offset[max_sfb as usize] as usize;
+    if quant_spec.len() < end_bin {
+        quant_spec.resize(end_bin, 0i32);
+    } else {
+        quant_spec.truncate(end_bin);
+    }
+    let last = max_sfb as usize;
+    if max_quant_idx.len() < last {
+        max_quant_idx.resize(last, 0u32);
+    } else {
+        max_quant_idx.truncate(last);
+    }
+    let qspec = &mut quant_spec[..end_bin];
+    let mut covered = 0usize;
+    for i in 0..sections.num_sec_lsf as usize {
+        let cb = sections.sect_cb[i] as u32;
+        let sect_start_line = sfb_offset[(sections.sect_start[i] as usize).min(last)] as usize;
+        let sect_end_line = sfb_offset[(sections.sect_end[i] as usize).min(last)] as usize;
+        let end_line = sect_end_line.min(end_bin);
+        if end_line > covered {
+            covered = end_line;
+        }
+        if cb == 0 || cb > 11 {
+            if sect_start_line < end_line {
+                qspec[sect_start_line..end_line].fill(0);
+            }
+            continue;
+        }
+        let fast =
+            asf_fast_hcb(cb).ok_or_else(|| Error::invalid("ac4: asf_spectral_data: bad codebook"))?;
+        let tree = &fast.tree;
+        let lut = fast.qspec_lut.as_slice();
+        let dim = CB_DIM[cb as usize];
+        let unsig = UNSIGNED_CB[cb as usize];
+        let mut k = sect_start_line;
+        if dim == 4 {
+            if !unsig {
+                while k + 4 <= end_line {
+                    let e = lut[tree.decode_fast(fbr)? as usize];
+                    let dst = &mut qspec[k..k + 4];
+                    dst[0] = e.q[0] as i32;
+                    dst[1] = e.q[1] as i32;
+                    dst[2] = e.q[2] as i32;
+                    dst[3] = e.q[3] as i32;
+                    k += 4;
+                }
+                while k < sect_end_line {
+                    let e = lut[tree.decode_fast(fbr)? as usize];
+                    for t in 0..4 {
+                        if k + t < end_bin {
+                            qspec[k + t] = e.q[t] as i32;
+                        }
+                    }
+                    k += 4;
+                }
+            } else {
+                while k + 4 <= end_line {
+                    let e = lut[tree.decode_fast(fbr)? as usize];
+                    let nz = e.nz;
+                    let dst = &mut qspec[k..k + 4];
+                    if nz == 0 {
+                        dst[0] = 0;
+                        dst[1] = 0;
+                        dst[2] = 0;
+                        dst[3] = 0;
+                    } else {
+                        let mut q0 = e.q[0] as i32;
+                        let mut q1 = e.q[1] as i32;
+                        let mut q2 = e.q[2] as i32;
+                        let mut q3 = e.q[3] as i32;
+                        let mut s = fbr.read_u32(u32::from(nz))? << (32 - nz);
+                        let neg0 = (s as i32) >> 31;
+                        q0 = (q0 ^ neg0) - neg0;
+                        s <<= u32::from(q0 != 0);
+                        let neg1 = (s as i32) >> 31;
+                        q1 = (q1 ^ neg1) - neg1;
+                        s <<= u32::from(q1 != 0);
+                        let neg2 = (s as i32) >> 31;
+                        q2 = (q2 ^ neg2) - neg2;
+                        s <<= u32::from(q2 != 0);
+                        let neg3 = (s as i32) >> 31;
+                        q3 = (q3 ^ neg3) - neg3;
+                        dst[0] = q0;
+                        dst[1] = q1;
+                        dst[2] = q2;
+                        dst[3] = q3;
+                    }
+                    k += 4;
+                }
+                while k < sect_end_line {
+                    let e = lut[tree.decode_fast(fbr)? as usize];
+                    let nz = e.nz;
+                    let mut vals = [0i32; 4];
+                    if nz != 0 {
+                        let mut s = fbr.read_u32(u32::from(nz))? << (32 - nz);
+                        for t in 0..4 {
+                            let mut q = e.q[t] as i32;
+                            let neg = (s as i32) >> 31;
+                            q = (q ^ neg) - neg;
+                            s <<= u32::from(q != 0);
+                            vals[t] = q;
+                        }
+                    }
+                    for t in 0..4 {
+                        if k + t < end_bin {
+                            qspec[k + t] = vals[t];
+                        }
+                    }
+                    k += 4;
+                }
+            }
+        } else if !unsig {
+            while k + 2 <= end_line {
+                let e = lut[tree.decode_fast(fbr)? as usize];
+                let dst = &mut qspec[k..k + 2];
+                dst[0] = e.q[0] as i32;
+                dst[1] = e.q[1] as i32;
+                k += 2;
+            }
+            while k < sect_end_line {
+                let e = lut[tree.decode_fast(fbr)? as usize];
+                if k < end_bin {
+                    qspec[k] = e.q[0] as i32;
+                }
+                if k + 1 < end_bin {
+                    qspec[k + 1] = e.q[1] as i32;
+                }
+                k += 2;
+            }
+        } else if cb != 11 {
+            while k + 2 <= end_line {
+                let e = lut[tree.decode_fast(fbr)? as usize];
+                let nz = e.nz;
+                let dst = &mut qspec[k..k + 2];
+                if nz == 0 {
+                    dst[0] = 0;
+                    dst[1] = 0;
+                } else {
+                    let mut q0 = e.q[0] as i32;
+                    let mut q1 = e.q[1] as i32;
+                    let mut s = fbr.read_u32(u32::from(nz))? << (32 - nz);
+                    let neg0 = (s as i32) >> 31;
+                    q0 = (q0 ^ neg0) - neg0;
+                    s <<= u32::from(q0 != 0);
+                    let neg1 = (s as i32) >> 31;
+                    q1 = (q1 ^ neg1) - neg1;
+                    dst[0] = q0;
+                    dst[1] = q1;
+                }
+                k += 2;
+            }
+            while k < sect_end_line {
+                let e = lut[tree.decode_fast(fbr)? as usize];
+                let nz = e.nz;
+                let (mut q0, mut q1) = (0i32, 0i32);
+                if nz != 0 {
+                    q0 = e.q[0] as i32;
+                    q1 = e.q[1] as i32;
+                    let mut s = fbr.read_u32(u32::from(nz))? << (32 - nz);
+                    let neg0 = (s as i32) >> 31;
+                    q0 = (q0 ^ neg0) - neg0;
+                    s <<= u32::from(q0 != 0);
+                    let neg1 = (s as i32) >> 31;
+                    q1 = (q1 ^ neg1) - neg1;
+                }
+                if k < end_bin {
+                    qspec[k] = q0;
+                }
+                if k + 1 < end_bin {
+                    qspec[k + 1] = q1;
+                }
+                k += 2;
+            }
+        } else {
+            while k + 2 <= end_line {
+                let e = lut[tree.decode_fast(fbr)? as usize];
+                let nz = e.nz;
+                let dst = &mut qspec[k..k + 2];
+                if nz == 0 {
+                    dst[0] = 0;
+                    dst[1] = 0;
+                } else {
+                    let mut q0 = e.q[0] as i32;
+                    let mut q1 = e.q[1] as i32;
+                    let mut s = fbr.read_u32(u32::from(nz))? << (32 - nz);
+                    let neg0 = (s as i32) >> 31;
+                    q0 = (q0 ^ neg0) - neg0;
+                    s <<= u32::from(q0 != 0);
+                    let neg1 = (s as i32) >> 31;
+                    q1 = (q1 ^ neg1) - neg1;
+                    if ((e.q[0] | e.q[1]) & 16) != 0 {
+                        if e.q[0] == 16 {
+                            let ext = ext_decode_fast(fbr)? as i32;
+                            q0 = if q0 < 0 { -ext } else { ext };
+                        }
+                        if e.q[1] == 16 {
+                            let ext = ext_decode_fast(fbr)? as i32;
+                            q1 = if q1 < 0 { -ext } else { ext };
+                        }
+                    }
+                    dst[0] = q0;
+                    dst[1] = q1;
+                }
+                k += 2;
+            }
+            while k < sect_end_line {
+                let e = lut[tree.decode_fast(fbr)? as usize];
+                let nz = e.nz;
+                let (mut q0, mut q1) = (0i32, 0i32);
+                if nz != 0 {
+                    q0 = e.q[0] as i32;
+                    q1 = e.q[1] as i32;
+                    let mut s = fbr.read_u32(u32::from(nz))? << (32 - nz);
+                    let neg0 = (s as i32) >> 31;
+                    q0 = (q0 ^ neg0) - neg0;
+                    s <<= u32::from(q0 != 0);
+                    let neg1 = (s as i32) >> 31;
+                    q1 = (q1 ^ neg1) - neg1;
+                    if ((e.q[0] | e.q[1]) & 16) != 0 {
+                        if e.q[0] == 16 {
+                            let ext = ext_decode_fast(fbr)? as i32;
+                            q0 = if q0 < 0 { -ext } else { ext };
+                        }
+                        if e.q[1] == 16 {
+                            let ext = ext_decode_fast(fbr)? as i32;
+                            q1 = if q1 < 0 { -ext } else { ext };
+                        }
+                    }
+                }
+                if k < end_bin {
+                    qspec[k] = q0;
+                }
+                if k + 1 < end_bin {
+                    qspec[k + 1] = q1;
+                }
+                k += 2;
+            }
+        }
+    }
+    if covered < end_bin {
+        qspec[covered..end_bin].fill(0);
+    }
+    for sfb in 0..last {
+        if sections.sfb_cb[sfb] == 0 {
+            max_quant_idx[sfb] = 0;
+            continue;
+        }
+        let a = sfb_offset[sfb] as usize;
+        let b = (sfb_offset[sfb + 1] as usize).min(end_bin);
+        let mut m: u32 = 0;
+        for &q in &qspec[a..b] {
+            m = m.max(q.unsigned_abs());
+        }
+        max_quant_idx[sfb] = m;
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_asf_scalefac_data_grouped_fast_into(
+    fbr: &mut FastBitReader<'_>,
+    sections_per_group: &[AsfSections],
+    max_quant_idx_per_group: &[Vec<u32>],
+    max_sfb_per_group: &[u32],
+    transform_length_per_group: &[u32],
+    out: &mut Vec<Vec<f32>>,
+) -> Result<()> {
+    let n = sections_per_group.len();
+    if max_quant_idx_per_group.len() != n
+        || max_sfb_per_group.len() != n
+        || transform_length_per_group.len() != n
+    {
+        return Err(Error::invalid(
+            "ac4: asf_scalefac_data_grouped: inconsistent per-group slice lengths",
+        ));
+    }
+    let reference_scale_factor = fbr.read_u32(8)?;
+    let mut scale_factor: i32 = reference_scale_factor as i32;
+    let mut first_scf_found = false;
+    if out.len() < n {
+        out.resize_with(n, Vec::new);
+    }
+    let sf_tree = scalefac_tree();
+    for g in 0..n {
+        let max_sfb = max_sfb_per_group[g];
+        let tl = transform_length_per_group[g];
+        let num_sfb_lsf = num_sfb_48(tl)
+            .ok_or_else(|| Error::invalid("ac4: scalefac_grouped: bad transform_length"))?;
+        let max_sfb_eff = max_sfb.min(num_sfb_lsf);
+        let mqi = &max_quant_idx_per_group[g];
+        let sections = &sections_per_group[g];
+        let sf_gain = &mut out[g];
+        sf_gain.clear();
+        sf_gain.resize(max_sfb as usize, 0.0_f32);
+        for sfb in 0..max_sfb_eff as usize {
+            let cb = sections.sfb_cb[sfb];
+            if cb == 0 || mqi[sfb] == 0 {
+                continue;
+            }
+            if first_scf_found {
+                let cw_idx = sf_tree.decode_fast(fbr)?;
+                scale_factor += cw_idx as i32 - 60;
+            } else {
+                first_scf_found = true;
+            }
+            sf_gain[sfb] = sf_gain_from_sf(scale_factor);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_asf_snf_data_grouped_fast_into(
+    fbr: &mut FastBitReader<'_>,
+    sections_per_group: &[AsfSections],
+    max_quant_idx_per_group: &[Vec<u32>],
+    max_sfb_per_group: &[u32],
+    transform_length_per_group: &[u32],
+    out: &mut Vec<Vec<i32>>,
+) -> Result<bool> {
+    let n = sections_per_group.len();
+    if max_quant_idx_per_group.len() != n
+        || max_sfb_per_group.len() != n
+        || transform_length_per_group.len() != n
+    {
+        return Err(Error::invalid(
+            "ac4: asf_snf_data_grouped: inconsistent per-group slice lengths",
+        ));
+    }
+    if !fbr.read_bit()? {
+        return Ok(false);
+    }
+    if out.len() < n {
+        out.resize_with(n, Vec::new);
+    }
+    let tree = snf_tree();
+    for g in 0..n {
+        let max_sfb = max_sfb_per_group[g];
+        let tl = transform_length_per_group[g];
+        let num_sfb_lsf = num_sfb_48(tl)
+            .ok_or_else(|| Error::invalid("ac4: snf_grouped: bad transform_length"))?;
+        let max_sfb_eff = max_sfb.min(num_sfb_lsf);
+        let mqi = &max_quant_idx_per_group[g];
+        let sections = &sections_per_group[g];
+        let dpcm_snf = &mut out[g];
+        dpcm_snf.clear();
+        dpcm_snf.resize(max_sfb as usize, 0i32);
+        for sfb in 0..max_sfb_eff as usize {
+            let cb = sections.sfb_cb[sfb];
+            if cb == 0 || mqi[sfb] == 0 {
+                dpcm_snf[sfb] = tree.decode_fast(fbr)? as i32;
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Apply Pseudocode 18 (dequantisation reconstruction) to the raw
 /// quantised spectral lines and scale them by `sf_gain[sfb]`.
-fn pow43_table() -> &'static [f32; 1024] {
-    static T: std::sync::OnceLock<[f32; 1024]> = std::sync::OnceLock::new();
+#[inline]
+fn sf_gain_from_sf(sf: i32) -> f32 {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    if (0..256).contains(&sf) {
+        let lut = LUT.get_or_init(|| {
+            let mut t = [0.0f32; 256];
+            for (i, slot) in t.iter_mut().enumerate() {
+                *slot = ((i as f32 - 160.0) * 0.25).exp2();
+            }
+            t
+        });
+        lut[sf as usize]
+    } else {
+        ((sf as f32 - 160.0) * 0.25).exp2()
+    }
+}
+
+const POW43_LUT_LEN: usize = 8192;
+
+fn pow43_bits_table() -> &'static [u32; POW43_LUT_LEN] {
+    static T: std::sync::OnceLock<[u32; POW43_LUT_LEN]> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let mut t = [0.0f32; 1024];
+        let mut t = [0u32; POW43_LUT_LEN];
         for (i, slot) in t.iter_mut().enumerate() {
-            *slot = (i as f32).powf(4.0 / 3.0);
+            *slot = (i as f32).powf(4.0 / 3.0).to_bits();
         }
         t
     })
@@ -545,27 +1069,60 @@ pub(crate) fn dequantise_and_scale_into(
     max_sfb: u32,
     scaled: &mut [f32],
 ) {
-    let end_bin = (sfb_offset[max_sfb as usize] as usize).min(scaled.len());
-    let lut = pow43_table();
+    let end_bin = (sfb_offset[max_sfb as usize] as usize)
+        .min(scaled.len())
+        .min(quant_spec.len());
+    let lut = pow43_bits_table();
     for sfb in 0..max_sfb as usize {
         let gain = sf_gain[sfb];
         if gain == 0.0 {
             continue;
         }
-        let a = sfb_offset[sfb] as usize;
+        let a = (sfb_offset[sfb] as usize).min(end_bin);
         let b = (sfb_offset[sfb + 1] as usize).min(end_bin);
-        for k in a..b {
-            let q = quant_spec[k];
-            if q == 0 {
-                continue;
-            }
-            let mag = q.unsigned_abs() as usize;
-            let rec = if mag < lut.len() {
-                lut[mag]
+        let qs = &quant_spec[a..b];
+        let ds = &mut scaled[a..b];
+        let mut q_chunks = qs.chunks_exact(4);
+        let mut d_chunks = ds.chunks_exact_mut(4);
+        for (q4, d4) in (&mut q_chunks).zip(&mut d_chunks) {
+            let (q0, q1, q2, q3) = (q4[0], q4[1], q4[2], q4[3]);
+            let (a0, a1, a2, a3) = (
+                q0.unsigned_abs(),
+                q1.unsigned_abs(),
+                q2.unsigned_abs(),
+                q3.unsigned_abs(),
+            );
+            if (a0 | a1 | a2 | a3) < POW43_LUT_LEN as u32 {
+                let r0 = f32::from_bits(lut[a0 as usize] | ((q0 as u32) & 0x8000_0000));
+                let r1 = f32::from_bits(lut[a1 as usize] | ((q1 as u32) & 0x8000_0000));
+                let r2 = f32::from_bits(lut[a2 as usize] | ((q2 as u32) & 0x8000_0000));
+                let r3 = f32::from_bits(lut[a3 as usize] | ((q3 as u32) & 0x8000_0000));
+                d4[0] = r0 * gain;
+                d4[1] = r1 * gain;
+                d4[2] = r2 * gain;
+                d4[3] = r3 * gain;
             } else {
-                (mag as f32).powf(4.0 / 3.0)
-            };
-            scaled[k] = if q < 0 { -gain * rec } else { gain * rec };
+                for (dst, &q) in d4.iter_mut().zip(q4.iter()) {
+                    let mag = q.unsigned_abs();
+                    if mag < POW43_LUT_LEN as u32 {
+                        let r = f32::from_bits(lut[mag as usize] | ((q as u32) & 0x8000_0000));
+                        *dst = r * gain;
+                    } else {
+                        let rec = (mag as f32).powf(4.0 / 3.0);
+                        *dst = if q < 0 { -gain * rec } else { gain * rec };
+                    }
+                }
+            }
+        }
+        for (dst, &q) in d_chunks.into_remainder().iter_mut().zip(q_chunks.remainder()) {
+            let mag = q.unsigned_abs();
+            if mag < POW43_LUT_LEN as u32 {
+                let r = f32::from_bits(lut[mag as usize] | ((q as u32) & 0x8000_0000));
+                *dst = r * gain;
+            } else {
+                let rec = (mag as f32).powf(4.0 / 3.0);
+                *dst = if q < 0 { -gain * rec } else { gain * rec };
+            }
         }
     }
 }

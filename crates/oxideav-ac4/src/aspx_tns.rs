@@ -309,39 +309,82 @@ pub type Alphas = (Vec<(f32, f32)>, Vec<(f32, f32)>);
 /// the `ts - 2*i` and `ts - 2*j` indexing stays in-range for `i,j ≤ 2`
 /// when `ts >= ts_offset_hfadj`. The summation runs `ts` from
 /// `ts_offset_hfadj` to `q_low_ext[sb].len()` in steps of 2.
+#[inline]
+fn cov_row_5(row: &[(f32, f32)]) -> ((f64, f64), (f64, f64), f64, (f64, f64), f64) {
+    let n = row.len();
+    let mut c01 = (0.0_f64, 0.0_f64);
+    let mut c02 = (0.0_f64, 0.0_f64);
+    let mut c11 = 0.0_f64;
+    let mut c12 = (0.0_f64, 0.0_f64);
+    let mut c22 = 0.0_f64;
+    let mut ts = TS_OFFSET_HFADJ;
+    while ts < n {
+        let z0 = row[ts];
+        let z1 = row[ts - 2];
+        let z2 = row[ts - 4];
+        let (r0, i0) = (z0.0 as f64, z0.1 as f64);
+        let (r1, i1) = (z1.0 as f64, z1.1 as f64);
+        let (r2, i2) = (z2.0 as f64, z2.1 as f64);
+        c01.0 += r0 * r1 + i0 * i1;
+        c01.1 += i0 * r1 - r0 * i1;
+        c02.0 += r0 * r2 + i0 * i2;
+        c02.1 += i0 * r2 - r0 * i2;
+        c11 += r1 * r1 + i1 * i1;
+        c12.0 += r1 * r2 + i1 * i2;
+        c12.1 += i1 * r2 - r1 * i2;
+        c22 += r2 * r2 + i2 * i2;
+        ts += 2;
+    }
+    (c01, c02, c11, c12, c22)
+}
+
+#[inline]
+fn alphas_from_cov5(
+    c01: (f64, f64),
+    c02: (f64, f64),
+    c11: f64,
+    c12: (f64, f64),
+    c22: f64,
+) -> ((f32, f32), (f32, f32)) {
+    let one_over_eps = 1.0_f64 / (1.0 + EPSILON_INV);
+    let mag12_sq = c12.0 * c12.0 + c12.1 * c12.1;
+    let denom = c22 * c11 - mag12_sq * one_over_eps;
+    let mut a1 = (0.0_f64, 0.0_f64);
+    if denom != 0.0 {
+        let inv_d = 1.0 / denom;
+        let p1r = c01.0 * c12.0 - c01.1 * c12.1;
+        let p1i = c01.0 * c12.1 + c01.1 * c12.0;
+        a1.0 = (p1r - c02.0 * c11) * inv_d;
+        a1.1 = (p1i - c02.1 * c11) * inv_d;
+    }
+    let mut a0 = (0.0_f64, 0.0_f64);
+    if c11 != 0.0 {
+        let inv11 = 1.0 / c11;
+        let pr = a1.0 * c12.0 + a1.1 * c12.1;
+        let pi = a1.1 * c12.0 - a1.0 * c12.1;
+        a0.0 = (-c01.0 + pr) * inv11;
+        a0.1 = (-c01.1 + pi) * inv11;
+    }
+    if a0.0 * a0.0 + a0.1 * a0.1 >= 16.0 || a1.0 * a1.0 + a1.1 * a1.1 >= 16.0 {
+        ((0.0, 0.0), (0.0, 0.0))
+    } else {
+        ((a0.0 as f32, a0.1 as f32), (a1.0 as f32, a1.1 as f32))
+    }
+}
+
 pub fn compute_covariance(q_low_ext: &[Vec<(f32, f32)>], sba: u32) -> Vec<CovMatrix> {
     let mut cov: Vec<CovMatrix> = vec![[[(0.0, 0.0); 3]; 3]; sba as usize];
-    #[allow(clippy::needless_range_loop)] // Pseudocode 86 cov[sb][i][j]
     for sb in 0..(sba as usize) {
         if sb >= q_low_ext.len() {
             continue;
         }
-        let row = &q_low_ext[sb];
-        let n = row.len();
-        for i in 0..3 {
-            for j in 1..3 {
-                let mut acc = (0.0_f64, 0.0_f64);
-                let mut ts = TS_OFFSET_HFADJ;
-                while ts < n {
-                    let a_idx = ts.wrapping_sub(2 * i);
-                    let b_idx = ts.wrapping_sub(2 * j);
-                    // Both indices must be in [0, n).
-                    if a_idx < n && b_idx < n {
-                        let a = row[a_idx];
-                        let b = row[b_idx];
-                        // a * cplx_conj(b) = (a.re + j a.im)(b.re - j b.im)
-                        //                  = (a.re*b.re + a.im*b.im) +
-                        //                    j (a.im*b.re - a.re*b.im)
-                        let re = a.0 as f64 * b.0 as f64 + a.1 as f64 * b.1 as f64;
-                        let im = a.1 as f64 * b.0 as f64 - a.0 as f64 * b.1 as f64;
-                        acc.0 += re;
-                        acc.1 += im;
-                    }
-                    ts += 2;
-                }
-                cov[sb][i][j] = acc;
-            }
-        }
+        let (c01, c02, c11, c12, c22) = cov_row_5(&q_low_ext[sb]);
+        cov[sb][0][1] = c01;
+        cov[sb][0][2] = c02;
+        cov[sb][1][1] = (c11, 0.0);
+        cov[sb][1][2] = c12;
+        cov[sb][2][1] = (c12.0, -c12.1);
+        cov[sb][2][2] = (c22, 0.0);
     }
     cov
 }
@@ -570,6 +613,217 @@ pub fn hf_tile_tns(
         }
     }
     q_high
+}
+
+#[derive(Default)]
+struct TnsScratch {
+    q_low_ext: Vec<(f32, f32)>,
+    alpha0: Vec<(f32, f32)>,
+    alpha1: Vec<(f32, f32)>,
+    chirp: Vec<f32>,
+    pow_env: Vec<f64>,
+    gain_vec: Vec<f32>,
+}
+
+thread_local! {
+    static TNS_SCRATCH: std::cell::RefCell<TnsScratch> =
+        std::cell::RefCell::new(TnsScratch::default());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_tns_inplace(
+    q: &mut [Vec<(f32, f32)>],
+    q_low_prev: &[Vec<(f32, f32)>],
+    patches: &crate::aspx::AspxPatchTables,
+    sbg_noise: &[u32],
+    tna_mode: &[u8],
+    preflat: bool,
+    sba: u32,
+    sbx: u32,
+    sbz: u32,
+    atsg_sig: &[u32],
+    num_ts_in_ats: u32,
+    state: &mut AspxTnsState,
+) {
+    TNS_SCRATCH.with(|cell| {
+        let mut sc_guard = cell.borrow_mut();
+        let sc = &mut *sc_guard;
+
+        let n_tna = tna_mode.len();
+        sc.chirp.resize(n_tna, 0.0);
+        for sbg in 0..n_tna {
+            let curr = (tna_mode[sbg] & 0x03) as usize;
+            let prev = state.tna_mode_prev.get(sbg).copied().unwrap_or(0) as usize & 0x03;
+            let mut new_chirp = TAB_NEW_CHIRP[prev][curr];
+            let prev_chirp = state.chirp_prev.get(sbg).copied().unwrap_or(0.0_f32);
+            if new_chirp < prev_chirp {
+                new_chirp = 0.75_f32 * new_chirp + 0.25_f32 * prev_chirp;
+            } else {
+                new_chirp = 0.90625_f32 * new_chirp + 0.09375_f32 * prev_chirp;
+            }
+            sc.chirp[sbg] = if new_chirp < 0.015625_f32 {
+                0.0
+            } else {
+                new_chirp
+            };
+        }
+        state.tna_mode_prev.clear();
+        state.tna_mode_prev.extend_from_slice(tna_mode);
+        state.chirp_prev.clear();
+        state.chirp_prev.extend_from_slice(&sc.chirp);
+
+        if atsg_sig.len() < 2 {
+            return;
+        }
+        let sba_u = sba as usize;
+        let sbx_u = sbx as usize;
+        let sbz_u = (sbz as usize).min(q.len());
+        let n_cur = q.iter().take(sba_u).map(|r| r.len()).max().unwrap_or(0);
+        let n_ext = n_cur + TS_OFFSET_HFADJ;
+        let total_ext = sba_u * n_ext;
+        if sc.q_low_ext.len() < total_ext {
+            sc.q_low_ext.resize(total_ext, (0.0, 0.0));
+        }
+        sc.alpha0.resize(sba_u, (0.0, 0.0));
+        sc.alpha1.resize(sba_u, (0.0, 0.0));
+
+        for sb in 0..sba_u {
+            let row = &mut sc.q_low_ext[sb * n_ext..(sb + 1) * n_ext];
+            row[..TS_OFFSET_HFADJ].fill((0.0, 0.0));
+            if sb < q_low_prev.len() && !q_low_prev[sb].is_empty() {
+                let prev = &q_low_prev[sb];
+                let off = prev.len().saturating_sub(TS_OFFSET_HFADJ);
+                let take = (prev.len() - off).min(TS_OFFSET_HFADJ);
+                row[..take].copy_from_slice(&prev[off..off + take]);
+            }
+            let copy_len = if sb < q.len() {
+                let cur = &q[sb];
+                let len = cur.len().min(n_cur);
+                row[TS_OFFSET_HFADJ..TS_OFFSET_HFADJ + len].copy_from_slice(&cur[..len]);
+                len
+            } else {
+                0
+            };
+            if copy_len < n_cur {
+                row[TS_OFFSET_HFADJ + copy_len..n_ext].fill((0.0, 0.0));
+            }
+            let (c01, c02, c11, c12, c22) = cov_row_5(row);
+            let (a0, a1) = alphas_from_cov5(c01, c02, c11, c12, c22);
+            sc.alpha0[sb] = a0;
+            sc.alpha1[sb] = a1;
+        }
+
+        let ts_lo = (atsg_sig[0] * num_ts_in_ats) as usize;
+        let ts_hi = (atsg_sig[atsg_sig.len() - 1] * num_ts_in_ats) as usize;
+
+        let has_preflat = preflat && sbx_u > 0 && ts_hi > ts_lo;
+        if has_preflat {
+            let denom = (ts_hi - ts_lo) as f64;
+            sc.pow_env.resize(sbx_u, 0.0);
+            sc.gain_vec.resize(sbx_u, 1.0);
+            let mut mean_energy = 0.0_f64;
+            for sb in 0..sbx_u {
+                let mut acc = 0.0_f64;
+                if sb < q.len() {
+                    let row = &q[sb];
+                    let lo = ts_lo.min(row.len());
+                    let hi = ts_hi.min(row.len());
+                    for &(re, im) in &row[lo..hi] {
+                        acc += (re as f64) * (re as f64) + (im as f64) * (im as f64);
+                    }
+                }
+                let pe = 10.0 * (acc / denom + 1.0).log10();
+                sc.pow_env[sb] = pe;
+                mean_energy += pe;
+            }
+            mean_energy /= sbx_u as f64;
+            let poly = polynomial_fit_3(sbx_u, &sc.pow_env[..sbx_u]);
+            for sb in 0..sbx_u {
+                let x = sb as f64;
+                let slope = poly[3] + poly[2] * x + poly[1] * x * x + poly[0] * x * x * x;
+                sc.gain_vec[sb] = 10.0_f64.powf((mean_energy - slope) / 20.0) as f32;
+            }
+        }
+
+        let mut sum_sb_patches: u32 = 0;
+        let mut g: usize = 0;
+        for i in 0..(patches.num_sbg_patches as usize) {
+            let n_patch = patches.sbg_patch_num_sb[i];
+            let start_sb = patches.sbg_patch_start_sb[i];
+            for sb_off in 0..n_patch {
+                let sb_high = sbx + sum_sb_patches + sb_off;
+                let sb_high_u = sb_high as usize;
+                if sb_high_u >= sbz_u {
+                    continue;
+                }
+                while g + 1 < sbg_noise.len() && sbg_noise[g + 1] == sb_high {
+                    g += 1;
+                }
+                let p = (start_sb + sb_off) as usize;
+                if p >= sba_u {
+                    continue;
+                }
+                let src = &sc.q_low_ext[p * n_ext..(p + 1) * n_ext];
+                let dst = &mut q[sb_high_u];
+                let hi = ts_hi.min(dst.len()).min(n_cur);
+                if ts_lo >= hi {
+                    continue;
+                }
+                let c = sc.chirp.get(g).copied().unwrap_or(0.0);
+                let inv_g = if has_preflat {
+                    let gv = sc.gain_vec.get(p).copied().unwrap_or(1.0);
+                    if gv != 0.0 { 1.0 / gv } else { 1.0 }
+                } else {
+                    1.0
+                };
+                if c > 0.0 {
+                    let a0 = sc.alpha0[p];
+                    let a1 = sc.alpha1[p];
+                    let ca0r = c * a0.0;
+                    let ca0i = c * a0.1;
+                    let c2 = c * c;
+                    let c2a1r = c2 * a1.0;
+                    let c2a1i = c2 * a1.1;
+                    if inv_g == 1.0 {
+                        for ts in ts_lo..hi {
+                            let n = ts + TS_OFFSET_HFADJ;
+                            let mut sr = src[n].0;
+                            let mut si = src[n].1;
+                            let z0 = src[n - 2];
+                            sr += ca0r * z0.0 - ca0i * z0.1;
+                            si += ca0r * z0.1 + ca0i * z0.0;
+                            let z1 = src[n - 4];
+                            sr += c2a1r * z1.0 - c2a1i * z1.1;
+                            si += c2a1r * z1.1 + c2a1i * z1.0;
+                            dst[ts] = (sr, si);
+                        }
+                    } else {
+                        for ts in ts_lo..hi {
+                            let n = ts + TS_OFFSET_HFADJ;
+                            let mut sr = src[n].0;
+                            let mut si = src[n].1;
+                            let z0 = src[n - 2];
+                            sr += ca0r * z0.0 - ca0i * z0.1;
+                            si += ca0r * z0.1 + ca0i * z0.0;
+                            let z1 = src[n - 4];
+                            sr += c2a1r * z1.0 - c2a1i * z1.1;
+                            si += c2a1r * z1.1 + c2a1i * z1.0;
+                            dst[ts] = (sr * inv_g, si * inv_g);
+                        }
+                    }
+                } else if inv_g == 1.0 {
+                    dst[ts_lo..hi]
+                        .copy_from_slice(&src[ts_lo + TS_OFFSET_HFADJ..hi + TS_OFFSET_HFADJ]);
+                } else {
+                    for ts in ts_lo..hi {
+                        let s = src[ts + TS_OFFSET_HFADJ];
+                        dst[ts] = (s.0 * inv_g, s.1 * inv_g);
+                    }
+                }
+            }
+            sum_sb_patches += n_patch;
+        }
+    });
 }
 
 #[cfg(test)]

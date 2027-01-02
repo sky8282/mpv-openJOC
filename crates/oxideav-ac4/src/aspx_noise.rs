@@ -570,22 +570,21 @@ pub struct QmfNoise {
 /// State carried across A-SPX intervals for the noise generator.
 #[derive(Debug, Clone, Default)]
 pub struct NoiseGenState {
-    /// `noise_idx_prev[sb][ts]` — per Pseudocode 103, the last
-    /// `noise_idx` from the previous A-SPX interval. `None` on the
-    /// first frame ("master_reset" in Pseudocode 103 == 1).
     pub prev: Option<Vec<Vec<u32>>>,
+    last_range: (usize, usize, usize, usize),
 }
 
 impl NoiseGenState {
-    /// Construct a fresh state (first-frame, `master_reset` semantics).
     pub fn new() -> Self {
-        Self { prev: None }
+        Self {
+            prev: None,
+            last_range: (0, 0, 0, 0),
+        }
     }
 
-    /// Reset the state to the "master_reset == 1" initial condition
-    /// (§5.7.6.3.1.1).
     pub fn reset(&mut self) {
         self.prev = None;
+        self.last_range = (0, 0, 0, 0);
     }
 }
 
@@ -720,8 +719,13 @@ pub fn generate_qmf_noise(
             qmf_noise[sb_abs][ts as usize] = (lev * nre, lev * nim);
         }
     }
-    // Advance state: store last_indices for the next call.
     state.prev = Some(last_indices.clone());
+    state.last_range = (
+        sbx as usize,
+        (sbx + num_sb_aspx).min(num_qmf_subbands) as usize,
+        ts_start as usize,
+        ts_end as usize,
+    );
     QmfNoise {
         qmf_noise,
         last_indices,
@@ -759,6 +763,113 @@ pub fn add_qmf_noise(
         for ts in ts_start..hi {
             dst[ts].0 += src[ts].0;
             dst[ts].1 += src[ts].1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inject_qmf_noise_inplace(
+    y: &mut [Vec<(f32, f32)>],
+    noise_lev_sb_adj: &[Vec<f32>],
+    atsg_sig: &[u32],
+    atsg_noise: &[u32],
+    num_ts_in_ats: u32,
+    num_qmf_subbands: u32,
+    sbx: u32,
+    sbz: u32,
+    num_sb_aspx: u32,
+    state: &mut NoiseGenState,
+) {
+    let num_atsg_sig = atsg_sig.len().saturating_sub(1);
+    if num_atsg_sig == 0 || num_sb_aspx == 0 {
+        return;
+    }
+    let ts_start = atsg_sig[0].saturating_mul(num_ts_in_ats);
+    let ts_end = atsg_sig[num_atsg_sig].saturating_mul(num_ts_in_ats);
+    let ts_total = ts_end as usize;
+    let n_qmf = num_qmf_subbands as usize;
+    let sbx_u = sbx as usize;
+    let sb_end = (sbx_u + num_sb_aspx as usize).min(n_qmf);
+    let ts_start_u = ts_start as usize;
+
+    let mat = match state.prev.as_mut() {
+        Some(mat) => {
+            let (old_sbx, old_sb_end, old_ts_s, old_ts_e) = if state.last_range == (0, 0, 0, 0) {
+                (0, mat.len(), 0, ts_total)
+            } else {
+                state.last_range
+            };
+            if mat.len() != n_qmf {
+                *mat = (0..n_qmf).map(|_| vec![0u32; ts_total]).collect();
+            } else {
+                for row in mat.iter_mut() {
+                    if row.len() != ts_total {
+                        row.resize(ts_total, 0);
+                    }
+                }
+                if (old_sbx, old_sb_end, old_ts_s, old_ts_e) != (sbx_u, sb_end, ts_start_u, ts_total)
+                {
+                    let clr_hi = old_sb_end.min(n_qmf);
+                    for (sb, row) in mat.iter_mut().enumerate().take(clr_hi).skip(old_sbx) {
+                        if sb < sbx_u || sb >= sb_end {
+                            let lo = old_ts_s.min(ts_total);
+                            let hi = old_ts_e.min(ts_total);
+                            if lo < hi {
+                                row[lo..hi].fill(0);
+                            }
+                        } else {
+                            let lo = old_ts_s.min(ts_start_u).min(ts_total);
+                            let hi = old_ts_e.min(ts_start_u).min(ts_total);
+                            if lo < hi {
+                                row[lo..hi].fill(0);
+                            }
+                        }
+                    }
+                }
+            }
+            mat
+        }
+        None => state
+            .prev
+            .insert((0..n_qmf).map(|_| vec![0u32; ts_total]).collect()),
+    };
+    state.last_range = (sbx_u, sb_end, ts_start_u, ts_total);
+
+    let num_atsg_noise = atsg_noise.len().saturating_sub(1);
+    let mut atsg_noise_idx: usize = 0;
+    let add_sb_end = (sbz as usize).min(y.len()).min(n_qmf);
+    for ts in ts_start..ts_end {
+        while atsg_noise_idx + 1 < num_atsg_noise
+            && ts >= atsg_noise[atsg_noise_idx + 1].saturating_mul(num_ts_in_ats)
+        {
+            atsg_noise_idx += 1;
+        }
+        let ts_u = ts as usize;
+        for sb in 0..(sb_end - sbx_u) {
+            let sb_abs = sb + sbx_u;
+            let prev = mat[sb_abs][ts_u];
+            let idx = noise_idx(
+                sb_abs as u32,
+                ts,
+                atsg_sig[0],
+                num_ts_in_ats,
+                num_sb_aspx,
+                Some(prev),
+            );
+            mat[sb_abs][ts_u] = idx;
+            if sb_abs < add_sb_end && ts_u < y[sb_abs].len() {
+                let lev = noise_lev_sb_adj
+                    .get(sb)
+                    .and_then(|row| row.get(atsg_noise_idx))
+                    .copied()
+                    .unwrap_or(0.0);
+                if lev != 0.0 {
+                    let (nre, nim) = ASPX_NOISE_TABLE[idx as usize];
+                    let dst = &mut y[sb_abs][ts_u];
+                    dst.0 += lev * nre;
+                    dst.1 += lev * nim;
+                }
+            }
         }
     }
 }

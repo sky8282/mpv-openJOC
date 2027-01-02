@@ -2014,19 +2014,8 @@ pub fn parse_mono_audio_data_outer_stateful(
         // I-frame's state but the syntax still reads it — keep parsing.
     }
     if let SpecFrontend::Ssf = frontend {
-        // §4.2.9 / Tables 43-46 — invoke the SSF bitstream walker.
-        // The SSF frame configuration is derived from `frame_len_base`
-        // assuming the 48 kHz family (the only one currently driven by
-        // the foundation TOC); 44.1 kHz support arrives with the
-        // HSF-extension wiring. A None here means the frame length
-        // doesn't map to any Annex C.1 / Table 112 row, in which case
-        // we silently skip the SSF body — the same shape the
-        // pre-round-30 walker had.
+        let mut body_ok = false;
         if let Some(cfg) = crate::ssf::SsfFrameConfig::from_frame_len_base(frame_len_base) {
-            // Round 32: borrow the persistent channel-0 SSF walker
-            // state from the caller when supplied so RNG / env_prev /
-            // predictor-lag history carries across frames; otherwise
-            // fall back to a stack-local one (same shape as before).
             let mut local = crate::ssf::SsfChannelState::new();
             let state: &mut crate::ssf::SsfChannelState = match ssf_states {
                 Some(slice) if !slice.is_empty() => &mut slice[0],
@@ -2034,7 +2023,14 @@ pub fn parse_mono_audio_data_outer_stateful(
             };
             if let Ok(d) = crate::ssf::parse_ssf_data(br, b_iframe, &cfg, state) {
                 tools.ssf_data_primary = Some(d);
+                body_ok = true;
             }
+        }
+        if mode != MonoCodecMode::Simple
+            && body_ok
+            && let Some(cfg) = tools.aspx_config
+        {
+            let _ = parse_aspx_data_1ch_body(br, tools, &cfg, b_iframe, frame_len_base);
         }
         return Ok(());
     }
@@ -2751,14 +2747,13 @@ fn parse_aspx_acpl1_mdct_body(
     tools: &mut SubstreamTools,
     frame_len_base: u32,
 ) -> bool {
-    parse_aspx_acpl1_mdct_body_stateful(br, tools, frame_len_base, None)
+    parse_aspx_acpl1_mdct_body_stateful(br, tools, false, frame_len_base, None)
 }
 
-/// Stateful variant of [`parse_aspx_acpl1_mdct_body`]. Same SSF
-/// state-borrow semantics as [`parse_stereo_data_body_stateful`].
 fn parse_aspx_acpl1_mdct_body_stateful(
     br: &mut BitReader<'_>,
     tools: &mut SubstreamTools,
+    b_iframe: bool,
     frame_len_base: u32,
     ssf_states: Option<&mut [crate::ssf::SsfChannelState]>,
 ) -> bool {
@@ -2768,8 +2763,6 @@ fn parse_aspx_acpl1_mdct_body_stateful(
     };
     tools.mdct_stereo_proc = b_mdct_stereo;
     if b_mdct_stereo {
-        // Joint MDCT: shared transform shell, sf_info(ASF, 1, 0), then
-        // chparam_info().
         tools.spec_frontend_primary = Some(SpecFrontend::Asf);
         tools.spec_frontend_secondary = Some(SpecFrontend::Asf);
         let ti = match parse_asf_transform_info(br, frame_len_base) {
@@ -2778,41 +2771,27 @@ fn parse_aspx_acpl1_mdct_body_stateful(
         };
         tools.transform_info_primary = Some(ti);
         tools.transform_info_secondary = Some(ti);
-        // sf_info(ASF, 1, 0): b_dual_maxsfb = 1, b_side_limited = 0 —
-        // the M channel uses max_sfb[0] (and any per-window max_sfb[1]
-        // for non-long frames), the S channel uses max_sfb_side[0].
         let psy = match parse_asf_psy_info(br, &ti, frame_len_base, true, false) {
             Ok(p) => p,
             Err(_) => return false,
         };
         tools.psy_info_primary = Some(psy.clone());
         tools.psy_info_secondary = Some(psy.clone());
-        // chparam_info(): drive ms_used / sap_data over the per-group
-        // bound. The spec's `get_max_sfb(g)` (Pseudocode 5) returns
-        // `max_sfb_side` for the side-channel decode and `max_sfb` for
-        // the main; chparam_info itself runs at the joint shell, so we
-        // use the side bound (the safer / smaller of the two — the M
-        // channel's extra bands beyond max_sfb_side carry only the M
-        // residual and don't have a meaningful M/S flag).
-        let max_sfb_g = psy.max_sfb_side_0.min(psy.max_sfb_0);
-        let cp = match parse_chparam_info(br, &[max_sfb_g]) {
+        let max_sfb_g0 = psy.max_sfb_side_0.min(psy.max_sfb_0);
+        let max_sfb_g1 = psy.max_sfb_side_1.min(psy.max_sfb_1);
+        let grid = crate::asf_blocks::AsfLayout::new(&ti, &psy, max_sfb_g0, max_sfb_g1)
+            .map(|l| l.grid())
+            .unwrap_or_else(|| vec![max_sfb_g0]);
+        let cp = match parse_chparam_info(br, &grid) {
             Ok(c) => c,
             Err(_) => return false,
         };
-        // Mirror simple-mode `ms_used` into `tools.ms_used` (group 0)
-        // for callers that only care about the per-sfb flag array.
         if cp.mode() == SapMode::MsUsed && !cp.ms_used.is_empty() {
-            tools.ms_used = Some(cp.ms_used[0].clone());
+            tools.ms_used = Some(cp.ms_used.concat());
         }
         tools.chparam_info = Some(cp);
-        // sf_data(M); sf_data(S). Each channel has its own max_sfb (M
-        // uses max_sfb_0, S uses max_sfb_side_0). We reuse the
-        // mono-body decoder for each since the section / spectral /
-        // scalefac / snf streams are independent here (the joint-MDCT
-        // M/S coupling is parametrised by chparam_info — the residual
-        // MDCT is per-channel). Both long-frame and short-frame /
-        // grouped (`num_window_groups > 1`) shapes are supported.
-        let m_body = decode_asf_mono_body_for_max_sfb(br, &ti, &psy, psy.max_sfb_0);
+        let m_body =
+            decode_asf_mono_body_for_max_sfb(br, &ti, &psy, psy.max_sfb_0, psy.max_sfb_1);
         let m_ok = m_body.is_some();
         if let Some(s) = m_body {
             tools.scaled_spec_primary = Some(s);
@@ -2820,15 +2799,19 @@ fn parse_aspx_acpl1_mdct_body_stateful(
         if !m_ok {
             return false;
         }
-        let s_body = decode_asf_mono_body_for_max_sfb(br, &ti, &psy, psy.max_sfb_side_0);
+        let s_body = decode_asf_mono_body_for_max_sfb(
+            br,
+            &ti,
+            &psy,
+            psy.max_sfb_side_0,
+            psy.max_sfb_side_1,
+        );
         let s_ok = s_body.is_some();
         if let Some(s) = s_body {
             tools.scaled_spec_secondary = Some(s);
         }
         s_ok
     } else {
-        // Independent stereo MDCT: spec_frontend_m + sf_info(?, 0, 0),
-        // spec_frontend_s + sf_info(?, 0, 1).
         let m_bit = match br.read_u32(1) {
             Ok(v) => v,
             Err(_) => return false,
@@ -2843,8 +2826,6 @@ fn parse_aspx_acpl1_mdct_body_stateful(
             };
             tools.transform_info_primary = Some(ti);
             ti_m = Some(ti);
-            // sf_info(spec_frontend_m, 0, 0): b_dual_maxsfb = 0,
-            // b_side_limited = 0 — main channel uses max_sfb[0].
             let psy = match parse_asf_psy_info(br, &ti, frame_len_base, false, false) {
                 Ok(p) => p,
                 Err(_) => return false,
@@ -2865,19 +2846,12 @@ fn parse_aspx_acpl1_mdct_body_stateful(
             };
             tools.transform_info_secondary = Some(ti);
             ti_s = Some(ti);
-            // sf_info(spec_frontend_s, 0, 1): b_dual_maxsfb = 0,
-            // b_side_limited = 1 — side channel uses max_sfb_side[0]
-            // (deposited into psy.max_sfb_0 by parse_asf_psy_info).
             let psy = match parse_asf_psy_info(br, &ti, frame_len_base, false, true) {
                 Ok(p) => p,
                 Err(_) => return false,
             };
             tools.psy_info_secondary = Some(psy);
         }
-        // sf_data(M); sf_data(S). Both channels are independent.
-        // Round 32: borrow per-channel SSF walker state from the
-        // caller-supplied slice when present so dither/noise RNG +
-        // env_prev + predictor lag history persist across frames.
         let mut local_m = crate::ssf::SsfChannelState::new();
         let mut local_s = crate::ssf::SsfChannelState::new();
         let (state_m_ref, state_s_ref): (
@@ -2898,10 +2872,8 @@ fn parse_aspx_acpl1_mdct_body_stateful(
                 None => return false,
             }
         } else if matches!(m_fe, SpecFrontend::Ssf) {
-            // §4.2.9 SSF body for the M channel of an ASPX_ACPL_1 split
-            // residual layer.
             if let Some(cfg) = crate::ssf::SsfFrameConfig::from_frame_len_base(frame_len_base) {
-                match crate::ssf::parse_ssf_data(br, false, &cfg, state_m_ref) {
+                match crate::ssf::parse_ssf_data(br, b_iframe, &cfg, state_m_ref) {
                     Ok(d) => tools.ssf_data_primary = Some(d),
                     Err(_) => return false,
                 }
@@ -2917,7 +2889,7 @@ fn parse_aspx_acpl1_mdct_body_stateful(
             }
         } else if matches!(s_fe, SpecFrontend::Ssf) {
             if let Some(cfg) = crate::ssf::SsfFrameConfig::from_frame_len_base(frame_len_base) {
-                match crate::ssf::parse_ssf_data(br, false, &cfg, state_s_ref) {
+                match crate::ssf::parse_ssf_data(br, b_iframe, &cfg, state_s_ref) {
                     Ok(d) => tools.ssf_data_secondary = Some(d),
                     Err(_) => return false,
                 }
@@ -2929,8 +2901,6 @@ fn parse_aspx_acpl1_mdct_body_stateful(
     }
 }
 
-/// Decode one `sf_data(ASF)` body for whatever block arrangement
-/// `ti` / `psy` describe.
 fn decode_asf_mono_body_dispatch(
     br: &mut BitReader<'_>,
     ti: &AsfTransformInfo,
@@ -2939,16 +2909,14 @@ fn decode_asf_mono_body_dispatch(
     decode_asf_grouped_mono_body_with_max_sfb(br, ti, psy, psy.max_sfb_0, psy.max_sfb_1)
 }
 
-/// Same as [`decode_asf_mono_body_dispatch`] but with an explicit
-/// `max_sfb` for both frame halves (the joint-MDCT residual layer's
-/// `max_sfb` / `max_sfb_side` bounds).
 fn decode_asf_mono_body_for_max_sfb(
     br: &mut BitReader<'_>,
     ti: &AsfTransformInfo,
     psy: &AsfPsyInfo,
-    max_sfb_in: u32,
+    max_sfb_0: u32,
+    max_sfb_1: u32,
 ) -> Option<Vec<f32>> {
-    decode_asf_grouped_mono_body_with_max_sfb(br, ti, psy, max_sfb_in, max_sfb_in)
+    decode_asf_grouped_mono_body_with_max_sfb(br, ti, psy, max_sfb_0, max_sfb_1)
 }
 
 /// Decode one long-frame `sf_data(ASF)` body with an explicit
@@ -3083,6 +3051,7 @@ pub fn parse_stereo_audio_data_outer_stateful(
                 StereoCodecMode::AspxAcpl1 => parse_aspx_acpl1_mdct_body_stateful(
                     br,
                     tools,
+                    b_iframe,
                     frame_len_base,
                     ssf_states.as_deref_mut(),
                 ),
@@ -3124,9 +3093,10 @@ pub fn parse_stereo_audio_data_outer_stateful(
         // right place) and an aspx_config is available (parsed above
         // on I-frames, sticky-seeded on non-I-frames).
         if matches!(mode, StereoCodecMode::Aspx) {
-            let body_ok = parse_stereo_data_body_stateful(
+            let body_ok = parse_stereo_data_body_inner(
                 br,
                 tools,
+                b_iframe,
                 frame_len_base,
                 ssf_states.as_deref_mut(),
             );
@@ -3137,35 +3107,31 @@ pub fn parse_stereo_audio_data_outer_stateful(
         return Ok(());
     }
 
-    // SIMPLE path: just `stereo_data()`.
-    let _ = parse_stereo_data_body_stateful(br, tools, frame_len_base, ssf_states);
-    let _ = b_iframe; // reserved for later Huffman-state keying.
+    let _ = parse_stereo_data_body_inner(br, tools, b_iframe, frame_len_base, ssf_states);
     Ok(())
 }
 
-/// Walk `stereo_data()` (§4.2.6.3 / Table 22) into `tools`. Returns
-/// `true` when the body decoded cleanly enough for the bitreader to sit
-/// at the spec's end-of-body position (i.e. the caller is safe to
-/// continue reading downstream elements like `aspx_data_2ch()`). A
-/// return of `false` means some inner Huffman-gated decode bailed; the
-/// bitreader position after the call is indeterminate.
 pub(crate) fn parse_stereo_data_body(
     br: &mut BitReader<'_>,
     tools: &mut SubstreamTools,
     frame_len_base: u32,
 ) -> bool {
-    parse_stereo_data_body_stateful(br, tools, frame_len_base, None)
+    parse_stereo_data_body_inner(br, tools, false, frame_len_base, None)
 }
 
-/// Stateful variant of [`parse_stereo_data_body`]. When `ssf_states`
-/// is `Some`, split-MDCT stereo's two SSF body decodes borrow the
-/// matching channel slot from the slice (channel 0 → primary,
-/// channel 1 → secondary) so the SSF walker's RNG / `env_prev` /
-/// predictor lag history persists across frames. `None` falls back to
-/// stack-local channel state.
 pub(crate) fn parse_stereo_data_body_stateful(
     br: &mut BitReader<'_>,
     tools: &mut SubstreamTools,
+    frame_len_base: u32,
+    ssf_states: Option<&mut [crate::ssf::SsfChannelState]>,
+) -> bool {
+    parse_stereo_data_body_inner(br, tools, false, frame_len_base, ssf_states)
+}
+
+fn parse_stereo_data_body_inner(
+    br: &mut BitReader<'_>,
+    tools: &mut SubstreamTools,
+    b_iframe: bool,
     frame_len_base: u32,
     ssf_states: Option<&mut [crate::ssf::SsfChannelState]>,
 ) -> bool {
@@ -3307,14 +3273,7 @@ pub(crate) fn parse_stereo_data_body_stateful(
         } else if matches!(l, SpecFrontend::Ssf)
             && let Some(cfg) = crate::ssf::SsfFrameConfig::from_frame_len_base(frame_len_base)
         {
-            // The split-MDCT stereo walker doesn't know whether the
-            // surrounding `audio_data()` came from an I-frame —
-            // assume non-I (the safe default; an I-frame body would
-            // have been gated by `b_iframe_global` upstream and
-            // pulled `b_ssf_iframe = 1` from the AC layer
-            // explicitly). We surface the parsed body when
-            // available and silently skip on parse miss.
-            if let Ok(d) = crate::ssf::parse_ssf_data(br, false, &cfg, state_l_ref) {
+            if let Ok(d) = crate::ssf::parse_ssf_data(br, b_iframe, &cfg, state_l_ref) {
                 tools.ssf_data_primary = Some(d);
             } else {
                 body_ok = false;
@@ -3328,7 +3287,7 @@ pub(crate) fn parse_stereo_data_body_stateful(
         } else if matches!(r, SpecFrontend::Ssf)
             && let Some(cfg) = crate::ssf::SsfFrameConfig::from_frame_len_base(frame_len_base)
         {
-            if let Ok(d) = crate::ssf::parse_ssf_data(br, false, &cfg, state_r_ref) {
+            if let Ok(d) = crate::ssf::parse_ssf_data(br, b_iframe, &cfg, state_r_ref) {
                 tools.ssf_data_secondary = Some(d);
             } else {
                 body_ok = false;
@@ -3566,10 +3525,12 @@ pub fn walk_ac4_substream_sticky(
         _ => {}
     }
 
-    // Every I-frame refreshes the sticky configs for the P-frames that
-    // follow it (§4.2.6.x: configs are only transmitted on I-frames).
-    if b_iframe && let Some(st) = sticky {
-        st.harvest(&tools);
+    if let Some(st) = sticky {
+        if b_iframe {
+            st.harvest(&tools);
+        } else if tools.aspx_var_bord_cursor > 0 {
+            st.aspx_var_bord_prev = tools.aspx_var_bord_prev.clone();
+        }
     }
 
     Ok(Ac4SubstreamInfo {

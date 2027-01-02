@@ -219,6 +219,22 @@ const AJOC_SB_TO_PB: [[u8; 8]; 64] = [
     [   22, 14, 11,  8,  6,  4,  2,  0 ], // sb 63
 ];
 
+const fn transpose_sb_to_pb() -> [[u8; 64]; 8] {
+    let mut out = [[0u8; 64]; 8];
+    let mut col = 0;
+    while col < 8 {
+        let mut sb = 0;
+        while sb < 64 {
+            out[col][sb] = AJOC_SB_TO_PB[sb][col];
+            sb += 1;
+        }
+        col += 1;
+    }
+    out
+}
+
+const AJOC_PB_BY_COL: [[u8; 64]; 8] = transpose_sb_to_pb();
+
 /// Column index into [`AJOC_SB_TO_PB`] for a given `ajoc_num_bands`.
 fn band_config_column(num_bands: u32) -> Result<usize> {
     AJOC_NUM_BANDS_VALUES
@@ -605,6 +621,7 @@ impl AjocTrack {
         ramp_len: u32,
         num_sb: usize,
     ) {
+        let n_sb = num_sb.min(64);
         if self.active == 0 && (row.is_empty() || row.iter().all(|&v| v == 0.0)) {
             self.curr_ramp_len = 0;
             self.target_ramp_len = 0;
@@ -613,27 +630,42 @@ impl AjocTrack {
         let rl = ramp_len.max(1);
         let inv_rl = 1.0f32 / (rl as f32);
         let mut last_nz = 0usize;
+        let mut any_delta = false;
         if let Some(col) = col {
-            for sb in 0..num_sb {
-                let pb = AJOC_SB_TO_PB[sb][col] as usize;
-                let target = row.get(pb).copied().unwrap_or(0.0) as f32;
-                let d = (target - self.val[sb]) * inv_rl;
+            let mut row_f32 = [0.0f32; 24];
+            let rlen = row.len().min(24);
+            for i in 0..rlen {
+                row_f32[i] = row[i] as f32;
+            }
+            let map = &AJOC_PB_BY_COL[col];
+            for sb in 0..n_sb {
+                let target = row_f32[map[sb] as usize];
+                let v = self.val[sb];
+                let d = (target - v) * inv_rl;
                 self.delta[sb] = d;
-                if self.val[sb] != 0.0 || d != 0.0 {
+                if d != 0.0 {
+                    any_delta = true;
+                    last_nz = sb + 1;
+                } else if v != 0.0 {
                     last_nz = sb + 1;
                 }
             }
         } else {
-            for sb in 0..num_sb {
-                let d = -self.val[sb] * inv_rl;
+            let lim = self.active.min(n_sb);
+            for sb in 0..lim {
+                let v = self.val[sb];
+                let d = -v * inv_rl;
                 self.delta[sb] = d;
-                if self.val[sb] != 0.0 || d != 0.0 {
+                if d != 0.0 {
+                    any_delta = true;
+                    last_nz = sb + 1;
+                } else if v != 0.0 {
                     last_nz = sb + 1;
                 }
             }
         }
         self.curr_ramp_len = 0;
-        self.target_ramp_len = ramp_len;
+        self.target_ramp_len = if any_delta { ramp_len } else { 0 };
         self.active = last_nz;
     }
 
@@ -649,11 +681,36 @@ impl AjocTrack {
     }
 
     #[inline]
-    fn mix_block_soa(
+    fn advance_silent(&mut self, count: usize, num_sb: usize) {
+        let rem = self.target_ramp_len.saturating_sub(self.curr_ramp_len) as usize;
+        let moving = rem.min(count);
+        if moving == 0 {
+            return;
+        }
+        self.curr_ramp_len = self.curr_ramp_len.saturating_add(moving as u32);
+        let n = self.active.min(num_sb).min(64);
+        if n > 0 {
+            let steps = moving as f32;
+            for sb in 0..n {
+                self.val[sb] += self.delta[sb] * steps;
+            }
+        }
+        if self.curr_ramp_len == self.target_ramp_len {
+            let mut last_nz = self.active;
+            while last_nz > 0 && self.val[last_nz - 1] == 0.0 {
+                last_nz -= 1;
+            }
+            self.active = last_nz;
+        }
+    }
+
+    #[inline]
+    fn mix_block_soa<const INIT: bool>(
         &mut self,
         x_re: &[[f32; 64]],
         x_im: &[[f32; 64]],
-        mut out: Option<(&mut [[f32; 64]], &mut [[f32; 64]])>,
+        out_re: &mut [[f32; 64]],
+        out_im: &mut [[f32; 64]],
         count: usize,
         num_sb: usize,
     ) {
@@ -662,42 +719,57 @@ impl AjocTrack {
         self.curr_ramp_len = self.curr_ramp_len.saturating_add(moving as u32);
         let n = self.active.min(num_sb).min(64);
         if n == 0 {
+            if INIT {
+                for u in 0..count {
+                    out_re[u] = [0.0; 64];
+                    out_im[u] = [0.0; 64];
+                }
+            }
             return;
         }
-        if let Some((out_re, out_im)) = out.as_mut() {
-            let mut u = 0usize;
-            while u + 4 <= moving {
-                let (xr0, xr1, xr2, xr3) = (&x_re[u], &x_re[u + 1], &x_re[u + 2], &x_re[u + 3]);
-                let (xi0, xi1, xi2, xi3) = (&x_im[u], &x_im[u + 1], &x_im[u + 2], &x_im[u + 3]);
-                let (or0, rr) = out_re[u..].split_first_mut().unwrap();
-                let (or1, rr) = rr.split_first_mut().unwrap();
-                let (or2, rr) = rr.split_first_mut().unwrap();
-                let or3 = &mut rr[0];
-                let (oi0, ri) = out_im[u..].split_first_mut().unwrap();
-                let (oi1, ri) = ri.split_first_mut().unwrap();
-                let (oi2, ri) = ri.split_first_mut().unwrap();
-                let oi3 = &mut ri[0];
-                #[cfg(target_arch = "aarch64")]
-                #[allow(unsafe_code)]
-                unsafe {
-                    mix4_moving_neon(
-                        &mut self.val,
-                        &self.delta,
-                        [xr0, xr1, xr2, xr3],
-                        [xi0, xi1, xi2, xi3],
-                        [or0, or1, or2, or3],
-                        [oi0, oi1, oi2, oi3],
-                        n,
-                    );
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                for sb in 0..n {
-                    let d = self.delta[sb];
-                    let v0 = self.val[sb] + d;
-                    let v1 = v0 + d;
-                    let v2 = v1 + d;
-                    let v3 = v2 + d;
-                    self.val[sb] = v3;
+        let mut u = 0usize;
+        while u + 4 <= moving {
+            let (xr0, xr1, xr2, xr3) = (&x_re[u], &x_re[u + 1], &x_re[u + 2], &x_re[u + 3]);
+            let (xi0, xi1, xi2, xi3) = (&x_im[u], &x_im[u + 1], &x_im[u + 2], &x_im[u + 3]);
+            let (or0, rr) = out_re[u..].split_first_mut().unwrap();
+            let (or1, rr) = rr.split_first_mut().unwrap();
+            let (or2, rr) = rr.split_first_mut().unwrap();
+            let or3 = &mut rr[0];
+            let (oi0, ri) = out_im[u..].split_first_mut().unwrap();
+            let (oi1, ri) = ri.split_first_mut().unwrap();
+            let (oi2, ri) = ri.split_first_mut().unwrap();
+            let oi3 = &mut ri[0];
+            #[cfg(target_arch = "aarch64")]
+            #[allow(unsafe_code)]
+            unsafe {
+                mix4_moving_neon::<INIT>(
+                    &mut self.val,
+                    &self.delta,
+                    [xr0, xr1, xr2, xr3],
+                    [xi0, xi1, xi2, xi3],
+                    [or0, or1, or2, or3],
+                    [oi0, oi1, oi2, oi3],
+                    n,
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for sb in 0..n {
+                let d = self.delta[sb];
+                let v0 = self.val[sb] + d;
+                let v1 = v0 + d;
+                let v2 = v1 + d;
+                let v3 = v2 + d;
+                self.val[sb] = v3;
+                if INIT {
+                    or0[sb] = v0 * xr0[sb];
+                    or1[sb] = v1 * xr1[sb];
+                    or2[sb] = v2 * xr2[sb];
+                    or3[sb] = v3 * xr3[sb];
+                    oi0[sb] = v0 * xi0[sb];
+                    oi1[sb] = v1 * xi1[sb];
+                    oi2[sb] = v2 * xi2[sb];
+                    oi3[sb] = v3 * xi3[sb];
+                } else {
                     or0[sb] += v0 * xr0[sb];
                     or1[sb] += v1 * xr1[sb];
                     or2[sb] += v2 * xr2[sb];
@@ -707,51 +779,67 @@ impl AjocTrack {
                     oi2[sb] += v2 * xi2[sb];
                     oi3[sb] += v3 * xi3[sb];
                 }
-                u += 4;
             }
-            while u < moving {
-                let (xr, xi) = (&x_re[u], &x_im[u]);
-                let (or, oi) = (&mut out_re[u], &mut out_im[u]);
-                #[cfg(target_arch = "aarch64")]
-                #[allow(unsafe_code)]
-                unsafe {
-                    mix1_moving_neon(&mut self.val, &self.delta, xr, xi, or, oi, n);
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                for sb in 0..n {
-                    let v = self.val[sb] + self.delta[sb];
-                    self.val[sb] = v;
+            u += 4;
+        }
+        while u < moving {
+            let (xr, xi) = (&x_re[u], &x_im[u]);
+            let (or, oi) = (&mut out_re[u], &mut out_im[u]);
+            #[cfg(target_arch = "aarch64")]
+            #[allow(unsafe_code)]
+            unsafe {
+                mix1_moving_neon::<INIT>(&mut self.val, &self.delta, xr, xi, or, oi, n);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for sb in 0..n {
+                let v = self.val[sb] + self.delta[sb];
+                self.val[sb] = v;
+                if INIT {
+                    or[sb] = v * xr[sb];
+                    oi[sb] = v * xi[sb];
+                } else {
                     or[sb] += v * xr[sb];
                     oi[sb] += v * xi[sb];
                 }
-                u += 1;
             }
-            while u + 4 <= count {
-                let (xr0, xr1, xr2, xr3) = (&x_re[u], &x_re[u + 1], &x_re[u + 2], &x_re[u + 3]);
-                let (xi0, xi1, xi2, xi3) = (&x_im[u], &x_im[u + 1], &x_im[u + 2], &x_im[u + 3]);
-                let (or0, rr) = out_re[u..].split_first_mut().unwrap();
-                let (or1, rr) = rr.split_first_mut().unwrap();
-                let (or2, rr) = rr.split_first_mut().unwrap();
-                let or3 = &mut rr[0];
-                let (oi0, ri) = out_im[u..].split_first_mut().unwrap();
-                let (oi1, ri) = ri.split_first_mut().unwrap();
-                let (oi2, ri) = ri.split_first_mut().unwrap();
-                let oi3 = &mut ri[0];
-                #[cfg(target_arch = "aarch64")]
-                #[allow(unsafe_code)]
-                unsafe {
-                    mix4_const_neon(
-                        &self.val,
-                        [xr0, xr1, xr2, xr3],
-                        [xi0, xi1, xi2, xi3],
-                        [or0, or1, or2, or3],
-                        [oi0, oi1, oi2, oi3],
-                        n,
-                    );
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                for sb in 0..n {
-                    let v = self.val[sb];
+            u += 1;
+        }
+        while u + 4 <= count {
+            let (xr0, xr1, xr2, xr3) = (&x_re[u], &x_re[u + 1], &x_re[u + 2], &x_re[u + 3]);
+            let (xi0, xi1, xi2, xi3) = (&x_im[u], &x_im[u + 1], &x_im[u + 2], &x_im[u + 3]);
+            let (or0, rr) = out_re[u..].split_first_mut().unwrap();
+            let (or1, rr) = rr.split_first_mut().unwrap();
+            let (or2, rr) = rr.split_first_mut().unwrap();
+            let or3 = &mut rr[0];
+            let (oi0, ri) = out_im[u..].split_first_mut().unwrap();
+            let (oi1, ri) = ri.split_first_mut().unwrap();
+            let (oi2, ri) = ri.split_first_mut().unwrap();
+            let oi3 = &mut ri[0];
+            #[cfg(target_arch = "aarch64")]
+            #[allow(unsafe_code)]
+            unsafe {
+                mix4_const_neon::<INIT>(
+                    &self.val,
+                    [xr0, xr1, xr2, xr3],
+                    [xi0, xi1, xi2, xi3],
+                    [or0, or1, or2, or3],
+                    [oi0, oi1, oi2, oi3],
+                    n,
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for sb in 0..n {
+                let v = self.val[sb];
+                if INIT {
+                    or0[sb] = v * xr0[sb];
+                    or1[sb] = v * xr1[sb];
+                    or2[sb] = v * xr2[sb];
+                    or3[sb] = v * xr3[sb];
+                    oi0[sb] = v * xi0[sb];
+                    oi1[sb] = v * xi1[sb];
+                    oi2[sb] = v * xi2[sb];
+                    oi3[sb] = v * xi3[sb];
+                } else {
                     or0[sb] += v * xr0[sb];
                     or1[sb] += v * xr1[sb];
                     or2[sb] += v * xr2[sb];
@@ -761,28 +849,34 @@ impl AjocTrack {
                     oi2[sb] += v * xi2[sb];
                     oi3[sb] += v * xi3[sb];
                 }
-                u += 4;
             }
-            while u < count {
-                let (xr, xi) = (&x_re[u], &x_im[u]);
-                let (or, oi) = (&mut out_re[u], &mut out_im[u]);
-                #[cfg(target_arch = "aarch64")]
-                #[allow(unsafe_code)]
-                unsafe {
-                    mix1_const_neon(&self.val, xr, xi, or, oi, n);
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                for sb in 0..n {
-                    let v = self.val[sb];
+            u += 4;
+        }
+        while u < count {
+            let (xr, xi) = (&x_re[u], &x_im[u]);
+            let (or, oi) = (&mut out_re[u], &mut out_im[u]);
+            #[cfg(target_arch = "aarch64")]
+            #[allow(unsafe_code)]
+            unsafe {
+                mix1_const_neon::<INIT>(&self.val, xr, xi, or, oi, n);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for sb in 0..n {
+                let v = self.val[sb];
+                if INIT {
+                    or[sb] = v * xr[sb];
+                    oi[sb] = v * xi[sb];
+                } else {
                     or[sb] += v * xr[sb];
                     oi[sb] += v * xi[sb];
                 }
-                u += 1;
             }
-        } else if moving > 0 {
-            let steps = moving as f32;
-            for sb in 0..n {
-                self.val[sb] += self.delta[sb] * steps;
+            u += 1;
+        }
+        if INIT && n < 64 {
+            for j in 0..count {
+                out_re[j][n..].fill(0.0);
+                out_im[j][n..].fill(0.0);
             }
         }
         if moving > 0 && self.curr_ramp_len == self.target_ramp_len {
@@ -798,7 +892,7 @@ impl AjocTrack {
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[inline]
-unsafe fn mix4_moving_neon(
+unsafe fn mix4_moving_neon<const INIT: bool>(
     val: &mut [f32; 64],
     delta: &[f32; 64],
     xr: [&[f32; 64]; 4],
@@ -807,7 +901,7 @@ unsafe fn mix4_moving_neon(
     oi: [&mut [f32; 64]; 4],
     n: usize,
 ) {
-    use std::arch::aarch64::{vaddq_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+    use std::arch::aarch64::{vaddq_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
     let [or0, or1, or2, or3] = or;
     let [oi0, oi1, oi2, oi3] = oi;
     let vp = val.as_mut_ptr();
@@ -835,14 +929,25 @@ unsafe fn mix4_moving_neon(
             let v2 = vaddq_f32(v1, d);
             let v3 = vaddq_f32(v2, d);
             vst1q_f32(vp.add(sb), v3);
-            vst1q_f32(p_or0.add(sb), vfmaq_f32(vld1q_f32(p_or0.add(sb)), v0, vld1q_f32(xr0.add(sb))));
-            vst1q_f32(p_or1.add(sb), vfmaq_f32(vld1q_f32(p_or1.add(sb)), v1, vld1q_f32(xr1.add(sb))));
-            vst1q_f32(p_or2.add(sb), vfmaq_f32(vld1q_f32(p_or2.add(sb)), v2, vld1q_f32(xr2.add(sb))));
-            vst1q_f32(p_or3.add(sb), vfmaq_f32(vld1q_f32(p_or3.add(sb)), v3, vld1q_f32(xr3.add(sb))));
-            vst1q_f32(p_oi0.add(sb), vfmaq_f32(vld1q_f32(p_oi0.add(sb)), v0, vld1q_f32(xi0.add(sb))));
-            vst1q_f32(p_oi1.add(sb), vfmaq_f32(vld1q_f32(p_oi1.add(sb)), v1, vld1q_f32(xi1.add(sb))));
-            vst1q_f32(p_oi2.add(sb), vfmaq_f32(vld1q_f32(p_oi2.add(sb)), v2, vld1q_f32(xi2.add(sb))));
-            vst1q_f32(p_oi3.add(sb), vfmaq_f32(vld1q_f32(p_oi3.add(sb)), v3, vld1q_f32(xi3.add(sb))));
+            if INIT {
+                vst1q_f32(p_or0.add(sb), vmulq_f32(v0, vld1q_f32(xr0.add(sb))));
+                vst1q_f32(p_or1.add(sb), vmulq_f32(v1, vld1q_f32(xr1.add(sb))));
+                vst1q_f32(p_or2.add(sb), vmulq_f32(v2, vld1q_f32(xr2.add(sb))));
+                vst1q_f32(p_or3.add(sb), vmulq_f32(v3, vld1q_f32(xr3.add(sb))));
+                vst1q_f32(p_oi0.add(sb), vmulq_f32(v0, vld1q_f32(xi0.add(sb))));
+                vst1q_f32(p_oi1.add(sb), vmulq_f32(v1, vld1q_f32(xi1.add(sb))));
+                vst1q_f32(p_oi2.add(sb), vmulq_f32(v2, vld1q_f32(xi2.add(sb))));
+                vst1q_f32(p_oi3.add(sb), vmulq_f32(v3, vld1q_f32(xi3.add(sb))));
+            } else {
+                vst1q_f32(p_or0.add(sb), vfmaq_f32(vld1q_f32(p_or0.add(sb)), v0, vld1q_f32(xr0.add(sb))));
+                vst1q_f32(p_or1.add(sb), vfmaq_f32(vld1q_f32(p_or1.add(sb)), v1, vld1q_f32(xr1.add(sb))));
+                vst1q_f32(p_or2.add(sb), vfmaq_f32(vld1q_f32(p_or2.add(sb)), v2, vld1q_f32(xr2.add(sb))));
+                vst1q_f32(p_or3.add(sb), vfmaq_f32(vld1q_f32(p_or3.add(sb)), v3, vld1q_f32(xr3.add(sb))));
+                vst1q_f32(p_oi0.add(sb), vfmaq_f32(vld1q_f32(p_oi0.add(sb)), v0, vld1q_f32(xi0.add(sb))));
+                vst1q_f32(p_oi1.add(sb), vfmaq_f32(vld1q_f32(p_oi1.add(sb)), v1, vld1q_f32(xi1.add(sb))));
+                vst1q_f32(p_oi2.add(sb), vfmaq_f32(vld1q_f32(p_oi2.add(sb)), v2, vld1q_f32(xi2.add(sb))));
+                vst1q_f32(p_oi3.add(sb), vfmaq_f32(vld1q_f32(p_oi3.add(sb)), v3, vld1q_f32(xi3.add(sb))));
+            }
             sb += 4;
         }
     }
@@ -853,14 +958,25 @@ unsafe fn mix4_moving_neon(
         let v2 = v1 + d;
         let v3 = v2 + d;
         val[sb] = v3;
-        or0[sb] += v0 * xr[0][sb];
-        or1[sb] += v1 * xr[1][sb];
-        or2[sb] += v2 * xr[2][sb];
-        or3[sb] += v3 * xr[3][sb];
-        oi0[sb] += v0 * xi[0][sb];
-        oi1[sb] += v1 * xi[1][sb];
-        oi2[sb] += v2 * xi[2][sb];
-        oi3[sb] += v3 * xi[3][sb];
+        if INIT {
+            or0[sb] = v0 * xr[0][sb];
+            or1[sb] = v1 * xr[1][sb];
+            or2[sb] = v2 * xr[2][sb];
+            or3[sb] = v3 * xr[3][sb];
+            oi0[sb] = v0 * xi[0][sb];
+            oi1[sb] = v1 * xi[1][sb];
+            oi2[sb] = v2 * xi[2][sb];
+            oi3[sb] = v3 * xi[3][sb];
+        } else {
+            or0[sb] += v0 * xr[0][sb];
+            or1[sb] += v1 * xr[1][sb];
+            or2[sb] += v2 * xr[2][sb];
+            or3[sb] += v3 * xr[3][sb];
+            oi0[sb] += v0 * xi[0][sb];
+            oi1[sb] += v1 * xi[1][sb];
+            oi2[sb] += v2 * xi[2][sb];
+            oi3[sb] += v3 * xi[3][sb];
+        }
         sb += 1;
     }
 }
@@ -868,7 +984,7 @@ unsafe fn mix4_moving_neon(
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[inline]
-unsafe fn mix1_moving_neon(
+unsafe fn mix1_moving_neon<const INIT: bool>(
     val: &mut [f32; 64],
     delta: &[f32; 64],
     xr: &[f32; 64],
@@ -877,7 +993,7 @@ unsafe fn mix1_moving_neon(
     oi: &mut [f32; 64],
     n: usize,
 ) {
-    use std::arch::aarch64::{vaddq_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+    use std::arch::aarch64::{vaddq_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
     let vp = val.as_mut_ptr();
     let dp = delta.as_ptr();
     let xrp = xr.as_ptr();
@@ -889,16 +1005,26 @@ unsafe fn mix1_moving_neon(
         while sb + 4 <= n {
             let v = vaddq_f32(vld1q_f32(vp.add(sb)), vld1q_f32(dp.add(sb)));
             vst1q_f32(vp.add(sb), v);
-            vst1q_f32(orp.add(sb), vfmaq_f32(vld1q_f32(orp.add(sb)), v, vld1q_f32(xrp.add(sb))));
-            vst1q_f32(oip.add(sb), vfmaq_f32(vld1q_f32(oip.add(sb)), v, vld1q_f32(xip.add(sb))));
+            if INIT {
+                vst1q_f32(orp.add(sb), vmulq_f32(v, vld1q_f32(xrp.add(sb))));
+                vst1q_f32(oip.add(sb), vmulq_f32(v, vld1q_f32(xip.add(sb))));
+            } else {
+                vst1q_f32(orp.add(sb), vfmaq_f32(vld1q_f32(orp.add(sb)), v, vld1q_f32(xrp.add(sb))));
+                vst1q_f32(oip.add(sb), vfmaq_f32(vld1q_f32(oip.add(sb)), v, vld1q_f32(xip.add(sb))));
+            }
             sb += 4;
         }
     }
     while sb < n {
         let v = val[sb] + delta[sb];
         val[sb] = v;
-        or[sb] += v * xr[sb];
-        oi[sb] += v * xi[sb];
+        if INIT {
+            or[sb] = v * xr[sb];
+            oi[sb] = v * xi[sb];
+        } else {
+            or[sb] += v * xr[sb];
+            oi[sb] += v * xi[sb];
+        }
         sb += 1;
     }
 }
@@ -906,7 +1032,7 @@ unsafe fn mix1_moving_neon(
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[inline]
-unsafe fn mix4_const_neon(
+unsafe fn mix4_const_neon<const INIT: bool>(
     val: &[f32; 64],
     xr: [&[f32; 64]; 4],
     xi: [&[f32; 64]; 4],
@@ -914,7 +1040,7 @@ unsafe fn mix4_const_neon(
     oi: [&mut [f32; 64]; 4],
     n: usize,
 ) {
-    use std::arch::aarch64::{vfmaq_f32, vld1q_f32, vst1q_f32};
+    use std::arch::aarch64::{vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
     let [or0, or1, or2, or3] = or;
     let [oi0, oi1, oi2, oi3] = oi;
     let vp = val.as_ptr();
@@ -936,27 +1062,49 @@ unsafe fn mix4_const_neon(
     unsafe {
         while sb + 4 <= n {
             let v = vld1q_f32(vp.add(sb));
-            vst1q_f32(p_or0.add(sb), vfmaq_f32(vld1q_f32(p_or0.add(sb)), v, vld1q_f32(xr0.add(sb))));
-            vst1q_f32(p_or1.add(sb), vfmaq_f32(vld1q_f32(p_or1.add(sb)), v, vld1q_f32(xr1.add(sb))));
-            vst1q_f32(p_or2.add(sb), vfmaq_f32(vld1q_f32(p_or2.add(sb)), v, vld1q_f32(xr2.add(sb))));
-            vst1q_f32(p_or3.add(sb), vfmaq_f32(vld1q_f32(p_or3.add(sb)), v, vld1q_f32(xr3.add(sb))));
-            vst1q_f32(p_oi0.add(sb), vfmaq_f32(vld1q_f32(p_oi0.add(sb)), v, vld1q_f32(xi0.add(sb))));
-            vst1q_f32(p_oi1.add(sb), vfmaq_f32(vld1q_f32(p_oi1.add(sb)), v, vld1q_f32(xi1.add(sb))));
-            vst1q_f32(p_oi2.add(sb), vfmaq_f32(vld1q_f32(p_oi2.add(sb)), v, vld1q_f32(xi2.add(sb))));
-            vst1q_f32(p_oi3.add(sb), vfmaq_f32(vld1q_f32(p_oi3.add(sb)), v, vld1q_f32(xi3.add(sb))));
+            if INIT {
+                vst1q_f32(p_or0.add(sb), vmulq_f32(v, vld1q_f32(xr0.add(sb))));
+                vst1q_f32(p_or1.add(sb), vmulq_f32(v, vld1q_f32(xr1.add(sb))));
+                vst1q_f32(p_or2.add(sb), vmulq_f32(v, vld1q_f32(xr2.add(sb))));
+                vst1q_f32(p_or3.add(sb), vmulq_f32(v, vld1q_f32(xr3.add(sb))));
+                vst1q_f32(p_oi0.add(sb), vmulq_f32(v, vld1q_f32(xi0.add(sb))));
+                vst1q_f32(p_oi1.add(sb), vmulq_f32(v, vld1q_f32(xi1.add(sb))));
+                vst1q_f32(p_oi2.add(sb), vmulq_f32(v, vld1q_f32(xi2.add(sb))));
+                vst1q_f32(p_oi3.add(sb), vmulq_f32(v, vld1q_f32(xi3.add(sb))));
+            } else {
+                vst1q_f32(p_or0.add(sb), vfmaq_f32(vld1q_f32(p_or0.add(sb)), v, vld1q_f32(xr0.add(sb))));
+                vst1q_f32(p_or1.add(sb), vfmaq_f32(vld1q_f32(p_or1.add(sb)), v, vld1q_f32(xr1.add(sb))));
+                vst1q_f32(p_or2.add(sb), vfmaq_f32(vld1q_f32(p_or2.add(sb)), v, vld1q_f32(xr2.add(sb))));
+                vst1q_f32(p_or3.add(sb), vfmaq_f32(vld1q_f32(p_or3.add(sb)), v, vld1q_f32(xr3.add(sb))));
+                vst1q_f32(p_oi0.add(sb), vfmaq_f32(vld1q_f32(p_oi0.add(sb)), v, vld1q_f32(xi0.add(sb))));
+                vst1q_f32(p_oi1.add(sb), vfmaq_f32(vld1q_f32(p_oi1.add(sb)), v, vld1q_f32(xi1.add(sb))));
+                vst1q_f32(p_oi2.add(sb), vfmaq_f32(vld1q_f32(p_oi2.add(sb)), v, vld1q_f32(xi2.add(sb))));
+                vst1q_f32(p_oi3.add(sb), vfmaq_f32(vld1q_f32(p_oi3.add(sb)), v, vld1q_f32(xi3.add(sb))));
+            }
             sb += 4;
         }
     }
     while sb < n {
         let v = val[sb];
-        or0[sb] += v * xr[0][sb];
-        or1[sb] += v * xr[1][sb];
-        or2[sb] += v * xr[2][sb];
-        or3[sb] += v * xr[3][sb];
-        oi0[sb] += v * xi[0][sb];
-        oi1[sb] += v * xi[1][sb];
-        oi2[sb] += v * xi[2][sb];
-        oi3[sb] += v * xi[3][sb];
+        if INIT {
+            or0[sb] = v * xr[0][sb];
+            or1[sb] = v * xr[1][sb];
+            or2[sb] = v * xr[2][sb];
+            or3[sb] = v * xr[3][sb];
+            oi0[sb] = v * xi[0][sb];
+            oi1[sb] = v * xi[1][sb];
+            oi2[sb] = v * xi[2][sb];
+            oi3[sb] = v * xi[3][sb];
+        } else {
+            or0[sb] += v * xr[0][sb];
+            or1[sb] += v * xr[1][sb];
+            or2[sb] += v * xr[2][sb];
+            or3[sb] += v * xr[3][sb];
+            oi0[sb] += v * xi[0][sb];
+            oi1[sb] += v * xi[1][sb];
+            oi2[sb] += v * xi[2][sb];
+            oi3[sb] += v * xi[3][sb];
+        }
         sb += 1;
     }
 }
@@ -964,7 +1112,7 @@ unsafe fn mix4_const_neon(
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[inline]
-unsafe fn mix1_const_neon(
+unsafe fn mix1_const_neon<const INIT: bool>(
     val: &[f32; 64],
     xr: &[f32; 64],
     xi: &[f32; 64],
@@ -972,7 +1120,7 @@ unsafe fn mix1_const_neon(
     oi: &mut [f32; 64],
     n: usize,
 ) {
-    use std::arch::aarch64::{vfmaq_f32, vld1q_f32, vst1q_f32};
+    use std::arch::aarch64::{vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
     let vp = val.as_ptr();
     let xrp = xr.as_ptr();
     let xip = xi.as_ptr();
@@ -982,15 +1130,25 @@ unsafe fn mix1_const_neon(
     unsafe {
         while sb + 4 <= n {
             let v = vld1q_f32(vp.add(sb));
-            vst1q_f32(orp.add(sb), vfmaq_f32(vld1q_f32(orp.add(sb)), v, vld1q_f32(xrp.add(sb))));
-            vst1q_f32(oip.add(sb), vfmaq_f32(vld1q_f32(oip.add(sb)), v, vld1q_f32(xip.add(sb))));
+            if INIT {
+                vst1q_f32(orp.add(sb), vmulq_f32(v, vld1q_f32(xrp.add(sb))));
+                vst1q_f32(oip.add(sb), vmulq_f32(v, vld1q_f32(xip.add(sb))));
+            } else {
+                vst1q_f32(orp.add(sb), vfmaq_f32(vld1q_f32(orp.add(sb)), v, vld1q_f32(xrp.add(sb))));
+                vst1q_f32(oip.add(sb), vfmaq_f32(vld1q_f32(oip.add(sb)), v, vld1q_f32(xip.add(sb))));
+            }
             sb += 4;
         }
     }
     while sb < n {
         let v = val[sb];
-        or[sb] += v * xr[sb];
-        oi[sb] += v * xi[sb];
+        if INIT {
+            or[sb] = v * xr[sb];
+            oi[sb] = v * xi[sb];
+        } else {
+            or[sb] += v * xr[sb];
+            oi[sb] += v * xi[sb];
+        }
         sb += 1;
     }
 }
@@ -1332,11 +1490,19 @@ pub(crate) fn ajoc_reconstruct_de_soa(
     let num_umx = geom.num_umx;
     let num_decorr = geom.num_decorr;
     let z_len = num_umx * num_ts;
-    z_re.clear();
-    z_re.resize(z_len, [0.0; 64]);
-    z_im.clear();
-    z_im.resize(z_len, [0.0; 64]);
+    if z_re.len() != z_len {
+        z_re.resize(z_len, [0.0; 64]);
+    }
+    if z_im.len() != z_len {
+        z_im.resize(z_len, [0.0; 64]);
+    }
     if num_ts == 0 || num_sb == 0 || num_umx == 0 {
+        for v in z_re.iter_mut() {
+            *v = [0.0; 64];
+        }
+        for v in z_im.iter_mut() {
+            *v = [0.0; 64];
+        }
         return;
     }
 
@@ -1381,34 +1547,74 @@ pub(crate) fn ajoc_reconstruct_de_soa(
             let present = object_present.get(o).copied().unwrap_or(false);
             let zr_o = &mut z_re[o * num_ts + t..o * num_ts + end];
             let zi_o = &mut z_im[o * num_ts + t..o * num_ts + end];
-            for ch in 0..num_dmx {
+            let dry_row = &mut state.dry[o * num_dmx..(o + 1) * num_dmx];
+            if !present {
+                for u in 0..count {
+                    zr_o[u] = [0.0; 64];
+                    zi_o[u] = [0.0; 64];
+                }
+                for tr in dry_row.iter_mut() {
+                    tr.advance_silent(count, num_sb);
+                }
+                continue;
+            }
+            let mut inited = false;
+            for (ch, tr) in dry_row.iter_mut().enumerate() {
+                if tr.active == 0 {
+                    continue;
+                }
                 let xr_ch = &x_re[ch * num_ts + t..ch * num_ts + end];
                 let xi_ch = &x_im[ch * num_ts + t..ch * num_ts + end];
-                state.dry[o * num_dmx + ch].mix_block_soa(
-                    xr_ch,
-                    xi_ch,
-                    if present { Some((zr_o, zi_o)) } else { None },
-                    count,
-                    num_sb,
-                );
+                if !inited {
+                    tr.mix_block_soa::<true>(xr_ch, xi_ch, zr_o, zi_o, count, num_sb);
+                    inited = true;
+                } else {
+                    tr.mix_block_soa::<false>(xr_ch, xi_ch, zr_o, zi_o, count, num_sb);
+                }
+            }
+            if !inited {
+                for u in 0..count {
+                    zr_o[u] = [0.0; 64];
+                    zi_o[u] = [0.0; 64];
+                }
             }
         }
 
         for de_idx in 0..num_decorr {
-            for u in 0..count {
-                decorr_re[u] = [0.0; 64];
-                decorr_im[u] = [0.0; 64];
-            }
-            for ch in 0..num_dmx {
+            let pre_row = &mut state.pre[de_idx * num_dmx..(de_idx + 1) * num_dmx];
+            let mut inited = false;
+            for (ch, tr) in pre_row.iter_mut().enumerate() {
+                if tr.active == 0 {
+                    continue;
+                }
                 let xr_ch = &x_re[ch * num_ts + t..ch * num_ts + end];
                 let xi_ch = &x_im[ch * num_ts + t..ch * num_ts + end];
-                state.pre[de_idx * num_dmx + ch].mix_block_soa(
-                    xr_ch,
-                    xi_ch,
-                    Some((&mut decorr_re[..count], &mut decorr_im[..count])),
-                    count,
-                    num_sb,
-                );
+                if !inited {
+                    tr.mix_block_soa::<true>(
+                        xr_ch,
+                        xi_ch,
+                        &mut decorr_re[..count],
+                        &mut decorr_im[..count],
+                        count,
+                        num_sb,
+                    );
+                    inited = true;
+                } else {
+                    tr.mix_block_soa::<false>(
+                        xr_ch,
+                        xi_ch,
+                        &mut decorr_re[..count],
+                        &mut decorr_im[..count],
+                        count,
+                        num_sb,
+                    );
+                }
+            }
+            if !inited {
+                for u in 0..count {
+                    decorr_re[u] = [0.0; 64];
+                    decorr_im[u] = [0.0; 64];
+                }
             }
             let dec = &mut state.decorr[de_idx];
             for u in 0..count {
@@ -1416,15 +1622,24 @@ pub(crate) fn ajoc_reconstruct_de_soa(
             }
             for o in 0..num_umx {
                 let present = object_present.get(o).copied().unwrap_or(false);
-                let zr_o = &mut z_re[o * num_ts + t..o * num_ts + end];
-                let zi_o = &mut z_im[o * num_ts + t..o * num_ts + end];
-                state.wet[o * num_decorr + de_idx].mix_block_soa(
-                    &decorr_re[..count],
-                    &decorr_im[..count],
-                    if present { Some((zr_o, zi_o)) } else { None },
-                    count,
-                    num_sb,
-                );
+                let tr = &mut state.wet[o * num_decorr + de_idx];
+                if tr.active == 0 {
+                    continue;
+                }
+                if !present {
+                    tr.advance_silent(count, num_sb);
+                } else {
+                    let zr_o = &mut z_re[o * num_ts + t..o * num_ts + end];
+                    let zi_o = &mut z_im[o * num_ts + t..o * num_ts + end];
+                    tr.mix_block_soa::<false>(
+                        &decorr_re[..count],
+                        &decorr_im[..count],
+                        zr_o,
+                        zi_o,
+                        count,
+                        num_sb,
+                    );
+                }
             }
         }
 
